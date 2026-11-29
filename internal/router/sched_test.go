@@ -191,6 +191,27 @@ func TestScheduledQuietNotifyAndFiles(t *testing.T) {
 	}
 }
 
+func TestScheduledOMPDeliversAfterSessionSettled(t *testing.T) {
+	e := schedEnv(t, []string{"omp"}, "omp")
+	e.f.files.Store(true)
+	const answer = "Report complete.\n\nRows checked: 12."
+	const html = "<!doctype html>\n<p>Rows checked: 12.</p>\n"
+	prompt := "SETTLE_LATER " + say(answer) + " WRITE64=report.html:" + base64.StdEncoding.EncodeToString([]byte(html))
+	id := e.addJob(`{"name":"report","schedule":{"every":"1h"},"to":"tg:-100","expect":{"files":1},"prompt":"` + prompt + `"}`)
+	want(t, e.ask(ownerDM, "!job run "+id), "Check queued")
+	text, file := e.reply(), e.reply()
+	if text.Text != answer || text.Conv != group || text.File != nil {
+		t.Fatalf("text delivery: %+v", text)
+	}
+	if file.Conv != group || file.File == nil || file.File.Name != "report.html" {
+		t.Fatalf("file delivery: %+v", file)
+	}
+	if body, ok := e.f.fileSent(file.File.Path); !ok || body != html {
+		t.Fatalf("file bytes: got %q (sent=%v), want %q", body, ok, html)
+	}
+	e.noReply(100 * time.Millisecond)
+}
+
 // The quiet instruction follows the prompt in the native message, never
 // only in Pi's turn context (live Pi ignored it there).
 func TestScheduledNoteInNativeMessage(t *testing.T) {

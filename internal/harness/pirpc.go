@@ -288,9 +288,7 @@ func (b *piRPCBridge) event(raw []byte) {
 		b.activityMessageID = ""
 		b.readyOnce.Do(func() { close(b.ready) })
 	case "agent_end":
-		if b.omp && !b.warm {
-			_ = b.input.Close()
-		}
+		// OMP treats stdin EOF as disconnect and may exit before emitting settlement.
 		b.ended = true
 		b.active = false
 		b.activityMessageID = ""

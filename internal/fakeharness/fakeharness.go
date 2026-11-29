@@ -43,6 +43,7 @@
 //
 //	SAY=BASE64     answer exactly the decoded text (standard encoding)
 //	WRITE64=NAME:BASE64 save NAME in the outbox with the decoded content
+//	SETTLE_LATER   (omp one-shot) report session settlement after the prompt result
 //	T3SEND=BASE64  (claude) before answering, report a native
 //	               mcp__t3__t3_thread_send tool call (or the decoded
 //	               JSON's "tool"): its "args" as its input, "result" as its tool_result content
@@ -693,6 +694,9 @@ func (f *fake) piRPC() {
 			f.emit(map[string]any{"type": "message_start", "messageId": "a-late", "message": map[string]any{"role": "assistant", "content": []any{}}})
 			f.emit(map[string]any{"type": "message_end", "messageId": "a-late", "message": map[string]any{"role": "assistant", "stopReason": "stop", "content": []any{map[string]any{"type": "text", "text": "late reply"}}}})
 			f.emit(map[string]any{"type": "agent_end"})
+			f.emit(map[string]any{"type": "session_settled"})
+		} else if omp && f.has("SETTLE_LATER") {
+			f.emit(map[string]any{"type": "prompt_result", "id": id, "status": "completed", "sessionSettled": false})
 			f.emit(map[string]any{"type": "session_settled"})
 		} else if omp {
 			f.emit(map[string]any{"type": "prompt_result", "id": id, "status": "completed", "sessionSettled": true})
