@@ -68,6 +68,22 @@ echo "static checks passed"
 
 echo "== live checks"
 cd "$repo"
+# go is not on root's PATH on the hub.
+gobin=$(command -v go || true)
+[[ -n $gobin ]] || gobin=/usr/local/go/bin/go
+[[ -x $gobin ]] || fail "go not found on PATH or at /usr/local/go/bin/go"
+if [[ " ${engines[*]} " == *" claude "* ]]; then
+  # Claude's employee hook runs `<heimdall> hook employee-guard` as the
+  # employee. Build this candidate (never the deployed /usr/local/bin one)
+  # into a 0755 directory the employee can reach; the go test binary is not
+  # the CLI and lives in a root-only build directory.
+  hookdir=$(mktemp -d /var/tmp/heimdall-probe-hook.XXXXXX)
+  trap 'rm -rf "$hookdir"' EXIT
+  chmod 0755 "$hookdir"
+  CGO_ENABLED=0 "$gobin" build -o "$hookdir/heimdall" ./cmd/heimdall || fail "candidate heimdall build failed"
+  chmod 0755 "$hookdir/heimdall"
+  export HEIMDALL_EMPLOYEE_HOOK_BIN=$hookdir/heimdall
+fi
 failed=()
 summary=()
 for engine in "${engines[@]}"; do
@@ -82,7 +98,7 @@ for engine in "${engines[@]}"; do
   status=0
   HEIMDALL_EMPLOYEE_LIVE=1 HEIMDALL_EMPLOYEE_ENGINE=$engine MEMENTO_PROCESSING=1 \
     HEIMDALL_EMPLOYEE_PROBE_CALLER=${PROBE_CALLER:-} HEIMDALL_EMPLOYEE_MCP_DATA=${PROBE_MCP_DATA:-} \
-    go test ./internal/harness -run '^TestEmployeeEngineLive$' -count=1 -v >"$log" 2>&1 || status=$?
+    "$gobin" test ./internal/harness -run '^TestEmployeeEngineLive$' -count=1 -v >"$log" 2>&1 || status=$?
   cat "$log"
   checks=$(grep -o 'PROBE_CHECK [a-z_]*=[A-Z]*' "$log" | sed 's/^PROBE_CHECK //' | tr '\n' ' ' || true)
   rm -f "$log"

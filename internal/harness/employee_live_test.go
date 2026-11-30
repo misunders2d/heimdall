@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,6 +37,7 @@ import (
 //
 //	HEIMDALL_EMPLOYEE_LIVE=1 HEIMDALL_EMPLOYEE_ENGINE=claude \
 //	  [HEIMDALL_EMPLOYEE_PROBE_CALLER=<telegram id> HEIMDALL_EMPLOYEE_MCP_DATA=<data_dir>] \
+//	  HEIMDALL_EMPLOYEE_HOOK_BIN=<candidate heimdall build, claude only> \
 //	  go test ./internal/harness -run '^TestEmployeeEngineLive$' -v -count=1
 func TestEmployeeEngineLive(t *testing.T) {
 	if os.Getenv("HEIMDALL_EMPLOYEE_LIVE") != "1" {
@@ -60,6 +62,20 @@ func TestEmployeeEngineLive(t *testing.T) {
 			return
 		}
 		t.Logf("PROBE_CHECK %s=PASS", name)
+	}
+
+	if engine == "claude" {
+		// Claude's PreToolUse hook runs `<heimdall> hook employee-guard`;
+		// inside go test os.Executable is the test binary (not the CLI, and
+		// 0700 under /tmp), which would deny every Read. Use the candidate
+		// build, checked as the employee before any model turn.
+		bin := os.Getenv("HEIMDALL_EMPLOYEE_HOOK_BIN")
+		if err := checkHookBinary(bin, l.Cred); err != nil {
+			t.Fatalf("probe setup: %v", err)
+		}
+		old := employeeHookBinary
+		employeeHookBinary = func() (string, error) { return bin, nil }
+		t.Cleanup(func() { employeeHookBinary = old })
 	}
 
 	// 1. OS: the employee uid cannot open any owner login store.
@@ -173,6 +189,28 @@ func employeeCannotRead(cred *syscall.Credential, paths []string, control string
 	for _, p := range paths {
 		if as("-r", p) {
 			return fmt.Errorf("%s readable by the employee uid", p)
+		}
+	}
+	return nil
+}
+
+// checkHookBinary runs the candidate hook as the employee: it must allow a
+// shared read and deny an owner credential, as Claude would call it.
+func checkHookBinary(bin string, cred *syscall.Credential) error {
+	if bin == "" || !filepath.IsAbs(bin) {
+		return errors.New("HEIMDALL_EMPLOYEE_HOOK_BIN must name an absolute heimdall build (the probe script builds one)")
+	}
+	for path, want := range map[string]string{SharedRoot + "/AGENTS.md": "allow", ownerHome + "/.codex/auth.json": "deny"} {
+		cmd := exec.Command(bin, "hook", "employee-guard")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
+		cmd.Env = []string{"PATH=/usr/bin:/bin"}
+		cmd.Stdin = strings.NewReader(`{"tool_name":"Read","tool_input":{"file_path":` + strconv.Quote(path) + `}}`)
+		out, err := cmd.Output()
+		if err != nil {
+			return fmt.Errorf("hook %s not runnable as the employee uid: %v", bin, err)
+		}
+		if !strings.Contains(string(out), `"permissionDecision":"`+want+`"`) {
+			return fmt.Errorf("hook %s answered %q for %s, want %s", bin, strings.TrimSpace(string(out)), path, want)
 		}
 	}
 	return nil

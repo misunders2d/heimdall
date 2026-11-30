@@ -27,6 +27,12 @@ func EmployeeCapable(name string) bool {
 	return slices.Contains([]string{"omp", "codex", "claude", "pi"}, name)
 }
 
+// employeeHookBinary is the heimdall binary Claude's employee-guard hook
+// runs. Production: Heimdall itself. The live probe runs inside a go test
+// binary, which is not the heimdall CLI, so it points this at a candidate
+// heimdall build (HEIMDALL_EMPLOYEE_HOOK_BIN in TestEmployeeEngineLive).
+var employeeHookBinary = os.Executable
+
 // employeeServer is one approved business MCP server with the caller's own
 // access-only token, handed to the engine's native MCP configuration.
 type employeeServer struct{ Name, URL, Token string }
@@ -64,7 +70,7 @@ func employeeArgs(name string, l Launch, servers []employeeServer, lease string)
 		// restricted folders still ask, which ends the turn as needs human.
 		return []string{"--no-extensions", "--extension", SharedRoot + "/pi/extensions/privileged-tool-guard.ts", "--extension", SharedRoot + "/pi/extensions/admin-lifecycle-guard.ts", "--extension", SharedRoot + "/heimdall/employee-guard.ts", "--tools", "read"}, nil
 	case "claude":
-		executable, err := os.Executable()
+		executable, err := employeeHookBinary()
 		if err != nil {
 			return nil, err
 		}

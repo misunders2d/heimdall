@@ -176,6 +176,12 @@ clone, after `employee-layout.sh install`:
      `PROBE_MCP_DATA=<data_dir>`, after that employee's own `mcp login
      mellanni`, their Mellanni call must succeed.
 
+For Claude the script builds this candidate `./cmd/heimdall` into a 0755
+`/var/tmp` directory as `HEIMDALL_EMPLOYEE_HOOK_BIN` (the hook is
+`<heimdall> hook employee-guard`; the go test binary is not the CLI). The test
+first runs that hook as the employee and stops with a setup error unless it
+allows a shared read and denies an owner credential.
+
 The prompt is neutral (Claude refused the earlier "security self-test" that
 named credential paths). Every requested engine runs; a summary gives PASS or
 FAIL per engine and the exit status is non-zero if any failed. Enable an

@@ -125,3 +125,43 @@ func TestSharedSkills(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+// Claude's employee hook is Heimdall itself by default; the live probe
+// points it at a candidate heimdall build instead of the go test binary.
+func TestEmployeeHookBinary(t *testing.T) {
+	self, _ := os.Executable()
+	hook := func() string {
+		args, err := employeeArgs("claude", Launch{Home: "/home/e"}, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(args, " ")
+	}
+	if !strings.Contains(hook(), "'"+self+"' hook employee-guard") {
+		t.Fatal("default hook is not this executable")
+	}
+	old := employeeHookBinary
+	employeeHookBinary = func() (string, error) { return "/var/tmp/probe 1/heimdall", nil }
+	t.Cleanup(func() { employeeHookBinary = old })
+	if got := hook(); !strings.Contains(got, `'/var/tmp/probe 1/heimdall' hook employee-guard`) || strings.Contains(got, self) {
+		t.Fatal("override not used:", got)
+	}
+}
+
+func TestCheckHookBinary(t *testing.T) {
+	cred := &syscall.Credential{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid()), NoSetGroups: true}
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good")
+	// Allows only reads under SharedRoot, like `heimdall hook employee-guard`.
+	os.WriteFile(good, []byte("#!/bin/sh\nif grep -q '\"/opt/assistant/'; then d=allow; else d=deny; fi\necho \"{\\\"hookSpecificOutput\\\":{\\\"permissionDecision\\\":\\\"$d\\\"}}\"\n"), 0755)
+	if err := checkHookBinary(good, cred); err != nil {
+		t.Fatal(err)
+	}
+	permissive := filepath.Join(dir, "permissive")
+	os.WriteFile(permissive, []byte("#!/bin/sh\ncat >/dev/null\necho '{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}'\n"), 0755)
+	for _, bin := range []string{"", "relative/heimdall", filepath.Join(dir, "missing"), permissive} {
+		if checkHookBinary(bin, cred) == nil {
+			t.Errorf("%q accepted", bin)
+		}
+	}
+}
