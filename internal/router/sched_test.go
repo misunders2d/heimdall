@@ -258,6 +258,37 @@ func TestJobNoteInPiFirstMessage(t *testing.T) {
 	}
 }
 
+// An employee hears how to propose a job on every turn, not only on a fresh
+// native session (Claude here; employee Pi cannot run in tests): employee Pi turns never truly resume, and without the note
+// the model told an employee scheduling was unavailable (2026-11-30).
+func TestEmployeeJobNoteEveryTurn(t *testing.T) {
+	e := schedEnv(t, []string{"claude"}, "claude")
+	e.stop()
+	dir := t.TempDir()
+	for name, data := range map[string]string{"whitelist.json": `{"users":["7"]}`, "blacklist.json": `{}`, "admins.json": `{}`, "identities.json": `{}`, "capabilities.json": `{}`} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.opt.Access = core.Access{Dir: dir, Mode: core.ModeCorporate}
+	e.opt.EmployeeHarnesses = []string{"claude"}
+	e.start()
+	emp, conv := core.Principal{Platform: "telegram", ID: "7"}, core.ConvKey{Interface: "telegram", Chat: "7"}
+	for _, text := range []string{"hello", "again"} {
+		e.sendIn(emp, conv, text)
+		e.reply()
+	}
+	in := fakeharness.Inputs(e.state)
+	if len(in) != 2 {
+		t.Fatalf("inputs %+v", in)
+	}
+	for i, x := range in {
+		if !strings.Contains(x.Text+x.Context, scheduler.Note) || strings.Contains(x.Text+x.Context, scheduler.OwnerNote) {
+			t.Fatalf("employee input %d text %q context %q", i, x.Text, x.Context)
+		}
+	}
+}
+
 // A Pi extension asking for interactive input (the pack's ask_user_question,
 // an approval, a sign-in) in a scheduled run ends the run at once: failed
 // with the needs_human cause in history, and a notice to the creator.

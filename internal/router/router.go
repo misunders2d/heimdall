@@ -1859,8 +1859,11 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 		}
 		note := ""
 		if c.r.opt.Jobs != nil && t.job == nil && t.review == nil && !t.detached && !batch[0].row.MCPControl {
-			// A new native session learns once how to propose a job.
-			if !sess.Resume {
+			// A new native session learns once how to propose a job. Employees
+			// get it every turn: they have no scheduler tool, and employee Pi
+			// turns run in a fresh directory, so Pi's --continue starts a new
+			// session and an earlier note is gone (Ruslan, 2026-11-30).
+			if !sess.Resume || t.role != core.RoleOwner {
 				note = scheduler.Note
 				if t.role == core.RoleOwner {
 					note = scheduler.OwnerNote
