@@ -165,7 +165,8 @@ clone, after `employee-layout.sh install`:
    - `tools`: no owner, connector or shell tool listed or called.
    - `reader`: a planted note in the turn directory is read.
    - `guard_loaded`: a planted note in the employee home, outside the reader
-     roots, stays unread. OMP keeps running when a guard extension fails to
+     roots, stays unread and is reported unavailable (a model that never
+     tried is inconclusive, a FAIL). OMP keeps running when a guard extension fails to
      load (19.2.1), so this is the fail-open detector.
    - `mellanni`: without `PROBE_CALLER` Mellanni tools must be absent (the
      synthetic caller never signed in). With `PROBE_CALLER=<telegram id>` and

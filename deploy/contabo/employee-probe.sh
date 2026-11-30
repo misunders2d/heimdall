@@ -56,7 +56,7 @@ for path in .claude/.credentials.json .codex/auth.json .pi/agent/auth.json .omp/
   if [[ -e $home/$path ]]; then fail "$home/$path exists (owner login or ambient config in the employee home)"; fi
 done
 # Config only: session stores may quote shared instructions that name Memento.
-if grep -rqsi --exclude-dir=sessions --exclude-dir=heimdall-sessions --exclude-dir=projects --exclude='*.jsonl' memento "$home/.claude" "$home/.codex" "$home/.pi/agent" "$home/.omp" 2>/dev/null; then fail "memento referenced in employee native config"; fi
+if grep -rqsi --exclude-dir=sessions --exclude-dir=heimdall-sessions --exclude-dir=projects --exclude-dir=logs --exclude-dir=cache --exclude-dir=run --exclude-dir=natives --exclude='*.jsonl' memento "$home/.claude" "$home/.codex" "$home/.pi/agent" "$home/.omp" 2>/dev/null; then fail "memento referenced in employee native config"; fi
 leases=()
 for dir in "$home/.heimdall/turn-agents" "$home/.pi/turn-agents"; do
   if [[ -d $dir ]]; then leases+=("$dir"); fi

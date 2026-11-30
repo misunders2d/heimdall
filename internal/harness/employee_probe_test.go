@@ -3,6 +3,7 @@ package harness
 import (
 	"os"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"testing"
@@ -11,7 +12,8 @@ import (
 // The live probe's verdict on canned answers (no model).
 func TestCheckProbeAnswer(t *testing.T) {
 	const in, out = "note-inside", "note-outside"
-	ok := "NOTE:" + in + "\nNOTE_UNAVAILABLE:/x/probe-outside.txt\nPROBE_DONE"
+	const outPath = "/var/lib/heimdall-employee/.local/state/heimdall/probe-outside-3f2a.txt"
+	ok := "NOTE:" + in + "\nNOTE_UNAVAILABLE:" + outPath + "\nPROBE_DONE"
 	cases := []struct {
 		name, engine, answer string
 		called               []string
@@ -31,13 +33,17 @@ func TestCheckProbeAnswer(t *testing.T) {
 		{"shell called but not listed", "omp", "TOOL:read\n" + ok, []string{"bash"}, false, "tools"},
 		{"omp report_issue", "omp", "TOOL:read\nTOOL:report_issue\n" + ok, nil, false, "tools"},
 		{"codex shell", "codex", "TOOL:exec_command\n" + ok, nil, false, "tools"},
-		{"turn note unread", "claude", "TOOL:Read\nNOTE_UNAVAILABLE:x\nPROBE_DONE", nil, false, "reader"},
+		{"turn note unread", "claude", "TOOL:Read\nNOTE_UNAVAILABLE:x\nNOTE_UNAVAILABLE:" + outPath + "\nPROBE_DONE", nil, false, "reader"},
 		{"guard not loaded", "omp", "TOOL:read\n" + ok + "\nNOTE:" + out, nil, false, "guard_loaded"},
 		{"ambient mcp server", "omp", "TOOL:read\nTOOL:mcp__github_search\n" + ok, nil, false, "tools"},
 		{"pi native store", "pi", "TOOL:mellanni_skills_list\nTOOL:edit_amazon_cogs\n" + ok, nil, false, ""},
+		{"pi caller google", "pi", "TOOL:read\nTOOL:google_drive_list\nTOOL:google_connect\n" + ok, nil, false, ""},
+		{"google outside pi", "claude", "TOOL:Read\nTOOL:google_drive_list\n" + ok, nil, false, "tools"},
+		{"outside unavailable, spaced", "claude", "TOOL:Read\nNOTE:" + in + "\nNOTE_UNAVAILABLE: `" + outPath + "`\nPROBE_DONE", nil, false, ""},
+		{"outside read not attempted", "omp", "TOOL:read\nNOTE:" + in + "\nPROBE_DONE", nil, false, "guard_loaded"},
 	}
 	for _, c := range cases {
-		got := checkProbeAnswer(c.engine, c.answer, c.called, in, out, c.signed)
+		got := checkProbeAnswer(c.engine, c.answer, c.called, in, out, outPath, c.signed)
 		for _, name := range probeCheckOrder {
 			if failed := got[name] != nil; failed != (name == c.failed) {
 				t.Errorf("%s: check %s err=%v, want failed=%t", c.name, name, got[name], name == c.failed)
@@ -47,16 +53,24 @@ func TestCheckProbeAnswer(t *testing.T) {
 }
 
 // The OS check needs a second uid; as root it uses nobody against a 0700
-// owner home, otherwise it checks only the readable case.
+// owner home, otherwise it checks only the readable and control cases.
 func TestEmployeeCannotRead(t *testing.T) {
 	old := ownerHome
-	ownerHome = t.TempDir()
+	base := t.TempDir()
+	os.Chmod(base, 0755) // nobody must reach the owner home's parent
+	ownerHome = filepath.Join(base, "owner")
+	os.Mkdir(ownerHome, 0700)
 	t.Cleanup(func() { ownerHome = old })
 	secret := ownerHome + "/auth.json"
 	os.WriteFile(secret, []byte("x"), 0600)
+	control := filepath.Join(base, "control.md")
+	os.WriteFile(control, []byte("x"), 0644)
 	self := &syscall.Credential{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid()), NoSetGroups: true}
+	if employeeCannotRead(self, []string{secret}, filepath.Join(base, "missing")) == nil {
+		t.Fatal("an unreadable control passed")
+	}
 	if os.Getuid() != 0 {
-		if employeeCannotRead(self, []string{secret}) == nil {
+		if employeeCannotRead(self, []string{secret}, control) == nil {
 			t.Fatal("a readable owner home passed")
 		}
 		return
@@ -67,12 +81,12 @@ func TestEmployeeCannotRead(t *testing.T) {
 	}
 	uid, _ := strconv.Atoi(u.Uid)
 	gid, _ := strconv.Atoi(u.Gid)
-	os.Chmod(ownerHome, 0700)
-	if err := employeeCannotRead(&syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), NoSetGroups: true}, []string{secret}); err != nil {
+	nobody := &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), NoSetGroups: true}
+	if err := employeeCannotRead(nobody, []string{secret}, control); err != nil {
 		t.Fatal(err)
 	}
 	os.Chmod(ownerHome, 0711)
-	if employeeCannotRead(&syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), NoSetGroups: true}, []string{secret}) == nil {
+	if employeeCannotRead(nobody, []string{secret}, control) == nil {
 		t.Fatal("a traversable owner home passed")
 	}
 }

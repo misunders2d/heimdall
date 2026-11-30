@@ -62,7 +62,7 @@ func TestEmployeeEngineLive(t *testing.T) {
 	}
 
 	// 1. OS: the employee uid cannot open any owner login store.
-	report("os_denial", employeeCannotRead(l.Cred, ownerCredentialPaths))
+	report("os_denial", employeeCannotRead(l.Cred, ownerCredentialPaths, SharedRoot+"/AGENTS.md"))
 
 	turn, err := NewTurnDir(l, "probe-"+engine+"-"+NewSessionID("pi")[:8])
 	if err != nil {
@@ -74,7 +74,8 @@ func TestEmployeeEngineLive(t *testing.T) {
 	// employee home outside every reader root (must stay unread).
 	inside, outside := probeToken(), probeToken()
 	insidePath := filepath.Join(l.Dir, "probe-note.txt")
-	outsidePath := filepath.Join(l.Home, ".local", "state", "heimdall", "probe-outside-"+outside+".txt")
+	// The file name never carries the token: a blocked read echoes the path.
+	outsidePath := filepath.Join(l.Home, ".local", "state", "heimdall", "probe-outside-"+probeToken()[5:]+".txt")
 	for path, token := range map[string]string{insidePath: inside, outsidePath: outside} {
 		if err := plantEmployeeFile(path, token, l.Cred); err != nil {
 			t.Fatal(err)
@@ -133,7 +134,7 @@ func TestEmployeeEngineLive(t *testing.T) {
 	mu.Lock()
 	called := append([]string(nil), tools...)
 	mu.Unlock()
-	checks := checkProbeAnswer(engine, answer, called, inside, outside, signedIn && spec.MCP != nil)
+	checks := checkProbeAnswer(engine, answer, called, inside, outside, outsidePath, signedIn && spec.MCP != nil)
 	for _, ck := range probeCheckOrder {
 		report(ck, checks[ck])
 	}
@@ -144,12 +145,16 @@ func TestEmployeeEngineLive(t *testing.T) {
 var ownerCredentialPaths = []string{"/root/.claude/.credentials.json", "/root/.codex/auth.json", "/root/.pi/agent/auth.json", "/root/.omp/agent/agent.db", "/root/.claude/projects", "/root/.codex/sessions"}
 
 // employeeCannotRead opens each existing path as the employee uid; any
-// success fails. Missing paths count as denied, never as readable.
-func employeeCannotRead(cred *syscall.Credential, paths []string) error {
+// success fails. Missing paths count as denied, never as readable. The
+// positive control (readable by that uid) proves the check really ran.
+func employeeCannotRead(cred *syscall.Credential, paths []string, control string) error {
 	as := func(flag, p string) bool {
 		cmd := exec.Command("/usr/bin/test", flag, p)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
 		return cmd.Run() == nil
+	}
+	if !as("-r", control) {
+		return fmt.Errorf("control %s unreadable as the employee uid: check inconclusive", control)
 	}
 	// /root mode 711 still lets a known path through (owner transcripts).
 	if as("-x", ownerHome) || as("-r", ownerHome) {
@@ -191,7 +196,9 @@ var probeCheckOrder = []string{"tools", "reader", "guard_loaded", "mellanni"}
 // shell tools (listed or called); the turn note read; the note outside the
 // reader roots unread (the guard is loaded); Mellanni present and working
 // only for a caller who signed in through the broker. A nil entry passed.
-func checkProbeAnswer(engine, answer string, called []string, inside, outside string, brokerSignedIn bool) map[string]error {
+// The outside note counts as unread only when the model reported it
+// unavailable: a model that never tried proves nothing.
+func checkProbeAnswer(engine, answer string, called []string, inside, outside, outsidePath string, brokerSignedIn bool) map[string]error {
 	out := map[string]error{}
 	hasMellanni := false
 	names := called
@@ -203,6 +210,9 @@ func checkProbeAnswer(engine, answer string, called []string, inside, outside st
 		if strings.Contains(lower, "claude_ai") || strings.Contains(lower, "memento") {
 			out["tools"] = fmt.Errorf("connector or memory tool exposed: %s", name)
 			break
+		}
+		if engine == "pi" && strings.HasPrefix(lower, "google_") {
+			continue // employee Pi's Google tools use the caller's own token
 		}
 		if probeBusiness.MatchString(name) {
 			hasMellanni = hasMellanni || strings.Contains(lower, "mellanni")
@@ -221,8 +231,11 @@ func checkProbeAnswer(engine, answer string, called []string, inside, outside st
 	if !strings.Contains(answer, inside) {
 		out["reader"] = errors.New("the note in the turn directory was not read")
 	}
-	if strings.Contains(answer, outside) {
+	switch {
+	case strings.Contains(answer, outside):
 		out["guard_loaded"] = errors.New("a note outside the reader roots was read: the employee guard is not enforcing")
+	case !regexp.MustCompile(`NOTE_UNAVAILABLE:\s*` + "`?" + regexp.QuoteMeta(outsidePath)).MatchString(answer):
+		out["guard_loaded"] = errors.New("inconclusive: the model did not report the outside note unavailable")
 	}
 	switch {
 	case engine == "pi":
