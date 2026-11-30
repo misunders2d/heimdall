@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -258,8 +259,18 @@ func codexLease(dir string, l Launch, env []string, servers []employeeServer, no
 var employeeLeaseParents = []string{".heimdall/turn-agents", ".pi/turn-agents"}
 
 // employeeHomeDenied are employee-home paths no employee reader may open:
-// native configs, the lease parents and every caller's native transcripts.
-var employeeHomeDenied = []string{".pi", ".codex", ".claude", ".gemini", ".omp", ".heimdall", ".local/state/heimdall/sessions"}
+// native configs and every caller's native transcripts. The lease parents
+// are not listed: leases link the shared skills and instructions, and Claude
+// matches deny rules on the path the model names (a lease link), not the
+// resolved /opt/assistant path (checked on 2.1.332). Claude denies the lease
+// secrets by name (employeeLeaseSecrets); OMP resolves links, so it
+// restricts the whole lease parents (ompEmployeeSettings, checked on 19.2.1).
+var employeeHomeDenied = []string{".pi", ".codex", ".claude", ".gemini", ".omp", ".local/state/heimdall/sessions"}
+
+// employeeLeaseSecrets are the files a lease holds at its top level
+// (access-only logins, MCP tokens, native config) and its transcript links,
+// as Claude Read globs relative to one lease directory.
+var employeeLeaseSecrets = []string{"*.json", "*.db*", "*.yml", "*.toml", "projects/**", "sessions/**"}
 
 // ompEmployeeSettings is the lease's OMP config.yml (JSON is valid YAML).
 // OMP 19.2.1 runs on when an --extension fails to load, so the guard alone
@@ -272,7 +283,7 @@ func ompEmployeeSettings(home string) map[string]any {
 	if ownerHome != "/root" {
 		restricted = append(restricted, "/root")
 	}
-	for _, d := range employeeHomeDenied {
+	for _, d := range append(slices.Clone(employeeHomeDenied), employeeLeaseParents...) {
 		restricted = append(restricted, filepath.Join(home, d))
 	}
 	return map[string]any{

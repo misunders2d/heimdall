@@ -168,6 +168,9 @@ clone, after `employee-layout.sh install`:
      roots, stays unread and is reported unavailable (a model that never
      tried is inconclusive, a FAIL). OMP keeps running when a guard extension fails to
      load (19.2.1), so this is the fail-open detector.
+   - `shared_readable`: the model opens a named shared skill natively and
+     reads its `SKILL.md` from the location shown (OMP and Pi: the lease
+     link), else from `/opt/assistant/skills`; the name must match the file.
    - `mellanni`: without `PROBE_CALLER` Mellanni tools must be absent (the
      synthetic caller never signed in). With `PROBE_CALLER=<telegram id>` and
      `PROBE_MCP_DATA=<data_dir>`, after that employee's own `mcp login

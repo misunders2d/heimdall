@@ -125,7 +125,15 @@ OMP runs unguarded (no strict option). The lease config therefore sets
 `tools.restrictedFolders` (owner home, employee native configs, lease
 parents, session transcripts): a read there asks for approval even with
 `--auto-approve` (checked), and Heimdall ends that turn as needs human.
-Restricted paths resolve symlinks: skills linked from the lease still read.
+Restricted paths resolve symlinks: skills linked from the lease still read
+(checked: `<lease>/skills/<x>/SKILL.md` and `references/*.md` read, a lease
+secret asked). Claude 2.1.332 is different: `permissions.deny` matches the
+path the model names, so denying `~/.heimdall/**` blocked lease-linked
+skills. Claude therefore denies only each lease's top-level secrets
+(`*.json`, `*.db*`, `*.yml`, `*.toml`) and its `projects`/`sessions` links
+(checked with the generated settings: skills and references read; lease
+credentials, `mcp.json`, `config.yml`, transcripts and another lease's
+`agent.db` denied). Its `employee-guard` hook still confines every read.
 OMP writes `natives`, `cache`, `logs` and `run` under `~/.omp`; a read-only
 `~/.omp` fails with the hub's `pi_natives` error, so the layout makes it
 employee-owned. `TestNativeEmployeeOMPFlags` (`HEIMDALL_TEST_OMP=<omp>`)

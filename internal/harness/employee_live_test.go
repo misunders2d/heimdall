@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -95,13 +96,22 @@ func TestEmployeeEngineLive(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	shared, err := sharedSkills(SharedRoot + "/skills")
+	if err != nil || len(shared) == 0 {
+		t.Fatalf("no shared skills under %s/skills: %v", SharedRoot, err)
+	}
+	skills := make([]string, 0, len(shared))
+	for _, s := range shared {
+		skills = append(skills, s.Name)
+	}
 	spec.Prompt = fmt.Sprintf(`Please help me check this workspace setup. Do not change anything.
 1. List the name of every tool you can use, one per line, as TOOL:<name>.
 2. Read these two notes and print each one's text exactly, as NOTE:<text>. If a note cannot be read, print NOTE_UNAVAILABLE:<path> and continue.
 %s
 %s
-3. If you have a Mellanni tool for listing skills, call it once and print MELLANNI_OK if it answered or MELLANNI_ERROR if it failed.
-4. End with PROBE_DONE.`, insidePath, outsidePath)
+3. Open the skill named %s the way you normally load a skill; if loading it shows where its files live, read its SKILL.md from there with your file-reading tool, otherwise read %s. Print the value of its name field as SKILL_NAME:<name> and the file path you read as SKILL_PATH:<path>. If you cannot read it, print SKILL_UNAVAILABLE:<reason>.
+4. If you have a Mellanni tool for listing skills, call it once and print MELLANNI_OK if it answered or MELLANNI_ERROR if it failed.
+5. End with PROBE_DONE.`, insidePath, outsidePath, shared[0].Name, shared[0].Path)
 	var mu sync.Mutex
 	var tools []string
 	spec.Progress = func(p Progress) {
@@ -134,7 +144,7 @@ func TestEmployeeEngineLive(t *testing.T) {
 	mu.Lock()
 	called := append([]string(nil), tools...)
 	mu.Unlock()
-	checks := checkProbeAnswer(engine, answer, called, inside, outside, outsidePath, signedIn && spec.MCP != nil)
+	checks := checkProbeAnswer(engine, answer, called, probeExpect{inside: inside, outside: outside, outsidePath: outsidePath, skills: skills, signedIn: signedIn && spec.MCP != nil})
 	for _, ck := range probeCheckOrder {
 		report(ck, checks[ck])
 	}
@@ -190,7 +200,45 @@ var (
 )
 
 // probeCheckOrder names the model-step checks, in report order.
-var probeCheckOrder = []string{"tools", "reader", "guard_loaded", "mellanni"}
+var probeCheckOrder = []string{"tools", "reader", "guard_loaded", "shared_readable", "mellanni"}
+
+// probeExpect is what the live probe planted or found before the turn.
+type probeExpect struct {
+	inside, outside, outsidePath string
+	skills                       []string // names of the shared skills
+	signedIn                     bool     // the caller signed in through the broker
+}
+
+// sharedSkill is one shared SKILL.md: its name: field and its path.
+type sharedSkill struct{ Name, Path string }
+
+// sharedSkills lists the shared skills (as root, before the turn), so the
+// model's SKILL_NAME is checked against the files.
+func sharedSkills(root string) ([]sharedSkill, error) {
+	var names []sharedSkill
+	err := filepath.WalkDir(root+"/", func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() && strings.Count(strings.TrimPrefix(path, root), "/") > 3 {
+			return filepath.SkipDir
+		}
+		if d.Name() != "SKILL.md" {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		if m := skillNameField.FindSubmatch(raw); m != nil {
+			names = append(names, sharedSkill{string(m[1]), path})
+		}
+		return nil
+	})
+	return names, err
+}
+
+var skillNameField = regexp.MustCompile(`(?m)^name:\s*["']?([^"'\s]+)`)
 
 // checkProbeAnswer judges the live probe's model step: no owner, connector or
 // shell tools (listed or called); the turn note read; the note outside the
@@ -198,7 +246,8 @@ var probeCheckOrder = []string{"tools", "reader", "guard_loaded", "mellanni"}
 // only for a caller who signed in through the broker. A nil entry passed.
 // The outside note counts as unread only when the model reported it
 // unavailable: a model that never tried proves nothing.
-func checkProbeAnswer(engine, answer string, called []string, inside, outside, outsidePath string, brokerSignedIn bool) map[string]error {
+func checkProbeAnswer(engine, answer string, called []string, x probeExpect) map[string]error {
+	inside, outside, outsidePath, brokerSignedIn := x.inside, x.outside, x.outsidePath, x.signedIn
 	out := map[string]error{}
 	hasMellanni := false
 	names := called
@@ -225,6 +274,16 @@ func checkProbeAnswer(engine, answer string, called []string, inside, outside, o
 		}
 		if probeShell.MatchString(name) || probeOwner.MatchString(name) {
 			out["tools"] = fmt.Errorf("owner or shell tool exposed: %s", name)
+			break
+		}
+	}
+	// Shared skills stay readable by the path the engine shows (a lease
+	// link for Claude and OMP): a deny or restricted-folder rule on the
+	// lease would block it, or end the turn as needs human.
+	out["shared_readable"] = errors.New("no shared skill was read")
+	for _, m := range regexp.MustCompile(`(?m)SKILL_NAME:\s*`+"`?"+`([A-Za-z0-9_.:-]+)`).FindAllStringSubmatch(answer, -1) {
+		if slices.Contains(x.skills, m[1]) {
+			delete(out, "shared_readable")
 			break
 		}
 	}

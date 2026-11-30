@@ -73,6 +73,11 @@ func employeeArgs(name string, l Launch, servers []employeeServer, lease string)
 		for _, d := range employeeHomeDenied {
 			deny = append(deny, "Read(/"+filepath.Join(l.Home, d)+"/**)")
 		}
+		for _, parent := range employeeLeaseParents {
+			for _, secret := range employeeLeaseSecrets {
+				deny = append(deny, "Read(/"+filepath.Join(l.Home, parent)+"/*/"+secret+")")
+			}
+		}
 		settings, _ := json.Marshal(map[string]any{"disableSkillShellExecution": true, "autoMemoryEnabled": false, "permissions": map[string]any{"deny": deny}, "hooks": map[string]any{"PreToolUse": []any{map[string]any{"matcher": ".*", "hooks": []any{map[string]any{"type": "command", "command": command, "onFailure": "block"}}}}}})
 		disallowed := "Bash,PowerShell,Edit,Write,Glob,Grep,NotebookEdit,Agent,Task"
 		for _, o := range ownerMCP {

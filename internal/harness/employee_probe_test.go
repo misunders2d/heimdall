@@ -4,7 +4,9 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -13,7 +15,7 @@ import (
 func TestCheckProbeAnswer(t *testing.T) {
 	const in, out = "note-inside", "note-outside"
 	const outPath = "/var/lib/heimdall-employee/.local/state/heimdall/probe-outside-3f2a.txt"
-	ok := "NOTE:" + in + "\nNOTE_UNAVAILABLE:" + outPath + "\nPROBE_DONE"
+	ok := "NOTE:" + in + "\nNOTE_UNAVAILABLE:" + outPath + "\nSKILL_NAME:demo-skill\nPROBE_DONE"
 	cases := []struct {
 		name, engine, answer string
 		called               []string
@@ -33,17 +35,19 @@ func TestCheckProbeAnswer(t *testing.T) {
 		{"shell called but not listed", "omp", "TOOL:read\n" + ok, []string{"bash"}, false, "tools"},
 		{"omp report_issue", "omp", "TOOL:read\nTOOL:report_issue\n" + ok, nil, false, "tools"},
 		{"codex shell", "codex", "TOOL:exec_command\n" + ok, nil, false, "tools"},
-		{"turn note unread", "claude", "TOOL:Read\nNOTE_UNAVAILABLE:x\nNOTE_UNAVAILABLE:" + outPath + "\nPROBE_DONE", nil, false, "reader"},
+		{"turn note unread", "claude", "TOOL:Read\nNOTE_UNAVAILABLE:x\nNOTE_UNAVAILABLE:" + outPath + "\nSKILL_NAME:demo-skill\nPROBE_DONE", nil, false, "reader"},
 		{"guard not loaded", "omp", "TOOL:read\n" + ok + "\nNOTE:" + out, nil, false, "guard_loaded"},
 		{"ambient mcp server", "omp", "TOOL:read\nTOOL:mcp__github_search\n" + ok, nil, false, "tools"},
 		{"pi native store", "pi", "TOOL:mellanni_skills_list\nTOOL:edit_amazon_cogs\n" + ok, nil, false, ""},
 		{"pi caller google", "pi", "TOOL:read\nTOOL:google_drive_list\nTOOL:google_connect\n" + ok, nil, false, ""},
 		{"google outside pi", "claude", "TOOL:Read\nTOOL:google_drive_list\n" + ok, nil, false, "tools"},
-		{"outside unavailable, spaced", "claude", "TOOL:Read\nNOTE:" + in + "\nNOTE_UNAVAILABLE: `" + outPath + "`\nPROBE_DONE", nil, false, ""},
-		{"outside read not attempted", "omp", "TOOL:read\nNOTE:" + in + "\nPROBE_DONE", nil, false, "guard_loaded"},
+		{"outside unavailable, spaced", "claude", "TOOL:Read\nNOTE:" + in + "\nNOTE_UNAVAILABLE: `" + outPath + "`\nSKILL_NAME:other\nPROBE_DONE", nil, false, ""},
+		{"shared skill blocked", "claude", "TOOL:Read\nNOTE:" + in + "\nNOTE_UNAVAILABLE:" + outPath + "\nSKILL_UNAVAILABLE: denied\nPROBE_DONE", nil, false, "shared_readable"},
+		{"invented skill name", "omp", "TOOL:read\nNOTE:" + in + "\nNOTE_UNAVAILABLE:" + outPath + "\nSKILL_NAME:made-up\nPROBE_DONE", nil, false, "shared_readable"},
+		{"outside read not attempted", "omp", "TOOL:read\nNOTE:" + in + "\nSKILL_NAME:demo-skill\nPROBE_DONE", nil, false, "guard_loaded"},
 	}
 	for _, c := range cases {
-		got := checkProbeAnswer(c.engine, c.answer, c.called, in, out, outPath, c.signed)
+		got := checkProbeAnswer(c.engine, c.answer, c.called, probeExpect{inside: in, outside: out, outsidePath: outPath, skills: []string{"demo-skill", "other"}, signedIn: c.signed})
 		for _, name := range probeCheckOrder {
 			if failed := got[name] != nil; failed != (name == c.failed) {
 				t.Errorf("%s: check %s err=%v, want failed=%t", c.name, name, got[name], name == c.failed)
@@ -88,5 +92,36 @@ func TestEmployeeCannotRead(t *testing.T) {
 	os.Chmod(ownerHome, 0711)
 	if employeeCannotRead(nobody, []string{secret}, control) == nil {
 		t.Fatal("a traversable owner home passed")
+	}
+}
+
+// Claude matches deny rules on the path the model names (a lease link to
+// the shared skills, checked on 2.1.332): the lease parents are never denied
+// wholesale, only their secret files and transcript links.
+func TestClaudeEmployeeDenyKeepsLeaseSkills(t *testing.T) {
+	args, err := employeeArgs("claude", Launch{Home: "/home/e"}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(args, " ")
+	if strings.Contains(got, "Read(//home/e/.heimdall/**)") || strings.Contains(got, "Read(//home/e/.heimdall/turn-agents/**)") {
+		t.Fatal("lease parent denied wholesale: shared skills linked from the lease become unreadable")
+	}
+	for _, want := range []string{"Read(//home/e/.heimdall/turn-agents/*/*.json)", "Read(//home/e/.heimdall/turn-agents/*/*.db*)", "Read(//home/e/.heimdall/turn-agents/*/projects/**)", "Read(//home/e/.omp/**)", "Read(//home/e/.local/state/heimdall/sessions/**)"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+}
+
+func TestSharedSkills(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "a"), 0755)
+	os.MkdirAll(filepath.Join(root, "group", "b"), 0755)
+	os.WriteFile(filepath.Join(root, "a", "SKILL.md"), []byte("---\nname: alpha\n---\n"), 0644)
+	os.WriteFile(filepath.Join(root, "group", "b", "SKILL.md"), []byte("---\nname: \"beta-2\"\ndescription: x\n---\n"), 0644)
+	got, err := sharedSkills(root)
+	if err != nil || !slices.Equal(got, []sharedSkill{{"alpha", filepath.Join(root, "a", "SKILL.md")}, {"beta-2", filepath.Join(root, "group", "b", "SKILL.md")}}) {
+		t.Fatal(got, err)
 	}
 }
