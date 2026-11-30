@@ -2056,6 +2056,22 @@ func TestHubEmployeeValidationGateAndUnknownAdmission(t *testing.T) {
 	}
 }
 
+// MEL-846: employees never pick an engine. An engine first in the default
+// order but not in employee_harnesses (Codex until its sandbox passes) is
+// skipped and the next allowed engine answers, with no note about the skip.
+func TestEmployeeDefaultOrderSkipsDisabledEngine(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"codex", "claude"}, "codex", "claude")
+	e.stop()
+	e.opt.EmployeeHarnesses = []string{"omp", "claude", "pi"}
+	e.start()
+	e.send(employee, "c1", "synthetic")
+	out := e.reply()
+	want(t, out, "claude#1")
+	if strings.Contains(out.Text, "not enabled") || strings.Contains(out.Text, "codex") {
+		t.Fatalf("skip leaked into the reply: %q", out.Text)
+	}
+}
+
 func TestStandaloneEmployeeValidationGate(t *testing.T) {
 	e := setup(t, core.ModeCorporate, []string{"omp"}, "omp")
 	e.stop()

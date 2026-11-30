@@ -623,7 +623,7 @@ func TestEmployeeOMPTurnDirectoryResume(t *testing.T) {
 				t.Fatal(err)
 			}
 			args := strings.Join(actual.Args, " ")
-			if actual.TurnDir != nextDir.Path() || actual.Memory != "1" || actual.Restricted != "1" || !strings.Contains(args, "--no-mcp") || !strings.Contains(args, "--tools read") || !strings.Contains(args, "--no-extensions") {
+			if actual.TurnDir != nextDir.Path() || actual.Memory != "1" || actual.Restricted != "1" || strings.Contains(args, "--no-mcp") || !strings.Contains(args, "employee-guard.ts") || !strings.Contains(args, "--tools read") || !strings.Contains(args, "--no-extensions") {
 				t.Fatalf("employee restrictions changed: %+v", actual)
 			}
 			cancel()

@@ -1,12 +1,14 @@
 package harness
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -53,10 +55,14 @@ func TestEmployeeEnginesExposeCallerMCP(t *testing.T) {
 				t.Error("codex emits a second mcp_servers table")
 			}
 		case "omp":
-			if strings.Contains(got, "--no-mcp") || strings.Contains(got, ",mcp__*") {
-				t.Error("omp MCP switched off", got)
+			// OMP 19.2.1 refuses these at start ("unknown flags"), and
+			// --no-tools refuses the -e guards.
+			for _, gone := range []string{"--no-mcp", "--exclude-tools", "--no-approve", "--no-tools"} {
+				if slices.Contains(args, gone) {
+					t.Errorf("omp passes removed flag %s", gone)
+				}
 			}
-			for _, want := range []string{"mcp__t3_*", "mcp__memento_*", "mcp__slack_*", "/opt/assistant/heimdall/employee-guard.ts", "--tools|read"} {
+			for _, want := range []string{"--no-extensions|", "--extension|/opt/assistant/pi/extensions/privileged-tool-guard.ts", "--extension|/opt/assistant/pi/extensions/admin-lifecycle-guard.ts", "--extension|/opt/assistant/heimdall/employee-guard.ts", "--tools|read"} {
 				if !strings.Contains(got, want) {
 					t.Errorf("omp missing %s", want)
 				}
@@ -65,7 +71,9 @@ func TestEmployeeEnginesExposeCallerMCP(t *testing.T) {
 		// Nothing approved and connected: MCP stays fully off.
 		args, _ = employeeArgs(name, l, nil, lease)
 		got = strings.Join(args, "|")
-		if name == "claude" && (!strings.Contains(got, "mcp__*") || !strings.Contains(got, `{"mcpServers":{}}`)) || name == "omp" && !strings.Contains(got, "--no-mcp") {
+		// OMP: no lease mcp.json is written (TestOMPLeaseAccessOnly), so its
+		// arguments are the same with or without servers.
+		if name == "claude" && (!strings.Contains(got, "mcp__*") || !strings.Contains(got, `{"mcpServers":{}}`)) {
 			t.Errorf("%s without servers keeps MCP: %s", name, got)
 		}
 	}
@@ -301,9 +309,36 @@ func TestOMPLeaseAccessOnly(t *testing.T) {
 		MCP      struct {
 			Project *bool `json:"enableProjectConfig"`
 		} `json:"mcp"`
+		Dev struct {
+			AutoQA *bool `json:"autoqa"`
+		} `json:"dev"`
+		Tools struct {
+			Restricted []string `json:"restrictedFolders"`
+		} `json:"tools"`
 	}
 	if json.Unmarshal([]byte(readJSONFile(t, filepath.Join(dir, "config.yml"))), &cfg) != nil || cfg.MCP.Project == nil || *cfg.MCP.Project {
 		t.Fatal("OMP project MCP config not disabled")
+	}
+	// report_issue posts to OMP's own service: off.
+	if cfg.Dev.AutoQA == nil || *cfg.Dev.AutoQA {
+		t.Fatal("OMP dev.autoqa not disabled")
+	}
+	// A guard that fails to load leaves OMP running (19.2.1): reads of
+	// leases, native configs, transcripts and the owner home still ask,
+	// which ends the turn as needs human.
+	want := []string{ownerHome, "/root"}
+	for _, d := range append(slices.Clone(employeeLeaseParents), employeeHomeDenied...) {
+		want = append(want, filepath.Join(l.Home, d))
+	}
+	for _, w := range want {
+		covered := slices.ContainsFunc(cfg.Tools.Restricted, func(r string) bool { return w == r || strings.HasPrefix(w, r+"/") })
+		if !covered {
+			t.Fatalf("OMP restrictedFolders does not cover %s: %v", w, cfg.Tools.Restricted)
+		}
+	}
+	// The caller's own turn directory stays readable without approval.
+	if slices.ContainsFunc(cfg.Tools.Restricted, func(r string) bool { return l.Dir == r || strings.HasPrefix(l.Dir, r+"/") }) {
+		t.Fatal("OMP turn directory restricted")
 	}
 	for _, p := range []string{"claude", "codex", "cursor", "gemini", "mcp-json", "vscode", "windsurf", "opencode", "claude-plugins"} {
 		if !slices.Contains(cfg.Disabled, p) {
@@ -354,4 +389,48 @@ func TestLeasedEmployeesAreNeverWarm(t *testing.T) {
 			t.Errorf("%+v: warm=%t", tc, got)
 		}
 	}
+}
+
+// The generated employee OMP launch starts on the installed binary: OMP
+// 19.2.1 refused the old flags with "unknown flags" in every employee turn,
+// while `--help` accepted them. Opt-in: HEIMDALL_TEST_OMP=<omp binary>.
+func TestNativeEmployeeOMPFlags(t *testing.T) {
+	bin := os.Getenv("HEIMDALL_TEST_OMP")
+	if bin == "" {
+		t.Skip("set HEIMDALL_TEST_OMP for installed-binary validation")
+	}
+	home := t.TempDir()
+	agent := filepath.Join(home, "agent")
+	os.MkdirAll(agent, 0700)
+	cfg, _ := json.Marshal(ompEmployeeSettings(home))
+	os.WriteFile(filepath.Join(agent, "config.yml"), cfg, 0600)
+	policy, err := employeeArgs("omp", Launch{Home: home}, nil, agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := append(slices.Clone(defs["omp"].args), "--session-dir", filepath.Join(home, "s"), "--continue", "--model", "openai/gpt-4o")
+	args = append(args, policy...)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = home
+	cmd.Env = []string{"HOME=" + home, "PI_CODING_AGENT_DIR=" + agent, "PATH=/usr/bin:/bin", "OPENAI_API_KEY=dummy", "MEMENTO_PROCESSING=1"}
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, _ := cmd.StdoutPipe()
+	in, _ := cmd.StdinPipe()
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { in.Close(); cmd.Process.Kill(); cmd.Wait() }()
+	sc := bufio.NewScanner(out)
+	sc.Buffer(make([]byte, 1<<20), 1<<24)
+	for sc.Scan() {
+		if strings.Contains(sc.Text(), `"type":"ready"`) {
+			t.Logf("OMP RPC ready with %s", strings.Join(policy, " "))
+			return
+		}
+	}
+	cmd.Wait()
+	t.Fatalf("OMP did not start the employee launch: %s", stderr.String())
 }

@@ -29,6 +29,17 @@ fi
 # Only a root nvm Node directory may be chmodded (NODE_ROOT is operator input).
 [[ $node_root =~ ^/root/\.nvm/versions/node/v[0-9][0-9A-Za-z.+-]*$ && -d $node_root && ! -L $node_root && $(readlink -f "$node_root") == "$node_root" ]] || { echo "refuse NODE_ROOT $node_root: not /root/.nvm/versions/node/v*" >&2; exit 1; }
 [[ ! -L $root ]]
+# MEL-846: refuse (never chmod) before any mount when the employee uid can
+# reach /root or the owner's native homes. Mode 711 still lets known paths
+# through: /root/.claude/projects and /root/.codex/sessions hold owner
+# transcripts. Fix: chmod 700 /root.
+for path in /root /root/.claude /root/.codex /root/.pi /root/.omp; do
+ [[ -e $path ]] || continue
+ if runuser -u heimdall-employee -- test -x "$path" || runuser -u heimdall-employee -- test -r "$path"; then
+  echo "refuse: $path is accessible to heimdall-employee; run chmod 700 /root, then rerun" >&2
+  exit 1
+ fi
+done
 install -d -m 0755 "$root" "$root/pi" "$root/pi/scripts" "$root/runtime" "$root/heimdall" "$root/bin"
 # MEL-846: an npm upgrade can leave the Pi package 0700 ("Cannot find module
 # 'jiti'" in every employee turn). Only the node binary and the Pi package get
@@ -104,7 +115,9 @@ link_engine omp
 # Existing account was provisioned with nobody ownership; account stays uid 997.
 chown heimdall-employee:heimdall-employee "$emp_home"
 chmod 0700 "$emp_home"
-for path in .pi .pi/agent .agents .codex .claude .gemini .gemini/config .heimdall; do
+# OMP writes natives, cache, logs and run state under ~/.omp (an old root
+# 755 ~/.omp failed every employee OMP turn: "Failed to load pi_natives").
+for path in .pi .pi/agent .agents .codex .claude .gemini .gemini/config .heimdall .omp; do
  install -d -o heimdall-employee -g heimdall-employee -m 0700 "$emp_home/$path"
 done
 link_new() {
@@ -120,4 +133,5 @@ for name in claude codex omp; do
  [[ -e $root/bin/$name ]] || continue
  runuser -u heimdall-employee -- test -x "$root/bin/$name" || { echo "employee cannot run $root/bin/$name" >&2; exit 1; }
 done
+runuser -u heimdall-employee -- test -w "$emp_home/.omp" || { echo "employee cannot write $emp_home/.omp" >&2; exit 1; }
 echo 'Employee layout installed. No services reloaded/started. Mount units take effect on reboot.'
