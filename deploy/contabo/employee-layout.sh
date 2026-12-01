@@ -102,6 +102,41 @@ install -m 0755 "$repo/deploy/employee/pi" "$root/bin/pi"
 # (Claude's versions directory holds only version-named files). Managed
 # <engine>-* helpers no longer shipped upstream are removed. Rerun after every
 # harness upgrade.
+#
+# A standalone release (Codex 0.172+: <release>/bin/<engine> beside
+# <release>/<engine>-package.json, with codex-path/rg and
+# codex-resources/{bwrap,voice/}) is mirrored whole instead (copy_release):
+# Codex finds its bundled bwrap and rg through that package layout. The copy is
+# staged, made root-owned and not group/world-writable, then swapped in; a
+# flattened runtime/<engine> from an earlier install is replaced, stale flat
+# helpers included. Symlinks leaving the release and special files refuse.
+copy_release() {
+ local name=$1 src=$2 pkg=$3 dir stage old link
+ dir=$root/runtime/$name
+ [[ $pkg/bin/$name -ef $src && ! -L $pkg ]] || { echo "refuse $name: $src is not $pkg/bin/$name" >&2; exit 1; }
+ [[ ! -e $dir || ! $pkg -ef $dir ]] || { echo "refuse $name: $pkg is already $dir" >&2; exit 1; }
+ if [[ -n $(find "$pkg" ! -type f ! -type d ! -type l -print -quit) ]]; then
+  echo "refuse $name: $pkg holds special files" >&2; exit 1
+ fi
+ while IFS= read -r -d '' link; do
+  [[ $(readlink -f "$link") == "$pkg"/* ]] || { echo "refuse $name: symlink $link leaves $pkg" >&2; exit 1; }
+ done < <(find "$pkg" -type l -print0)
+ install -d -m 0755 "$root/runtime"
+ rm -rf -- "$root/runtime/.$name."*  # staging an interrupted run left
+ stage=$(mktemp -d "$root/runtime/.$name.XXXXXX")
+ cp -a --no-preserve=ownership "$pkg/." "$stage/"
+ if [[ -L $stage/$name || ! -e $stage/$name ]]; then ln -sfn "bin/$name" "$stage/$name"; fi
+ [[ $stage/$name -ef $stage/bin/$name ]] || { rm -rf -- "$stage"; echo "refuse $name: $pkg/$name is not bin/$name" >&2; exit 1; }
+ chown -R -h root:root "$stage"
+ chmod -R go-w,a+rX "$stage"
+ if [[ -e $dir || -L $dir ]]; then
+  old=$stage.old
+  mv -T -- "$dir" "$old"
+ fi
+ mv -T -- "$stage" "$dir"
+ [[ -z ${old:-} ]] || rm -rf -- "$old"
+ ln -sfn "../runtime/$name/$name" "$root/bin/$name"
+}
 copy_engine() {
  local name=$1 src srcdir dir target helper keep=' '
  local -a helpers=()
@@ -113,6 +148,12 @@ copy_engine() {
  head -c4 "$src" | cmp -s - <(printf '\177ELF') || { echo "refuse $name: $src is not an ELF executable" >&2; exit 1; }
  [[ ! -e $target || ! $src -ef $target ]] || { echo "refuse $name: $src is already $target" >&2; exit 1; }
  srcdir=${src%/*}
+ if [[ ${srcdir##*/} == bin && -f ${srcdir%/*}/$name-package.json ]]; then
+  copy_release "$name" "$src" "${srcdir%/*}"
+  return 0
+ fi
+ # A flattened copy only: a mirrored release here is replaced by files.
+ [[ ! -d $dir/bin ]] || rm -rf -- "$dir"
  for helper in "$srcdir/$name"-*; do
   [[ -e $helper || -L $helper ]] || continue
   [[ $helper -ef $src ]] && continue
@@ -165,9 +206,12 @@ for name in claude codex omp; do
  [[ -e $root/bin/$name ]] || continue
  runuser -u heimdall-employee -- test -x "$root/bin/$name" || { echo "employee cannot run $root/bin/$name" >&2; exit 1; }
 done
-for path in "$root"/runtime/claude/claude-* "$root"/runtime/codex/codex-*; do
- [[ -f $path ]] || continue
+for path in "$root"/runtime/claude/claude-* "$root"/runtime/codex/codex-* "$root"/runtime/codex/bin/* "$root"/runtime/codex/codex-path/* "$root"/runtime/codex/codex-resources/bwrap; do
+ [[ -f $path && -x $path ]] || continue
  runuser -u heimdall-employee -- test -x "$path" || { echo "employee cannot run $path" >&2; exit 1; }
 done
+if [[ -f $root/runtime/codex/codex-package.json ]]; then
+ runuser -u heimdall-employee -- test -r "$root/runtime/codex/codex-package.json" || { echo "employee cannot read $root/runtime/codex/codex-package.json" >&2; exit 1; }
+fi
 runuser -u heimdall-employee -- test -w "$emp_home/.omp" || { echo "employee cannot write $emp_home/.omp" >&2; exit 1; }
 echo 'Employee layout installed. No services reloaded/started. Mount units take effect on reboot.'

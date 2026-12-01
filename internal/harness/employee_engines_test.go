@@ -434,3 +434,49 @@ func TestNativeEmployeeOMPFlags(t *testing.T) {
 	cmd.Wait()
 	t.Fatalf("OMP did not start the employee launch: %s", stderr.String())
 }
+
+// MEL-846: Codex registers apply_patch (and multi-agent v2's sub-agent tools)
+// from model catalog fields alone; the lease pins the release's bundled
+// catalog with those fields removed, keeping
+// every other field (as the release printed it, as the employee).
+func TestCodexLeaseCatalogDropsApplyPatch(t *testing.T) {
+	l, dir := leaseLaunch(t)
+	fake := filepath.Join(t.TempDir(), "codex")
+	write := func(body string) {
+		os.WriteFile(fake, []byte("#!/bin/sh\n[ \"$*\" = \"debug models --bundled\" ] || exit 9\n[ \"$CODEX_HOME\" = \""+dir+"\" ] || exit 8\ncat <<'JSON'\n"+body+"\nJSON\n"), 0755)
+	}
+	write(`{"models":[{"slug":"m-1","apply_patch_tool_type":"freeform","multi_agent_version":"v2","shell_type":"unified_exec","future_field":{"x":1}},{"slug":"m-2","apply_patch_tool_type":"function"}],"etag":"e"}`)
+	l.Path = fake
+	args, err := codexLeaseCatalog(context.Background(), dir, l, []string{"CODEX_HOME=" + dir, "PATH=/usr/bin:/bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "model-catalog.json")
+	if strings.Join(args, " ") != "-c model_catalog_json="+strconvQuote(path) {
+		t.Fatal(args)
+	}
+	var got struct {
+		Models []map[string]any `json:"models"`
+		Etag   string           `json:"etag"`
+	}
+	if err := json.Unmarshal([]byte(readJSONFile(t, path)), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Models) != 2 || got.Etag != "e" || got.Models[0]["shell_type"] != "unified_exec" || got.Models[0]["future_field"] == nil {
+		t.Fatalf("catalog fields lost: %+v", got)
+	}
+	for _, m := range got.Models {
+		if v, ok := m["apply_patch_tool_type"]; !ok || v != nil {
+			t.Fatalf("apply_patch still offered: %v", m)
+		}
+		if v, ok := m["multi_agent_version"]; !ok || v != nil {
+			t.Fatalf("sub-agent tools still offered: %v", m)
+		}
+	}
+	for _, bad := range []string{`{"models":[]}`, `not json`, `{"models":["m"]}`} {
+		write(bad)
+		if _, err := codexLeaseCatalog(context.Background(), t.TempDir(), l, []string{"CODEX_HOME=" + dir}); err == nil {
+			t.Fatalf("catalog %q accepted", bad)
+		}
+	}
+}

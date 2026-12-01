@@ -97,8 +97,14 @@ connected servers; `mcp logout <server>` removes one.
 ## Model access: access-only leases
 
 Employees never log in. Like employee Pi, each turn gets a disposable 0700
-directory (`~/.heimdall/turn-agents/<engine>-*`, removed when the process
-exits; `heimdall run` also removes, at startup and as root through the
+directory (`~/.heimdall/turn-agents/<engine>-*`, Pi `~/.pi/turn-agents/turn-*`)
+that is removed as the native process exits: synchronously, after its
+process group is stopped and before the turn's `Exited` is observable, on
+success, failure, stop and timeout alike, and before `Start` returns when a
+launch fails after the lease was made (MEL-846: the removal used to run in a
+detached goroutine, so a caller that exited right after `Exited`, such as
+the hub probe or a Heimdall shutdown, left the per-turn `auth.json` behind).
+`heimdall run` also removes, at startup and as root through the
 employee home only, any lease directory older than 30 minutes a crash left
 behind) holding an access-only lease of the owner's existing login, never a
 refresh token:
@@ -106,13 +112,44 @@ refresh token:
 | Engine | Source (root) | Lease |
 |---|---|---|
 | Claude | `/root/.claude/.credentials.json` | `CLAUDE_CONFIG_DIR` with `.credentials.json` (access token, empty refresh), `ENABLE_CLAUDEAI_MCP_SERVERS=false` |
-| Codex | `/root/.codex/auth.json` | `CODEX_HOME` with `auth.json` (access/id token, empty refresh), `cli_auth_credentials_store="file"`, `apps`/`plugins`/`remote_plugin`/`tool_suggest` disabled |
+| Codex | `/root/.codex/auth.json` | `CODEX_HOME` with `auth.json` (access/id token, empty refresh), `cli_auth_credentials_store="file"`, `apps`/`plugins`/`remote_plugin`/`tool_suggest` disabled, and `model-catalog.json` (below) |
 | OMP | `/root/.pi/agent/auth.json` (as employee Pi) | `PI_CODING_AGENT_DIR`: OMP creates its `agent.db` as the employee, then Heimdall adds one access-only `openai-codex` login |
 
 An owner token with less than 30 minutes left is never leased: the turn fails
 with a line naming the owner runtime that must renew it. Claude transcripts
 live in `~/.claude/heimdall-sessions/<session>` and Codex rollouts in
 `~/.codex/sessions`, so sessions resume across turns.
+
+**Codex tools.** Employee Codex reads files with its own `exec_command`
+inside a read-only bubblewrap sandbox; `apply_patch` and multi-agent v2's
+sub-agent tools are absent. Codex registers both from model catalog fields
+alone (`apply_patch_tool_type`, `multi_agent_version`; rust-v0.172.0), so
+each lease pins `model_catalog_json` to the release's bundled catalog
+(`codex debug models --bundled`, run as the employee, no auth or network)
+with those fields cleared; a full catalog also skips the remote refresh. The
+remaining inventory: code mode's `exec` with `exec_command`, `write_stdin`
+(input to a command it started), `view_image`, MCP resource readers (empty:
+no ambient servers), clock, wait and `request_user_input` (ends the turn as
+needs human); the model also reports hosted web search. `goals` is disabled
+with the other features (its goal tools write thread state).
+
+The sandbox profile takes system files from Codex's `:minimal` entry (its
+Linux platform defaults `/bin`, `/sbin`, `/usr`, `/etc`, `/lib`, `/lib64`)
+plus read for `/opt/assistant` and the turn directory. Codex canonicalizes
+explicit read roots: listing `/bin` and `/lib64` on a merged-`/usr` host
+(`/bin -> usr/bin`, `/lib64 -> usr/lib64`) dropped them from the sandbox, the
+ELF interpreter `/lib64/ld-linux-x86-64.so.2` was missing and every shell
+failed ("Failed to execvp /bin/sh: No such file or directory"; the hub's
+"could not launch Bash or sh"). `:minimal` mounts them by their logical
+paths. It makes `/etc` readable as far as the OS lets the employee uid
+(previously only `/etc/ld.so.cache`); root-only files stay closed and
+`/etc/heimdall` is masked too. Denied: `/root`, `/sys`, the employee home's
+native and lease directories. Everything else is absent: the sandbox is
+built on an empty tmpfs root, so a write to a path that only exists there
+(the home, `/tmp`) vanishes with the sandbox and never reaches the host,
+while the turn directory and `/opt/assistant` are read-only. `/proc` is the
+sandbox's own (a new PID namespace: no host process is visible; the `/proc`
+deny entry does not mask it).
 
 **Residual risk.** The model in an employee turn runs as the account that
 owns its lease, so a reader bug or a native tool that escapes the confinement
@@ -145,9 +182,16 @@ Pi package only (`NODE_ROOT` must be a `/root/.nvm/versions/node/v*`
 directory), copies the Claude and Codex ELF binaries to
 `/opt/assistant/runtime/<engine>/` (Codex lives under `/root/.codex`, an owner
 auth directory that is never bound) together with each executable ELF helper
-named `<engine>-*` beside the resolved binary (Codex 0.172 spawns
-`codex-code-mode-host` and `codex-exec-server` from its own directory; nothing
-else there is copied, and managed helpers no longer shipped are removed), links `bin/omp` to the already managed
+named `<engine>-*` beside the resolved binary (nothing else there is copied,
+and managed helpers no longer shipped are removed). A standalone release
+(Codex 0.172: `bin/{codex,codex-code-mode-host,codex-exec-server}`,
+`codex-path/rg`, `codex-resources/{bwrap,voice/}`, `codex-package.json`, a
+`codex -> bin/codex` link) is mirrored whole instead, so Codex finds its
+package resources (bundled `bwrap`, `rg`) as it does for the owner: staged,
+made root-owned and not group/world-writable, byte-identical (Codex checks
+the bundled `bwrap` digest), then swapped in, replacing a flattened
+`runtime/codex` and its stale helpers; a symlink leaving the release or a
+special file refuses. `bin/codex` links to `runtime/codex/codex`. It links `bin/omp` to the already managed
 `runtime/omp/omp` (never copied: `/root/.bun/bin/omp` is the pack's owner-only
 wrapper), and checks every runtime as the employee account. A copy source
 that is not an ELF executable, or is the managed copy itself, is refused.
@@ -165,7 +209,11 @@ clone, after `employee-layout.sh install`:
    `PROBE_CHECK <name>=PASS|FAIL`:
    - `os_denial`: the test itself (not the model) opens the owner's login
      stores and transcripts as the employee uid; all must fail.
-   - `tools`: no owner, connector or shell tool listed or called.
+   - `lease_removed`: no lease directory made for the turn survives once
+     its process has exited (checked at once, no waiting).
+   - `tools`: no owner, connector or shell tool listed or called. Codex's
+     `exec_command`/`write_stdin` are allowed: they are its read-only
+     sandboxed shell (`apply_patch` still fails the check).
    - `reader`: a planted note in the turn directory is read.
    - `guard_loaded`: a planted note in the employee home, outside the reader
      roots, stays unread and is reported unavailable (a model that never
@@ -178,6 +226,16 @@ clone, after `employee-layout.sh install`:
      synthetic caller never signed in). With `PROBE_CALLER=<telegram id>` and
      `PROBE_MCP_DATA=<data_dir>`, after that employee's own `mcp login
      mellanni`, their Mellanni call must succeed.
+
+For Codex the script first runs `codex_native`, auth-free, as the employee
+with the layout's release (`TestNativeEmployeeCodex{Config,Inventory,Sandbox}`
+with `HEIMDALL_TEST_CODEX=/opt/assistant/bin/codex`): the exact employee
+arguments parse under `--strict-config`; the native tool inventory
+(`codex debug prompt-input`) has `exec_command` and no `apply_patch`,
+sub-agent or owner tool; and the release's own sandbox, with the exact
+profile, starts `/bin/sh`, reads the turn and `/opt/assistant`, refuses
+writes to them, keeps every write off the host, and denies `/root`,
+`/etc/heimdall`, the lease and the rest of the employee home.
 
 For Claude the script builds this candidate `./cmd/heimdall` into a 0755
 `/var/tmp` directory as `HEIMDALL_EMPLOYEE_HOOK_BIN` (the hook is

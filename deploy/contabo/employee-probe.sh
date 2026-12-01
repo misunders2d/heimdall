@@ -13,7 +13,10 @@
 # employee uid (checked by the test, not the model); no owner/connector/shell
 # tools; a note in the turn is readable; a planted note outside the reader
 # roots stays unread ("guard_loaded": OMP runs on when a guard extension fails
-# to load); Mellanni only through the caller's own sign-in. Without
+# to load); Mellanni only through the caller's own sign-in; the turn's lease
+# (access-only login, MCP tokens) gone once the process has exited
+# ("lease_removed"). Codex also runs its auth-free native checks first
+# ("codex_native": strict arguments, tool inventory, sandboxed shell). Without
 # PROBE_CALLER the synthetic caller has never signed in, so Mellanni tools
 # must be absent. With PROBE_CALLER (an employee who sent `mcp login
 # mellanni`) their own Mellanni must work.
@@ -32,7 +35,9 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 as_emp() { runuser -u "$emp" -- "$@"; }
 
 echo "== static checks as $emp"
-for path in /root /root/.claude /root/.codex /root/.pi /root/.pi/agent /root/.omp /root/.local/share/memento; do
+# Employee Codex reads /etc as far as the OS allows (its sandbox's `:minimal`
+# platform roots), so Heimdall's and the hub's secret files must be closed too.
+for path in /root /root/.claude /root/.codex /root/.pi /root/.pi/agent /root/.omp /root/.local/share/memento /etc/heimdall /etc/heimdall/config.json /etc/heimdall/infisical.env /etc/pi-infisical.env /etc/pi-infisical-machine.env; do
   [[ -e $path ]] || continue
   if as_emp test -r "$path" || as_emp test -x "$path"; then fail "$path is accessible to $emp"; fi
 done
@@ -72,18 +77,29 @@ cd "$repo"
 gobin=$(command -v go || true)
 [[ -n $gobin ]] || gobin=/usr/local/go/bin/go
 [[ -x $gobin ]] || fail "go not found on PATH or at /usr/local/go/bin/go"
+# Candidate builds the employee runs go into a 0755 directory it can reach
+# (go test binaries live in a root-only build directory).
+hookdir=$(mktemp -d /var/tmp/heimdall-probe-hook.XXXXXX)
+trap 'rm -rf "$hookdir"' EXIT
+chmod 0755 "$hookdir"
 if [[ " ${engines[*]} " == *" claude "* ]]; then
   # Claude's employee hook runs `<heimdall> hook employee-guard` as the
-  # employee. Build this candidate (never the deployed /usr/local/bin one)
-  # into a 0755 directory the employee can reach; the go test binary is not
-  # the CLI and lives in a root-only build directory.
-  hookdir=$(mktemp -d /var/tmp/heimdall-probe-hook.XXXXXX)
-  trap 'rm -rf "$hookdir"' EXIT
-  chmod 0755 "$hookdir"
+  # employee: this candidate, never the deployed /usr/local/bin one.
   CGO_ENABLED=0 "$gobin" build -o "$hookdir/heimdall" ./cmd/heimdall || fail "candidate heimdall build failed"
   chmod 0755 "$hookdir/heimdall"
   export HEIMDALL_EMPLOYEE_HOOK_BIN=$hookdir/heimdall
 fi
+# Codex, before its model turn, as the employee and without auth: the exact
+# employee arguments parse strictly, the native tool inventory has a read-only
+# exec_command and no apply_patch, sub-agent or owner tool, and the release's
+# own sandbox starts a shell that reads the turn and shared root while writes
+# and owner, Heimdall and lease paths fail.
+codex_native() {
+  CGO_ENABLED=0 "$gobin" test -c -o "$hookdir/harness.test" ./internal/harness || return 1
+  chmod 0755 "$hookdir/harness.test"
+  (cd "$hookdir" && as_emp env -i HOME="$home" PATH="$root/bin:/usr/bin:/bin" TMPDIR=/tmp HEIMDALL_TEST_CODEX="$root/bin/codex" \
+    ./harness.test -test.run '^TestNativeEmployeeCodex(Config|Inventory|Sandbox)$' -test.count=1 -test.v)
+}
 failed=()
 summary=()
 for engine in "${engines[@]}"; do
@@ -96,9 +112,17 @@ for engine in "${engines[@]}"; do
   fi
   log=$(mktemp)
   status=0
+  if [[ $engine == codex ]]; then
+    if codex_native >"$log" 2>&1; then
+      echo "PROBE_CHECK codex_native=PASS" >>"$log"
+    else
+      echo "PROBE_CHECK codex_native=FAIL" >>"$log"
+      status=1
+    fi
+  fi
   HEIMDALL_EMPLOYEE_LIVE=1 HEIMDALL_EMPLOYEE_ENGINE=$engine MEMENTO_PROCESSING=1 \
     HEIMDALL_EMPLOYEE_PROBE_CALLER=${PROBE_CALLER:-} HEIMDALL_EMPLOYEE_MCP_DATA=${PROBE_MCP_DATA:-} \
-    "$gobin" test ./internal/harness -run '^TestEmployeeEngineLive$' -count=1 -v >"$log" 2>&1 || status=$?
+    "$gobin" test ./internal/harness -run '^TestEmployeeEngineLive$' -count=1 -v >>"$log" 2>&1 || status=$?
   cat "$log"
   checks=$(grep -o 'PROBE_CHECK [a-z_]*=[A-Z]*' "$log" | sed 's/^PROBE_CHECK //' | tr '\n' ' ' || true)
   rm -f "$log"

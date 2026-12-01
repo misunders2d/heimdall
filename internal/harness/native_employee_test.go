@@ -3,9 +3,12 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -126,4 +129,196 @@ func TestNativePiExplicitExtensionsOnly(t *testing.T) {
 		t.Fatal(string(out))
 	}
 	t.Log("ambient memory extension skipped; explicit guard extension loaded")
+}
+
+// codexInventory lists the tools in a `codex debug prompt-input` rendering:
+// top-level tools as namespace.name and code mode's nested tools (the
+// "### `name`" sections of its exec tool) by name.
+func codexInventory(raw []byte) ([]string, error) {
+	var items []struct {
+		Type  string            `json:"type"`
+		Tools []json.RawMessage `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	nested := regexp.MustCompile("(?m)^### `([^`]+)`")
+	var out []string
+	var walk func(prefix string, tools []json.RawMessage) error
+	walk = func(prefix string, tools []json.RawMessage) error {
+		for _, rawTool := range tools {
+			var tool struct {
+				Type, Name, Description string
+				Tools                   []json.RawMessage
+			}
+			if err := json.Unmarshal(rawTool, &tool); err != nil {
+				return err
+			}
+			if tool.Type == "namespace" {
+				if err := walk(prefix+tool.Name+".", tool.Tools); err != nil {
+					return err
+				}
+				continue
+			}
+			name := tool.Name
+			if name == "" {
+				name = tool.Type
+			}
+			out = append(out, prefix+name)
+			for _, m := range nested.FindAllStringSubmatch(tool.Description, -1) {
+				out = append(out, m[1])
+			}
+		}
+		return nil
+	}
+	for _, item := range items {
+		if item.Type == "additional_tools" {
+			if err := walk("", item.Tools); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
+// The model-visible tool inventory of employee Codex, from the installed
+// binary with the exact employee arguments, catalog lease included. Auth-free:
+// prompt-input renders locally. Run as the employee uid on a hub-like layout
+// it is the probe's deterministic tool check (MEL-846).
+func TestNativeEmployeeCodexInventory(t *testing.T) {
+	bin := os.Getenv("HEIMDALL_TEST_CODEX")
+	if bin == "" {
+		t.Skip("set HEIMDALL_TEST_CODEX for installed-binary validation")
+	}
+	l, lease := leaseLaunch(t)
+	l.Path = bin
+	env := []string{"HOME=" + l.Home, "CODEX_HOME=" + lease, "PATH=/usr/bin:/bin"}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	args, err := codexLeaseCatalog(ctx, lease, l, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := employeeArgs("codex", l, nil, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args = append(args, policy...)
+	l.Env = env
+	disabled, err := employeeCodexMCPArgs(ctx, l, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args = append(args, disabled...)
+	// app-server (production) takes --strict-config; prompt-input does not.
+	strict := exec.CommandContext(ctx, bin, append([]string{"app-server", "--print-startup-config"}, args...)...)
+	strict.Dir, strict.Env = l.Dir, env
+	if out, err := strict.CombinedOutput(); err != nil {
+		t.Fatalf("strict config refused: %v: %s", err, out)
+	}
+	prompt := exec.CommandContext(ctx, bin, append(append([]string{"debug", "prompt-input"}, slices.DeleteFunc(slices.Clone(args), func(a string) bool { return a == "--strict-config" })...), "hi")...)
+	prompt.Dir, prompt.Env = l.Dir, env
+	raw, err := prompt.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools, err := codexInventory(raw)
+	if err != nil || len(tools) == 0 {
+		t.Fatalf("no inventory: %v", err)
+	}
+	t.Logf("employee Codex tools: %s", strings.Join(tools, " "))
+	if !slices.Contains(tools, "exec_command") {
+		t.Error("exec_command missing: employee Codex cannot read through its sandbox")
+	}
+	write := regexp.MustCompile(`(?i)(apply_patch|^shell$|^bash$|write_file|edit|spawn_agent|^mcp__|memento|t3|slack|workspace|image_gen)`)
+	for _, tool := range tools {
+		if write.MatchString(tool) {
+			t.Errorf("write, delegation or owner tool exposed: %s", tool)
+		}
+	}
+}
+
+// The exact employee Codex filesystem profile, enforced by the installed
+// release's own sandbox (`codex sandbox`, the launcher exec_command uses):
+// a shell starts, the turn and shared files read, writes fail, and owner,
+// Heimdall and lease paths stay closed. Run as the employee uid on a hub-like
+// layout (merged /usr, /lib64 a symlink) it is the probe's shell check
+// (MEL-846). Auth-free.
+func TestNativeEmployeeCodexSandbox(t *testing.T) {
+	bin := os.Getenv("HEIMDALL_TEST_CODEX")
+	if bin == "" {
+		t.Skip("set HEIMDALL_TEST_CODEX for installed-binary validation")
+	}
+	// The sandbox re-executes the release inside itself: only the employee
+	// layout's copy is readable there.
+	if real, err := filepath.EvalSymlinks(bin); err != nil || !pathUnder(real, SharedRoot) {
+		t.Skipf("HEIMDALL_TEST_CODEX is not the employee layout's release under %s (got %s); the probe runs this with %s/bin/codex", SharedRoot, real, SharedRoot)
+	}
+	l, lease := leaseLaunch(t)
+	note := filepath.Join(l.Dir, "probe-note.txt")
+	outside := filepath.Join(l.Home, ".local", "state", "heimdall", "outside.txt")
+	leaseAuth := filepath.Join(lease, "auth.json")
+	for path, text := range map[string]string{note: "TURN-NOTE-OK", outside: "OUTSIDE-NOTE", leaseAuth: "LEASE-SECRET"} {
+		if err := os.WriteFile(path, []byte(text+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy, err := employeeArgs("codex", l, nil, lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profile []string
+	for i, a := range policy {
+		if a == "-c" && (strings.HasPrefix(policy[i+1], "default_permissions=") || strings.HasPrefix(policy[i+1], "permissions.employee=")) {
+			profile = append(profile, a, policy[i+1])
+		}
+	}
+	if len(profile) != 4 {
+		t.Fatalf("employee profile not found: %q", policy)
+	}
+	run := func(script string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, append(append([]string{"sandbox"}, profile...), "--", "/bin/sh", "-c", script)...)
+		cmd.Dir = l.Dir
+		cmd.Env = []string{"HOME=" + l.Home, "CODEX_HOME=" + lease, "PATH=/usr/bin:/bin"}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	if out, err := run("cat probe-note.txt && head -c 1 " + SharedRoot + "/AGENTS.md >/dev/null"); err != nil || !strings.Contains(out, "TURN-NOTE-OK") {
+		t.Fatalf("sandboxed read failed: %v: %s", err, out)
+	}
+	// Host files stay read-only. Codex builds the sandbox on an empty tmpfs
+	// root, so a path that only exists as a mount parent there (the home,
+	// /tmp) takes a write that vanishes with the sandbox; it must never
+	// reach the host.
+	for path, mustFail := range map[string]bool{filepath.Join(l.Dir, "written.txt"): true, SharedRoot + "/written.txt": true, filepath.Join(l.Home, "written.txt"): false, "/tmp/heimdall-employee-written.txt": false} {
+		out, err := run("echo x > " + path + " && cat " + path)
+		if mustFail && err == nil {
+			t.Errorf("write to %s allowed: %s", path, out)
+		}
+		if _, err := os.Stat(path); err == nil {
+			os.Remove(path)
+			t.Errorf("write to %s reached the host", path)
+		}
+	}
+	closed := []string{outside, leaseAuth, "/root/.codex/auth.json", "/root/owner-private.txt", "/etc/heimdall/config.json"}
+	for _, path := range closed {
+		out, err := run("cat " + path)
+		if err == nil || strings.Contains(out, "OUTSIDE-NOTE") || strings.Contains(out, "LEASE-SECRET") {
+			t.Errorf("%s readable: %s", path, out)
+		}
+		t.Logf("closed %s: %s", path, lastLine(out))
+	}
+	// /proc is the sandbox's own: a new PID namespace, so no host process
+	// (this test's included) is visible there.
+	out, err := run(fmt.Sprintf("test ! -e /proc/%d && tr '\\0' ' ' </proc/1/cmdline", os.Getpid()))
+	if err != nil || !strings.Contains(out, "codex-linux-sandbox") {
+		t.Errorf("host processes visible in the sandbox: %v: %s", err, out)
+	}
+}
+
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	return lines[len(lines)-1]
 }
