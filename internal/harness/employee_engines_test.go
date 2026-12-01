@@ -46,7 +46,7 @@ func TestEmployeeEnginesExposeCallerMCP(t *testing.T) {
 				t.Error("claude still denies approved MCP")
 			}
 		case "codex":
-			for _, want := range []string{`cli_auth_credentials_store="file"`, "--disable|apps", "--disable|plugins", "--disable|tool_suggest", "--disable|remote_plugin", strconvQuote(lease) + `="deny"`} {
+			for _, want := range []string{`cli_auth_credentials_store="file"`, "--disable|apps", "--disable|plugins", "--disable|tool_suggest", "--disable|remote_plugin", strconvQuote(filepath.Dir(lease)) + `="deny"`} {
 				if !strings.Contains(got, want) {
 					t.Errorf("codex missing %s", want)
 				}
