@@ -303,16 +303,19 @@ func (s *Slack) recoverProgress(ctx context.Context) error {
 			ts, _ := s.findDelivery(ctx, p.Conv, fmt.Sprintf("progress-%d", p.Turn), "heimdall_progress")
 			p.TS = ts
 		}
-		if p.TurnState == "done" && p.Pending && p.Phase != "delivery_failed" {
+		// A failed or needs-human turn has a reply too: its status is cleaned
+		// up like a done turn's, never shown again as a second failure.
+		answered := p.TurnState == "done" || p.TurnState == "failed" || p.TurnState == "needs_human"
+		if answered && p.Pending && p.Phase != "delivery_failed" {
 			p.Phase = "done"
 			if err = s.opt.Store.SaveProgress(p); err != nil {
 				return err
 			}
 		}
-		if p.Phase == "delivery_failed" || (p.TurnState == "done" && p.Pending) {
+		if p.Phase == "delivery_failed" || (answered && p.Pending) {
 			continue
 		}
-		if p.TurnState == "done" && !p.Pending && p.TS != "" {
+		if answered && !p.Pending && p.TS != "" {
 			p.Phase = "done"
 			if err = s.opt.Store.SaveProgress(p); err != nil {
 				return err

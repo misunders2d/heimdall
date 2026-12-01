@@ -224,7 +224,16 @@ the `heimdall-live` unit.
 - **Harness choice.** Default order `codex → claude → pi`
   (configurable). Fall back to the next harness only when the previous one
   failed before its turn started (before any side effect is possible).
-  Explicit choices (`!use <harness>`, `!<harness> <msg>`) never fall back.
+  Exception (owner, 2026-12-01: never make him switch engines or paste
+  commands): a live chat turn moves once to the next harness in order (for
+  employees only their `employee_harnesses`) when Claude's native safety
+  check refused a step, or when the provider connection dropped before any
+  native tool started. The caller gets one line ("Claude was blocked;
+  finishing with <engine>"), the first engine's answer is dropped and the
+  next engine is told why (tool name only). Not after accepted steers, and
+  never for scheduled, review or recovered turns.
+  Explicit choices (`!use <harness>`, `!<harness> <msg>`) never fall back;
+  a refusal there gets one plain line saying what blocked it.
   Harness replies carry no signature (owner, 2026-11-03); `!which` names the
   conversation's harness and its configured thinking level (read from the
   harness's own config; agents change it themselves), the running turn's,
@@ -384,7 +393,8 @@ thinking stream and live-session reply registration.
   route for chat turns (owner, 2026-10-30).
 - The turn's ready signal is the side-effect boundary used for fallback. A
   harness that answers, or asks for an approval, before that signal has
-  taken the turn too: no fallback.
+  taken the turn too: no fallback. The only later fallback is the
+  refusal / dropped-connection exception under Harness choice.
 
 ## Code layout
 

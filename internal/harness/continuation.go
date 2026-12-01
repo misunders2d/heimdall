@@ -129,7 +129,7 @@ func (w *worker) passiveLocked(source *Run) *passiveTurn {
 func (w *worker) finishPassiveLocked(p *passiveTurn) {
 	defer close(p.done)
 	o := p.bridge.outcome()
-	res := Result{Answer: o.answer, Answers: o.answers, Failure: o.failure, NeedsHuman: o.human, SessionID: o.session, Warning: o.warning, Unclean: o.unclean, Ready: true}
+	res := Result{Answer: o.answer, Answers: o.answers, Failure: o.failure, NeedsHuman: o.human, SessionID: o.session, Warning: o.warning, Unclean: o.unclean, Refusal: o.refusal, Ready: true}
 	if len(res.Answers) == 0 && res.Answer != "" {
 		res.Answers = []string{res.Answer}
 	}
