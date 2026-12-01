@@ -117,7 +117,7 @@ func employeeArgs(name string, l Launch, servers []employeeServer, lease string)
 		args = append(args, "-c", "permissions.employee={network={enabled=false},filesystem={"+strings.Join(entries, ",")+"}}")
 
 		// apps/plugins are ChatGPT connectors that ride the owner's account token.
-		for _, feature := range []string{"multi_agent", "apps", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "hooks", "memories", "computer_use", "browser_use", "browser_use_external", "image_generation", "skill_mcp_dependency_install"} {
+		for _, feature := range []string{"multi_agent", "apps", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "hooks", "memories", "computer_use", "browser_use", "browser_use_external", "image_generation", "skill_mcp_dependency_install", "goals"} {
 			args = append(args, "--disable", feature)
 		}
 		// The caller's MCP bearer tokens reach Codex itself, never its shell
@@ -143,14 +143,26 @@ func employeeArgs(name string, l Launch, servers []employeeServer, lease string)
 // (that hid the turn directory and broke every turn), the sensitive home
 // paths are denied one by one, and a deny already covered by a denied
 // ancestor is dropped: the ancestor's mask hides it too.
+//
+// System files come from Codex's own `:minimal` entry (its Linux platform
+// defaults /bin, /sbin, /usr, /etc, /lib, /lib64), never from explicit
+// entries: Codex canonicalizes explicit read roots, so on a merged-/usr host
+// (/bin -> usr/bin, /lib64 -> usr/lib64) /bin and /lib64 vanished from the
+// sandbox and every shell failed with "Failed to execvp /bin/sh: No such file
+// or directory" (the ELF interpreter /lib64/ld-linux-x86-64.so.2 was missing;
+// MEL-846, reproduced on 0.172.0). `:minimal` mounts them by their logical
+// paths. It makes /etc readable as the OS allows the employee uid; Heimdall's
+// own /etc/heimdall is masked as well (it is root 0700 already). The /proc
+// entry masks nothing: Codex mounts the sandbox's own procfs for a new PID
+// namespace, where no host process is visible (checked on 0.172.0).
 func codexEmployeeFS(l Launch, lease string) map[string]string {
-	fs := map[string]string{}
-	for _, p := range []string{SharedRoot, l.Dir, "/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/dev/null"} {
+	fs := map[string]string{":minimal": "read"}
+	for _, p := range []string{SharedRoot, l.Dir} {
 		if p != "" {
 			fs[p] = "read"
 		}
 	}
-	deny := []string{"/root", "/proc", "/sys"}
+	deny := []string{"/root", "/proc", "/sys", "/etc/heimdall"}
 	for _, d := range append(slices.Clone(employeeHomeDenied), employeeLeaseParents...) {
 		deny = append(deny, filepath.Join(l.Home, d))
 	}

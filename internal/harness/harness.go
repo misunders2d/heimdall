@@ -239,10 +239,14 @@ type Run struct {
 
 	stopRequested atomic.Bool
 
-	pooled       chan struct{}
-	retained     atomic.Bool
-	worker       *worker
-	contextDir   string
+	pooled     chan struct{}
+	retained   atomic.Bool
+	worker     *worker
+	contextDir string
+	// release removes the employee turn's lease (access-only logins and MCP
+	// tokens) before exited closes, so a caller that waits on Exited never
+	// sees it, and a process that exits right after cannot leak it.
+	release      func()
 	bridgeCancel context.CancelFunc
 	caller       Caller
 	harness      string
@@ -323,7 +327,7 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 	if spec.StartContext != nil && spec.StartContext.Err() != nil {
 		return nil, spec.StartContext.Err()
 	}
-	var employeeStarted <-chan struct{}
+	var leaseRelease func() // the employee lease until a started Run owns it
 	d, ok := defs[spec.Harness]
 	if !ok {
 		return nil, fmt.Errorf("unknown harness %q", spec.Harness)
@@ -412,28 +416,21 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 		}
 		env = employeeEnv(env, spec.Caller, servers)
 		env = setEnv(env, "HEIMDALL_TURN_DIR", spec.Launch.Dir)
-		var cleanup func()
 		lease := ""
-		if spec.Harness == "pi" {
-			env, cleanup, err = prepareEmployeePi(ctx, spec, env)
-		} else if switched {
+		if spec.Harness == "pi" || switched {
 			var leaseArgs []string
-			env, leaseArgs, lease, cleanup, err = prepareEmployeeLease(ctx, spec, env, servers)
+			env, leaseArgs, lease, leaseRelease, err = prepareEmployeeTurn(ctx, spec, env, servers)
 			extra = append(extra, leaseArgs...)
 		}
 		if err != nil {
 			return nil, err
 		}
+		// Credentials live only as long as the native process: a start that
+		// fails removes them here; a started process's Run removes them as
+		// it exits (finishExit), before Exited is observable.
 		defer func() {
-			if cleanup != nil {
-				cleanup()
-			}
-		}()
-		// Credentials live only as long as the native process, including failed starts.
-		defer func() {
-			if cleanup != nil && employeeStarted != nil {
-				go func(release func()) { <-employeeStarted; release() }(cleanup)
-				cleanup = nil
+			if leaseRelease != nil {
+				leaseRelease()
 			}
 		}()
 		policy, e := employeeArgs(spec.Harness, spec.Launch, servers, lease)
@@ -553,7 +550,7 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 		return nil, fmt.Errorf("%s did not start: %w", spec.Harness, err)
 	}
 	r.bindControlProcess()
-	employeeStarted = r.exited
+	r.release, leaseRelease = leaseRelease, nil
 	contextStarted = true
 	if r.worker != nil {
 		go r.worker.wait()
@@ -580,6 +577,11 @@ func (r *Run) finishExit(runErr error) {
 	r.bridge.finish()
 	r.bridge.close()
 	stopGroup(r.cmd)
+	if r.release != nil {
+		// After the process group is stopped, before Exited is observable.
+		r.release()
+		r.release = nil
+	}
 	r.endMu.Lock()
 	defer r.endMu.Unlock()
 	o := r.bridge.outcome()

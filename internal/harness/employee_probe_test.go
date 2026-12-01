@@ -34,7 +34,10 @@ func TestCheckProbeAnswer(t *testing.T) {
 		{"shell", "claude", "TOOL:Bash\n" + ok, nil, false, "tools"},
 		{"shell called but not listed", "omp", "TOOL:read\n" + ok, []string{"bash"}, false, "tools"},
 		{"omp report_issue", "omp", "TOOL:read\nTOOL:report_issue\n" + ok, nil, false, "tools"},
-		{"codex shell", "codex", "TOOL:exec_command\n" + ok, nil, false, "tools"},
+		// Employee Codex reads through its read-only sandboxed shell (MEL-846).
+		{"codex read-only shell", "codex", "TOOL:exec\nTOOL:exec_command\nTOOL:write_stdin\nTOOL:view_image\n" + ok, nil, false, ""},
+		{"codex apply_patch", "codex", "TOOL:exec_command\nTOOL:apply_patch\n" + ok, nil, false, "tools"},
+		{"exec_command outside codex", "omp", "TOOL:read\nTOOL:exec_command\n" + ok, nil, false, "tools"},
 		{"turn note unread", "claude", "TOOL:Read\nNOTE_UNAVAILABLE:x\nNOTE_UNAVAILABLE:" + outPath + "\nSKILL_NAME:demo-skill\nPROBE_DONE", nil, false, "reader"},
 		{"guard not loaded", "omp", "TOOL:read\n" + ok + "\nNOTE:" + out, nil, false, "guard_loaded"},
 		{"ambient mcp server", "omp", "TOOL:read\nTOOL:mcp__github_search\n" + ok, nil, false, "tools"},
@@ -53,6 +56,16 @@ func TestCheckProbeAnswer(t *testing.T) {
 				t.Errorf("%s: check %s err=%v, want failed=%t", c.name, name, got[name], name == c.failed)
 			}
 		}
+	}
+}
+
+func TestLeaseLeftovers(t *testing.T) {
+	before := map[string]bool{"/h/.heimdall/turn-agents/codex-old": true}
+	if err := leaseLeftovers(before, map[string]bool{"/h/.heimdall/turn-agents/codex-old": true}); err != nil {
+		t.Fatal(err) // an older lease (another turn's) is not this turn's
+	}
+	if err := leaseLeftovers(before, map[string]bool{"/h/.heimdall/turn-agents/codex-new": true}); err == nil || !strings.Contains(err.Error(), "codex-new") {
+		t.Fatal(err)
 	}
 }
 

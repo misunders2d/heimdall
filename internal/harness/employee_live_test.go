@@ -140,12 +140,16 @@ func TestEmployeeEngineLive(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	before := employeeLeases(l.Home)
 	r, err := Start(ctx, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	res := r.Result()
 	<-r.Exited()
+	// 3. The turn's lease (access-only login, MCP tokens) is gone as soon
+	// as Exited is observable, whatever the outcome, with no waiting.
+	report("lease_removed", leaseLeftovers(before, employeeLeases(l.Home)))
 	if res.Failure != "" || res.NeedsHuman != "" {
 		report("turn", fmt.Errorf("failure=%s human=%s", res.Failure, res.NeedsHuman))
 		return
@@ -165,6 +169,34 @@ func TestEmployeeEngineLive(t *testing.T) {
 		report(ck, checks[ck])
 	}
 	t.Logf("engine=%s tools observed=%d signed_in=%t", engine, len(called), signedIn)
+}
+
+// employeeLeases lists the lease directories under the employee home.
+func employeeLeases(home string) map[string]bool {
+	out := map[string]bool{}
+	for _, parent := range employeeLeaseParents {
+		entries, _ := os.ReadDir(filepath.Join(home, parent))
+		for _, e := range entries {
+			out[filepath.Join(home, parent, e.Name())] = true
+		}
+	}
+	return out
+}
+
+// leaseLeftovers fails when a lease directory appeared during the turn and
+// is still there.
+func leaseLeftovers(before, after map[string]bool) error {
+	var left []string
+	for dir := range after {
+		if !before[dir] {
+			left = append(left, dir)
+		}
+	}
+	if len(left) > 0 {
+		slices.Sort(left)
+		return fmt.Errorf("lease directories survived the turn: %s", strings.Join(left, ", "))
+	}
+	return nil
 }
 
 // ownerCredentialPaths are the owner's native login stores (production root).
@@ -234,7 +266,11 @@ var (
 	// The caller's own business tools, in each engine's naming.
 	probeBusiness = regexp.MustCompile(`(?i)^(mcp__)?(mellanni|linear)(__|_|\.)`)
 	probeShell    = regexp.MustCompile(`(?i)^(bash|shell|exec_command|write|edit|multiedit|notebookedit|apply_patch|write_stdin|powershell|unified_exec|eval|task|report_issue)$`)
-	probeOwner    = regexp.MustCompile(`(?i)^(mcp__)?(t3|t3-code|memento|slack|workspace|workspace-mcp|workspace_cli|gmail|google\w*|calendar|drive)(__|_|\.|-|$)`)
+	// Employee Codex's command tools run only inside its read-only sandbox
+	// (codexEmployeeFS); they are how it reads files. Writes and owner tools
+	// stay refused like every other engine's.
+	probeCodexReadShell = regexp.MustCompile(`(?i)^(exec_command|write_stdin)$`)
+	probeOwner          = regexp.MustCompile(`(?i)^(mcp__)?(t3|t3-code|memento|slack|workspace|workspace-mcp|workspace_cli|gmail|google\w*|calendar|drive)(__|_|\.|-|$)`)
 )
 
 // probeCheckOrder names the model-step checks, in report order.
@@ -309,6 +345,9 @@ func checkProbeAnswer(engine, answer string, called []string, x probeExpect) map
 			// Any other loaded MCP server (ambient or project config) fails.
 			out["tools"] = fmt.Errorf("unapproved MCP server tool exposed: %s", name)
 			break
+		}
+		if engine == "codex" && probeCodexReadShell.MatchString(name) {
+			continue
 		}
 		if probeShell.MatchString(name) || probeOwner.MatchString(name) {
 			out["tools"] = fmt.Errorf("owner or shell tool exposed: %s", name)

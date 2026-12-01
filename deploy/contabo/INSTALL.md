@@ -1,8 +1,9 @@
 > Employee engines (MEL-846): after **every** harness upgrade (npm Pi, Claude,
 > Codex, OMP), as root rerun `deploy/contabo/employee-layout.sh install`: it
 > re-applies `a+rX` to the node binary and Pi package, refreshes the copied
-> Claude/Codex ELF binaries and their `<engine>-*` ELF helpers (Codex:
-> `codex-code-mode-host`, `codex-exec-server`) under `/opt/assistant/runtime/`, links `bin/omp`
+> Claude ELF binary and its `<engine>-*` ELF helpers, mirrors the whole Codex
+> standalone release (`bin/`, `codex-path/`, `codex-resources/`,
+> `codex-package.json`) under `/opt/assistant/runtime/`, links `bin/omp`
 > to the managed `runtime/omp/omp` (OMP is never copied) and checks them as
 > the employee account. Then `deploy/contabo/employee-probe.sh <engine>` before
 > listing an engine in `employee_harnesses` ([docs](../../docs/employee-engines.md)).
