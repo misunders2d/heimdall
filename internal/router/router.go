@@ -685,8 +685,12 @@ type turn struct {
 	// fallbackNote tells that engine why (read by runTurn).
 	fellBack     bool
 	fallbackNote string
-	replyTo    string
-	started    time.Time
+	// The first prompt, kept for a handover: building it again would react
+	// twice and find the attachments already handed over (runner-owned).
+	firstPrompt string
+	firstImages []harness.Image
+	replyTo     string
+	started     time.Time
 
 	// loop-owned
 	harness string
@@ -1759,8 +1763,11 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 				if t.nativeContext != "" {
 					prompt += "\n\n" + t.nativeContext
 				}
+			} else if t.firstPrompt != "" {
+				prompt, images = t.firstPrompt, t.firstImages
 			} else {
 				prompt, images = c.prompt(t, batch)
+				t.firstPrompt, t.firstImages = prompt, images
 			}
 		}
 		if t.role == core.RoleEmployee {

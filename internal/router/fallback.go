@@ -2,6 +2,8 @@ package router
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 
@@ -12,6 +14,10 @@ import (
 // connectionLost matches a provider stream that dropped, as engines report
 // it (OMP: "The socket connection was closed unexpectedly").
 var connectionLost = regexp.MustCompile(`(?i)socket|econnreset|econnrefused|connection (?:was )?(?:closed|reset|refused|lost|dropped)|network error|fetch failed|stream (?:error|closed|disconnected)`)
+
+// telemetry: engines whose adapters report native tool starts, so "no tool
+// started" is evidence (AGY reports none).
+var telemetry = map[string]bool{"pi": true, "omp": true, "claude": true, "codex": true}
 
 // fallback picks the engine that finishes a live turn its engine could not:
 // Claude's native safety check refused a step, or the provider connection
@@ -31,7 +37,7 @@ func (c *conv) fallback(t *turn, d *doneEvent) (next, line, note string) {
 	t.mu.Unlock()
 	switch {
 	case res.Refusal != "":
-	case res.Failure != "" && res.Answer == "" && !tool && connectionLost.MatchString(res.Failure):
+	case res.Failure != "" && res.Answer == "" && !tool && telemetry[d.harness] && connectionLost.MatchString(res.Failure):
 	default:
 		return "", "", ""
 	}
@@ -65,10 +71,17 @@ func (c *conv) fallback(t *turn, d *doneEvent) (next, line, note string) {
 // progress, so its next turn there does not resume it blindly.
 func (c *conv) fallBack(ctx context.Context, t *turn, d *doneEvent, next, line, note string) {
 	t.mu.Lock()
-	run := t.run
-	t.run, t.toolStarted = nil, false
+	run, dir := t.run, t.dir
+	t.toolStarted = false // t.run stays until the next engine replaces it: a stop still reaches it
 	t.mu.Unlock()
 	removeFiles(d.files)
+	if dir != nil {
+		// Files the first engine left are not the next engine's to send.
+		entries, _ := os.ReadDir(dir.Outbox())
+		for _, en := range entries {
+			_ = os.RemoveAll(filepath.Join(dir.Outbox(), en.Name()))
+		}
+	}
 	c.r.log.Printf("turn %d in %s: %s did not finish; the turn moves to %s", t.id, c.key, d.harness, next)
 	t.candidates = t.candidates[slices.Index(t.candidates, next):]
 	t.fellBack, t.fallbackNote = true, note

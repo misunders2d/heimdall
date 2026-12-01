@@ -3,6 +3,7 @@ package router
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +43,45 @@ func TestClaudeRefusalFallsBackToNextEngine(t *testing.T) {
 			}
 			e.noReply(300 * time.Millisecond)
 		})
+	}
+}
+
+// The next engine gets the turn's attachments (built once, never handed over
+// twice) and not the files Claude left in the outbox.
+func TestClaudeRefusalFallbackKeepsAttachmentsDropsOutbox(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"claude", "omp"}, "claude", "omp")
+	e.f.files.Store(true)
+	stored := func(name, body string) string {
+		p := filepath.Join(e.uploads, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	boss := core.Principal{Platform: "fake", ID: "owner", Name: "owner"}
+	e.f.in <- core.Inbound{Conv: core.ConvKey{Interface: "fake", Chat: "c1"}, MsgID: "a1", From: boss, Origin: core.OriginLive, Text: "read DENIAL_SYSTEM DENIAL_EMPTY WRITE@claude=c.txt:x", Attachments: []core.Attachment{
+		{Kind: "document", Name: "notes.txt", MIME: "text/plain", Size: 8, Source: "message", Stored: stored("u1", "line one")},
+		{Kind: "photo", Name: "photo.png", MIME: "image/png", Size: 10, Source: "message", Stored: stored("u2", "\x89PNG fake")},
+	}}
+	if out := e.reply(); out.Text != "Claude was blocked; finishing with omp. — heimdall" {
+		t.Fatalf("notice %q", out.Text)
+	}
+	want(t, e.reply(), "omp#1")
+	e.noReply(500 * time.Millisecond) // no file Claude left
+	in := fakeharness.Inputs(e.state)
+	if len(in) != 2 || in[0].Harness != "claude" || in[1].Harness != "omp" {
+		t.Fatalf("inputs %+v", in)
+	}
+	re := regexp.MustCompile(`path: (\S+-1-notes\.txt)\n`)
+	m := re.FindStringSubmatch(in[1].Text)
+	if m == nil || !strings.Contains(in[0].Text, m[1]) {
+		t.Fatalf("next engine lacks the attachment: %q", in[1].Text)
+	}
+	if b, err := os.ReadFile(m[1]); err != nil || string(b) != "line one" {
+		t.Fatalf("copy: %q %v", b, err)
+	}
+	if in[1].Images != 1 {
+		t.Fatalf("next engine images %d", in[1].Images)
 	}
 }
 
@@ -128,11 +168,11 @@ func TestStreamErrorFallsBackOnceBeforeTools(t *testing.T) {
 func TestPlainFailure(t *testing.T) {
 	for in, want := range map[string]string{
 		`OMP stopped with "error": The socket connection was closed unexpectedly`: "the connection to the AI service dropped",
-		"request timed out after 600s":                                         "the AI service took too long to answer",
-		"HTTP 429 rate limit":                                                  "the AI service is busy or unavailable right now",
-		"upstream returned 502 bad gateway":                                    "the AI service had an internal error",
-		"maximum context length exceeded":                                      "the conversation got too long (send reset to start fresh)",
-		"OMP ended before its request settled":                                 "the engine stopped with an error",
+		"request timed out after 600s":                                            "the AI service took too long to answer",
+		"HTTP 429 rate limit":                                                     "the AI service is busy or unavailable right now",
+		"upstream returned 502 bad gateway":                                       "the AI service had an internal error",
+		"maximum context length exceeded":                                         "the conversation got too long (send reset to start fresh)",
+		"OMP ended before its request settled":                                    "the engine stopped with an error",
 	} {
 		if got := plainFailure(in); got != want {
 			t.Errorf("plainFailure(%q) = %q, want %q", in, got, want)

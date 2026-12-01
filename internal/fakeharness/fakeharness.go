@@ -46,6 +46,7 @@
 //
 //	SAY=BASE64     answer exactly the decoded text (standard encoding)
 //	WRITE64=NAME:BASE64 save NAME in the outbox with the decoded content
+//	WRITE@H=NAME:TEXT as WRITE=, only in harness H
 //	SETTLE_LATER   (omp one-shot) report session settlement after the prompt result
 //	T3SEND=BASE64  (claude) before answering, report a native
 //	               mcp__t3__t3_thread_send tool call (or the decoded
@@ -507,6 +508,10 @@ func (f *fake) writeOut() {
 	}
 	for _, w := range strings.Fields(f.prompt) {
 		if spec, ok := strings.CutPrefix(w, "WRITE="); ok {
+			name, body, _ := strings.Cut(spec, ":")
+			_ = os.WriteFile(filepath.Join(m[1], name), []byte(body), 0o600)
+		}
+		if spec, ok := strings.CutPrefix(w, "WRITE@"+f.name+"="); ok {
 			name, body, _ := strings.Cut(spec, ":")
 			_ = os.WriteFile(filepath.Join(m[1], name), []byte(body), 0o600)
 		}
