@@ -104,19 +104,7 @@ func employeeArgs(name string, l Launch, servers []employeeServer, lease string)
 		args := []string{"--strict-config", "-c", `features.shell_tool=true`, "-c", `approval_policy="never"`, "-c", `default_permissions="employee"`, "-c", `cli_auth_credentials_store="file"`}
 		// One TOML table: quoted dotted CLI path keys are treated literally by
 		// Codex 0.166.0 and rejected as non-absolute paths.
-		fs := map[string]string{}
-		for _, p := range []string{l.Home, "/root", "/proc", "/sys"} {
-			fs[p] = "deny"
-		}
-		for _, p := range []string{SharedRoot, l.Dir, "/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/dev/null"} {
-			fs[p] = "read"
-		}
-		for _, d := range []string{".codex", ".claude", ".pi", ".gemini"} {
-			fs[filepath.Join(l.Home, d)] = "deny"
-		}
-		if lease != "" {
-			fs[lease] = "deny"
-		}
+		fs := codexEmployeeFS(l, lease)
 		keys := make([]string, 0, len(fs))
 		for p := range fs {
 			keys = append(keys, p)
@@ -139,6 +127,48 @@ func employeeArgs(name string, l Launch, servers []employeeServer, lease string)
 		return args, nil
 	}
 	return nil, errors.New("employee harness unsupported")
+}
+
+// codexEmployeeFS is employee Codex's filesystem permission profile, path to
+// "read" or "deny". The profile is restricted: Codex starts its bubblewrap
+// sandbox from an empty `--tmpfs /` and its own matcher answers deny for any
+// path no entry covers, so the employee home is unreadable without an entry
+// of its own. Only the turn directory and the shared root are read there.
+//
+// Codex masks each denied directory as a 000 tmpfs remounted read-only,
+// shallowest first (linux-sandbox/src/bwrap.rs, rust-v0.172.0). A deny under
+// an already masked deny then needs a mount point inside that read-only
+// tmpfs ("bwrap: Can't mkdir …: Read-only"), and a read root under a denied
+// directory is hidden by the mask. So the employee home itself is not denied
+// (that hid the turn directory and broke every turn), the sensitive home
+// paths are denied one by one, and a deny already covered by a denied
+// ancestor is dropped: the ancestor's mask hides it too.
+func codexEmployeeFS(l Launch, lease string) map[string]string {
+	fs := map[string]string{}
+	for _, p := range []string{SharedRoot, l.Dir, "/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/dev/null"} {
+		if p != "" {
+			fs[p] = "read"
+		}
+	}
+	deny := []string{"/root", "/proc", "/sys"}
+	for _, d := range append(slices.Clone(employeeHomeDenied), employeeLeaseParents...) {
+		deny = append(deny, filepath.Join(l.Home, d))
+	}
+	if lease != "" {
+		deny = append(deny, lease)
+	}
+	for _, p := range deny {
+		p = filepath.Clean(p)
+		if !slices.ContainsFunc(deny, func(a string) bool { return pathUnder(p, filepath.Clean(a)) }) {
+			fs[p] = "deny"
+		}
+	}
+	return fs
+}
+
+// pathUnder reports whether p is strictly below dir.
+func pathUnder(p, dir string) bool {
+	return p != dir && strings.HasPrefix(p, strings.TrimSuffix(dir, "/")+"/")
 }
 
 func employeeEnv(env []string, c Caller, servers []employeeServer) []string {
