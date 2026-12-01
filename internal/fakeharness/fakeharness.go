@@ -8,6 +8,9 @@
 //
 //	FAILPRE=NAME   exit with an error before the turn is ready
 //	FAILPOST=NAME  exit with an error after the turn is ready
+//	STREAMERR=NAME (pi/omp) after the turn is ready, end the answer with
+//	               stopReason "error": the socket connection closed;
+//	               TOOLFIRST runs a bash tool before that
 //	HANGTERM       wait before ready, recording SIGTERM (NOTERM ignores it)
 //	TERMRESULT     (omp) start a tool and emit an aborted result on SIGTERM
 //	HANGPRE=NAME   create STATE/hang-pre and hang before the turn is ready
@@ -631,6 +634,17 @@ func (f *fake) piRPC() {
 			for _, event := range []map[string]any{{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "thinking_start", "contentIndex": 0}}, {"type": "message_update", "assistantMessageEvent": map[string]any{"type": "thinking_delta", "contentIndex": 0, "delta": "Checking public sources"}}, {"type": "tool_execution_start", "toolName": "web_search"}} {
 				f.emit(event)
 			}
+		}
+		if f.has("STREAMERR=" + f.name) {
+			// The provider stream drops as OMP reports it, optionally after a tool.
+			if f.has("TOOLFIRST") {
+				f.emit(map[string]any{"type": "tool_execution_start", "toolName": "bash", "toolCallId": "call1"})
+				f.emit(map[string]any{"type": "tool_execution_end", "toolName": "bash", "toolCallId": "call1", "isError": false, "result": map[string]any{"content": []any{}}})
+			}
+			f.emit(map[string]any{"type": "message_start", "messageId": "a1", "message": map[string]any{"role": "assistant", "content": []any{}}})
+			f.emit(map[string]any{"type": "message_end", "messageId": "a1", "message": map[string]any{"role": "assistant", "stopReason": "error", "errorMessage": "The socket connection was closed unexpectedly", "content": []any{}}})
+			f.emit(map[string]any{"type": "agent_end"})
+			return
 		}
 		f.failPost()
 		if f.has("SIGNIN_NEEDED") {

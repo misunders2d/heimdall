@@ -681,6 +681,10 @@ type turn struct {
 	private    bool           // the caller's one-to-one chat with the bot, as its interface said
 	candidates []string
 	explicit   bool
+	// fellBack: this turn already moved to another engine once (loop-owned);
+	// fallbackNote tells that engine why (read by runTurn).
+	fellBack     bool
+	fallbackNote string
 	replyTo    string
 	started    time.Time
 
@@ -707,6 +711,7 @@ type turn struct {
 	review       *core.Review      // a commitment review's binding; nil otherwise
 	tools        []string          // successful completed native tools, for expect (t.mu)
 	toolsStarted []string          // starts are progress only, never proof of success
+	toolStarted  bool              // a live turn's engine started a native tool (t.mu)
 	toolErrors   []string
 	signIn       []string             // services a tool result said need a sign-in, for the job's outcome (t.mu)
 	native       []harness.NativeCall // a dispatch turn's own native T3 sends (t.mu)
@@ -1814,8 +1819,20 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 		caller.SlackRead = harness.SlackReadAllowed(c.r.opt.OwnerSlack, batch[0].row.Inbound, t.role, h, c.r.opt.SlackTeam)
 		logf := guarded(c.r, "harness log", func(s string) { c.r.log.Printf("turn %d in %s: %s", t.id, c.key, s) })
 		var progress func(harness.Progress)
-		if _, ok := c.r.ifaces[c.key.Interface].(TurnObserver); ok && t.job == nil && t.review == nil {
-			progress = func(p harness.Progress) { c.observe(ctx, t, "progress", p) }
+		if t.job == nil && t.review == nil {
+			// Every live turn records whether a native tool started: a lost
+			// provider connection before any tool may move to the next engine.
+			_, observed := c.r.ifaces[c.key.Interface].(TurnObserver)
+			progress = func(p harness.Progress) {
+				if p.Tool != "" && !p.Completed {
+					t.mu.Lock()
+					t.toolStarted = true
+					t.mu.Unlock()
+				}
+				if observed {
+					c.observe(ctx, t, "progress", p)
+				}
+			}
 		}
 		if t.job != nil {
 			// Tool names and sign-in requests only, for the job's outcome;
@@ -1878,6 +1895,9 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 		}
 		if cmd := c.r.opt.SlackWatchCommand; cmd != "" && t.private && !t.detached && liveOwnerChat(t, batch[0].row) {
 			note = strings.TrimSpace(note + "\n\n" + slackWatchNote(cmd))
+		}
+		if t.fallbackNote != "" {
+			note = strings.TrimSpace(note + "\n\n" + t.fallbackNote)
 		}
 		// Pi reads notes in the message itself.
 		switch {
@@ -2266,6 +2286,10 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		// A terminal event during shutdown leaves the turn running for recovery.
 		return
 	}
+	if next, line, note := c.fallback(t, d); next != "" {
+		c.fallBack(ctx, t, d, next, line, note)
+		return
+	}
 	c.stopTyping(t)
 	t.mu.Lock()
 	run := t.run
@@ -2349,6 +2373,9 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 	if res.Warning != "" {
 		notes = append(notes, res.Warning)
 	}
+	if res.Refusal != "" && res.NeedsHuman == "" {
+		notes = append(notes, refusalNote(t, res))
+	}
 	for _, s := range d.skipped {
 		notes = append(notes, "file not sent: "+s)
 	}
@@ -2376,13 +2403,16 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		text = "⏹ Stopped."
 	case res.Cancelled && res.Cause.Limited():
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, string(res.Cause)
-		text = "⏱ This turn hit its " + string(res.Cause) + " limit and was stopped. Work may be unfinished and was not re-run. Anything it already did may stand; check existing task IDs, results and sends before resending. Your next message starts a fresh session.\n— heimdall"
+		text = "⏱ This took too long, so it was stopped. Some of it may already be done and nothing was repeated; check before asking again. Your next message starts fresh.\n— heimdall"
 	case d.panicked:
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, "internal error"
 		text = "⚠ Something went wrong in Heimdall during this turn. It was stopped and not re-run; resend if still needed."
 	case d.harness == "":
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, "no harness could start"
 		text = "⚠ No harness could take this turn."
+	case res.NeedsHuman != "" && res.Refusal != "":
+		e.State, e.ItemState, e.Detail = store.TurnNeedsHuman, store.InNeedsHuman, res.NeedsHuman
+		text = "⚠ " + refusalNote(t, res) + "."
 	case res.NeedsHuman != "":
 		e.State, e.ItemState, e.Detail = store.TurnNeedsHuman, store.InNeedsHuman, res.NeedsHuman
 		text = "⚠ " + d.harness + " needs a native approval or input that this turn cannot collect. Nothing was approved.\n" + res.NeedsHuman
@@ -2391,7 +2421,7 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		text = "⏹ The turn was cancelled."
 	case res.Failure != "":
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, res.Failure
-		text = "⚠ " + d.harness + " failed: " + failureReason(c.r.scrub(res.Failure)) + ". Please retry, or send reset if this keeps happening."
+		text = "⚠ " + d.harness + " could not finish this: " + plainFailure(res.Failure) + ". Please try again; send reset if it keeps happening."
 	default:
 		e.State, e.ItemState, e.Clean = store.TurnDone, store.InDone, !res.Unclean
 		text = strings.TrimSpace(res.Answer)

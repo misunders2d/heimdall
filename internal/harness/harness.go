@@ -219,6 +219,10 @@ type Result struct {
 	// how), so its session may hold a half-finished turn.
 	Unclean bool
 	Warning string // safe delivery note; informational warnings alone do not make a session unclean
+	// Refusal is set when Claude's native safety check refused a step: the
+	// bounded tool name, or "a step" when it is unknown. Never inputs or
+	// reasons. The router may hand the turn to another engine.
+	Refusal string
 }
 
 // Run is one started native turn.
@@ -265,6 +269,7 @@ type outcome struct {
 	answers                         []string // answer, per input; nil: answer is one
 	warning                         string   // with an answer: what went wrong after it
 	unclean                         bool     // with an answer: do not resume the session
+	refusal                         string   // Claude's native safety check refused a step (Result.Refusal)
 	atExit                          bool     // the answer was published when the process exited, so its exit status counts
 }
 
@@ -581,7 +586,7 @@ func (r *Run) finishExit(runErr error) {
 	if r.cause == "" && r.ctx != nil && errors.Is(r.ctx.Err(), context.DeadlineExceeded) {
 		r.cause = CauseTimeout
 	}
-	res := Result{Answer: o.answer, Answers: o.answers, Failure: o.failure, NeedsHuman: o.human, SessionID: o.session, Warning: o.warning, Unclean: o.unclean}
+	res := Result{Answer: o.answer, Answers: o.answers, Failure: o.failure, NeedsHuman: o.human, SessionID: o.session, Warning: o.warning, Unclean: o.unclean, Refusal: o.refusal}
 	select {
 	case <-r.bridge.readyCh():
 		res.Ready = true
@@ -643,7 +648,7 @@ func (r *Run) early() {
 		r.endMu.Unlock()
 		return
 	}
-	res := Result{Answer: o.answer, Answers: o.answers, SessionID: o.session, Ready: true, Warning: o.warning, Unclean: o.unclean}
+	res := Result{Answer: o.answer, Answers: o.answers, SessionID: o.session, Ready: true, Warning: o.warning, Unclean: o.unclean, Refusal: o.refusal}
 	if r.cause.Limited() {
 		res.Cause, res.Unclean = r.cause, true
 		res.Warning = joinWarnings(res.Warning, "Turn limit reached; published answers kept, session discarded. Work was not re-run; check existing effects before resending.")
@@ -776,7 +781,7 @@ func (r *Run) cancelFor(cause EndCause) bool {
 		}
 		o := r.bridge.outcome()
 		if !r.cancelled.Load() && o.answer != "" && !o.atExit {
-			r.finalize(Result{Answer: o.answer, Answers: o.answers, SessionID: o.session, Ready: true, Warning: o.warning, Unclean: o.unclean})
+			r.finalize(Result{Answer: o.answer, Answers: o.answers, SessionID: o.session, Ready: true, Warning: o.warning, Unclean: o.unclean, Refusal: o.refusal})
 			r.endMu.Unlock()
 			return false
 		}

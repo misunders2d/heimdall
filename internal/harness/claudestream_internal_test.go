@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"strings"
 	"testing"
 )
 
@@ -101,12 +100,12 @@ func TestClaudeRefusals(t *testing.T) {
 		name, event, result, assistant, note string
 		human                                bool
 	}{
-		{"system", `{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_input":{"command":"PRIVATE_COMMAND"}}`, `{"type":"result","session_id":"s","result":"answer"}`, "", "(Bash)", false},
-		{"result", "", `{"type":"result","session_id":"s","result":"answer","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"PRIVATE_COMMAND"}}]}`, "", "(Bash)", false},
-		{"assistant fallback", `{"type":"system","subtype":"permission_denied"}`, `{"type":"result","session_id":"s","result":""}`, "answer", "refused", false},
-		{"unsafe name", `{"type":"system","subtype":"permission_denied","tool_name":"Bash PRIVATE_COMMAND"}`, `{"type":"result","session_id":"s","result":"answer"}`, "", "refused", false},
-		{"system empty", `{"type":"system","subtype":"permission_denied"}`, `{"type":"result","session_id":"s","result":""}`, "", "", true},
-		{"result empty", "", `{"type":"result","session_id":"s","result":"","permission_denials":[{"tool_name":"Bash"}]}`, "", "", true},
+		{"system", `{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_input":{"command":"PRIVATE_COMMAND"}}`, `{"type":"result","session_id":"s","result":"answer"}`, "", "Bash", false},
+		{"result", "", `{"type":"result","session_id":"s","result":"answer","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"PRIVATE_COMMAND"}}]}`, "", "Bash", false},
+		{"assistant fallback", `{"type":"system","subtype":"permission_denied"}`, `{"type":"result","session_id":"s","result":""}`, "answer", "a step", false},
+		{"unsafe name", `{"type":"system","subtype":"permission_denied","tool_name":"Bash PRIVATE_COMMAND"}`, `{"type":"result","session_id":"s","result":"answer"}`, "", "a step", false},
+		{"system empty", `{"type":"system","subtype":"permission_denied"}`, `{"type":"result","session_id":"s","result":""}`, "", "a step", true},
+		{"result empty", "", `{"type":"result","session_id":"s","result":"","permission_denials":[{"tool_name":"Bash"}]}`, "", "Bash", true},
 		{"control", `{"type":"control_request","request":{"subtype":"can_use_tool","tool_name":"Bash"}}`, "", "", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -123,11 +122,14 @@ func TestClaudeRefusals(t *testing.T) {
 				b.event([]byte(tc.result))
 			}
 			o := b.outcome()
+			if o.refusal != tc.note {
+				t.Fatalf("refusal %q, want %q", o.refusal, tc.note)
+			}
 			if tc.human {
 				if o.human == "" || o.answer != "" {
 					t.Fatalf("outcome: %+v", o)
 				}
-			} else if o.answer != "answer" || o.human != "" || o.failure != "" || o.unclean || !strings.Contains(o.warning, tc.note) || strings.Contains(o.warning, "PRIVATE_COMMAND") {
+			} else if o.answer != "answer" || o.human != "" || o.failure != "" || o.unclean || o.warning != "" {
 				t.Fatalf("outcome: %+v", o)
 			}
 			if writes.Len() != 0 {

@@ -398,7 +398,7 @@ func TestFallbackOnlyBeforeTurnStarted(t *testing.T) {
 	// After the harness was ready, a failure is reported, never retried elsewhere.
 	e.send(owner, "c2", "x FAILPOST=omp")
 	out = e.reply()
-	want(t, out, "⚠ omp failed: provider/model error — OMP ended before its request settled (omp exited: exit status 4); stderr: fake: crashed mid-turn. Please retry, or send reset if this keeps happening.")
+	want(t, out, "⚠ omp could not finish this: the engine stopped with an error. Please try again; send reset if it keeps happening.")
 	unsigned(t, out)
 	if strings.Contains(out.Text, "codex") {
 		t.Fatalf("fell back after side effects were possible: %q", out.Text)
@@ -1109,7 +1109,7 @@ func TestPromptNoteAndFormattedAnswers(t *testing.T) {
 		t.Fatalf("Heimdall's own reply marked formatted: %+v", out)
 	}
 	e.send(owner, "c1", "x FAILPOST=omp")
-	if out := e.reply(); out.Formatted || !strings.Contains(out.Text, "failed") {
+	if out := e.reply(); out.Formatted || !strings.Contains(out.Text, "could not finish") {
 		t.Fatalf("failure reply: %+v", out)
 	}
 }
@@ -1583,7 +1583,7 @@ func TestOutboxFilesAreSentAfterTheAnswer(t *testing.T) {
 	}
 
 	e.send(owner, "c1", "fail WRITE=c.txt:x FAILPOST=omp")
-	want(t, e.reply(), "omp failed")
+	want(t, e.reply(), "omp could not finish")
 	e.noReply(500 * time.Millisecond)
 	if entries, _ := os.ReadDir(e.opt.OutboxDir); len(entries) != 0 {
 		t.Fatalf("a failed turn's file was collected: %v", entries)
@@ -2276,7 +2276,7 @@ func TestTimeoutCauseAndFreshSession(t *testing.T) {
 			}
 			e.send(owner, "c1", tc.prompt)
 			out := e.reply()
-			want(t, out, "timeout limit", "was not re-run", "fresh session")
+			want(t, out, "took too long", "nothing was repeated", "starts fresh")
 			if strings.Contains(out.Text, "cancelled") || strings.Contains(out.Text, "codex#") {
 				t.Fatal(out.Text)
 			}
@@ -2310,7 +2310,7 @@ func TestClaudeRefusalDelivery(t *testing.T) {
 			e := setup(t, core.ModeCorporate, []string{"claude"}, "claude")
 			e.send(owner, "c1", "work "+kind)
 			out := e.reply()
-			want(t, out, "claude#1 resumed=false", "\n\n(An action was refused by Claude's native safety check (Bash).)")
+			want(t, out, "claude#1 resumed=false", "\n\n(Claude's safety check blocked Bash; no other engine was available to finish it)")
 			if strings.Contains(out.Text, "PRIVATE_COMMAND") || strings.Contains(out.Text, "needs a native approval") {
 				t.Fatalf("unsafe or lost answer: %q", out.Text)
 			}
@@ -2318,11 +2318,18 @@ func TestClaudeRefusalDelivery(t *testing.T) {
 			want(t, e.reply(), "claude#2 resumed=true")
 		})
 	}
-	for _, prompt := range []string{"DENIAL_SYSTEM DENIAL_EMPTY", "DENIAL_RESULT DENIAL_EMPTY", "ASK_HUMAN"} {
+	for _, prompt := range []string{"DENIAL_SYSTEM DENIAL_EMPTY", "DENIAL_RESULT DENIAL_EMPTY"} {
 		t.Run(prompt, func(t *testing.T) {
 			e := setup(t, core.ModeCorporate, []string{"claude"}, "claude")
 			e.send(owner, "c1", prompt)
-			want(t, e.reply(), "claude needs a native approval or input", "Nothing was approved")
+			out := e.reply()
+			want(t, out, "⚠ Claude's safety check blocked Bash; no other engine was available to finish it.")
+			if strings.Count(out.Text, "\n") > 0 {
+				t.Fatalf("not one line: %q", out.Text)
+			}
 		})
 	}
+	e := setup(t, core.ModeCorporate, []string{"claude"}, "claude")
+	e.send(owner, "c1", "ASK_HUMAN")
+	want(t, e.reply(), "claude needs a native approval or input", "Nothing was approved")
 }

@@ -46,7 +46,7 @@ type claudeStreamBridge struct {
 	answers                    []string // each result's text, in order
 	draining                   bool     // a result came with steers pending: no new input, wait for theirs
 	awaiting                   int      // steers Claude replayed while draining whose result has not come
-	refusal                    string   // safe, informational note; does not invalidate the session
+	refusal                    string   // refused tool's bounded name, or "a step"; does not invalidate the session
 	warning                    string   // the late turn ended badly: the answers stand, the session is not resumed
 	atExit                     bool     // published when the process exited during a drain
 	pending                    map[string]*pendingSteer
@@ -184,12 +184,9 @@ func (b *claudeStreamBridge) finish() {
 func (b *claudeStreamBridge) outcome() outcome {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	o := outcome{failure: b.failure, human: b.human, session: b.session}
+	o := outcome{failure: b.failure, human: b.human, session: b.session, refusal: b.refusal}
 	if b.published {
 		o.answer, o.answers, o.warning, o.unclean, o.atExit = b.answer, slices.Clone(b.answers), b.warning, b.warning != "", b.atExit
-		if b.refusal != "" {
-			o.warning = joinWarnings(o.warning, b.refusal)
-		}
 	}
 	return o
 }
@@ -343,6 +340,9 @@ func (b *claudeStreamBridge) event(raw []byte) {
 			b.failLocked("Claude reported a result for another session; no answer was used")
 			return
 		case (len(e.Denials) > 0 || b.refusal != "") && strings.TrimSpace(e.Result) == "" && strings.TrimSpace(b.assistantText) == "":
+			for _, denial := range e.Denials {
+				b.refusalLocked(denial.ToolName)
+			}
 			b.humanLocked("Claude could not obtain native permission; review it in a native session")
 			return
 		case e.IsError:
@@ -391,7 +391,7 @@ func (b *claudeStreamBridge) event(raw []byte) {
 // Only a bounded tool identifier may reach chats; never copy inputs or reasons.
 func (b *claudeStreamBridge) refusalLocked(tool string) {
 	if b.refusal == "" {
-		b.refusal = "An action was refused by Claude's native safety check."
+		b.refusal = "a step"
 	}
 	if tool == "" || len(tool) > 80 {
 		return
@@ -401,7 +401,7 @@ func (b *claudeStreamBridge) refusalLocked(tool string) {
 			return
 		}
 	}
-	b.refusal = "An action was refused by Claude's native safety check (" + tool + ")."
+	b.refusal = tool
 }
 
 func (b *claudeStreamBridge) publishLocked() {

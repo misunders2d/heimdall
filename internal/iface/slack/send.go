@@ -324,7 +324,9 @@ func (s *Slack) cleanupStatus(ctx context.Context, out core.Outbound, reacted bo
 		}
 		p.TS = ts
 	}
-	if (p.Phase == "done" || p.Phase == "delivery_failed") && p.TS != "" && (out.Text != "" || reacted) {
+	// A failed turn's reply says what happened: its status goes too, so the
+	// thread shows one message, not a status and a reply.
+	if (p.Phase == "done" || p.Phase == "delivery_failed" || p.Phase == "failed" || p.Phase == "needs_human") && p.TS != "" && (out.Text != "" || reacted) {
 		err = s.bot.call(ctx, "chat.delete", map[string]string{"channel": p.Conv.Chat, "ts": p.TS}, nil)
 		var ae *apiError
 		if err != nil && (!errors.As(err, &ae) || ae.Code != "message_not_found") {
