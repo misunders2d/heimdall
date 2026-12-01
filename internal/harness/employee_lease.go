@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -61,7 +62,7 @@ func newEmployeeLease(l Launch, engine string) (string, func(), error) {
 	if os.Getuid() != 0 || l.Cred == nil || l.Cred.Uid == 0 || l.Home == ownerHome || l.Home == "/root" {
 		return "", nil, errors.New("employee " + engine + " requires the root broker and a separate non-root uid")
 	}
-	parent := filepath.Join(l.Home, ".heimdall", "turn-agents")
+	parent := filepath.Join(l.Home, employeeLeaseParents[0])
 	if err := privateMCPDir(parent, l); err != nil {
 		return "", nil, errors.New("employee agent root unavailable")
 	}
@@ -252,10 +253,45 @@ func codexLease(dir string, l Launch, env []string, servers []employeeServer, no
 // ompLease seeds a disposable OMP agent directory. OMP creates its own
 // agent.db schema (as the employee uid); Heimdall then adds the one
 // access-only openai-codex login, the same lease employee Pi gets.
+
+// employeeLeaseParents hold every employee lease (access-only logins and MCP
+// tokens), relative to the employee home.
+var employeeLeaseParents = []string{".heimdall/turn-agents", ".pi/turn-agents"}
+
+// employeeHomeDenied are employee-home paths no employee reader may open:
+// native configs and every caller's native transcripts. The lease parents
+// are not listed: leases link the shared skills and instructions, and Claude
+// matches deny rules on the path the model names (a lease link), not the
+// resolved /opt/assistant path (checked on 2.1.332). Claude denies the lease
+// secrets by name (employeeLeaseSecrets); OMP resolves links, so it
+// restricts the whole lease parents (ompEmployeeSettings, checked on 19.2.1).
+var employeeHomeDenied = []string{".pi", ".codex", ".claude", ".gemini", ".omp", ".local/state/heimdall/sessions"}
+
+// employeeLeaseSecrets are the files a lease holds at its top level
+// (access-only logins, MCP tokens, native config) and its transcript links,
+// as Claude Read globs relative to one lease directory.
+var employeeLeaseSecrets = []string{"*.json", "*.db*", "*.yml", "*.toml", "projects/**", "sessions/**"}
+
 // ompEmployeeSettings is the lease's OMP config.yml (JSON is valid YAML).
-var ompEmployeeSettings = map[string]any{
-	"disabledProviders": []string{"claude", "claude-plugins", "codex", "cursor", "gemini", "opencode", "mcp-json", "vscode", "windsurf"},
-	"mcp":               map[string]any{"enableProjectConfig": false},
+// OMP 19.2.1 runs on when an --extension fails to load, so the guard alone
+// is not enough: tools.restrictedFolders asks for approval on any read there
+// in every approval mode (--auto-approve included), and an approval request
+// ends an employee turn as needs human. dev.autoqa off removes report_issue,
+// which posts to OMP's own service.
+func ompEmployeeSettings(home string) map[string]any {
+	restricted := []string{ownerHome}
+	if ownerHome != "/root" {
+		restricted = append(restricted, "/root")
+	}
+	for _, d := range append(slices.Clone(employeeHomeDenied), employeeLeaseParents...) {
+		restricted = append(restricted, filepath.Join(home, d))
+	}
+	return map[string]any{
+		"disabledProviders": []string{"claude", "claude-plugins", "codex", "cursor", "gemini", "opencode", "mcp-json", "vscode", "windsurf"},
+		"mcp":               map[string]any{"enableProjectConfig": false},
+		"dev":               map[string]any{"autoqa": false},
+		"tools":             map[string]any{"restrictedFolders": restricted},
+	}
 }
 
 func ompLease(ctx context.Context, dir string, l Launch, env []string, servers []employeeServer, now time.Time) ([]string, []string, error) {
@@ -266,7 +302,7 @@ func ompLease(ctx context.Context, dir string, l Launch, env []string, servers [
 	env = setEnv(env, "PI_CODING_AGENT_DIR", dir)
 	// MCP comes only from this lease's mcp.json: no project .mcp.json or
 	// .omp/mcp.json and no other tool's config (checked on OMP 19.2.1).
-	if err = writeEmployeeJSON(dir, "config.yml", ompEmployeeSettings, l); err != nil {
+	if err = writeEmployeeJSON(dir, "config.yml", ompEmployeeSettings(l.Home), l); err != nil {
 		return nil, nil, err
 	}
 	initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -397,7 +433,7 @@ func sweepLeases(home string, now time.Time) (int, error) {
 	defer root.Close()
 	removed := 0
 	var failed error
-	for _, parent := range []string{".heimdall/turn-agents", ".pi/turn-agents"} {
+	for _, parent := range employeeLeaseParents {
 		st, err := root.Lstat(parent)
 		if err != nil || !st.IsDir() {
 			continue // absent, or a planted symlink: never followed

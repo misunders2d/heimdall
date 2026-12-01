@@ -104,6 +104,41 @@ memory extension does not. Generated launch flags have separate assertions.
 Production pack guards and deployment mounts still require validation as the
 employee account; fixture loading does not establish that gate.
 
+## OMP 19.2.1 (2026-11-30)
+
+The hub's employee turn failed at start: `Error: unknown flags: --no-mcp,
+--exclude-tools, --no-approve` (`--help` still accepts them; only a real
+start rejects them). `--no-tools` refuses `-e`, so the guards could not load.
+Employee launch is now `--no-extensions`, the three guard `--extension`s and
+`--tools read`, with the owner default `--auto-approve`. Checked on the real
+19.2.1 binary against a fake model endpoint recording the tools offered:
+the lease `config.yml` plus `--tools read` offers `read` and the lease
+`mcp.json` servers only; without a lease `mcp.json`, `read` only; project and
+home MCP files (`.mcp.json`, `.omp/mcp.json`, `.omp/agent/mcp.json`,
+`.claude.json`, `.cursor/mcp.json`) are ignored. `report_issue` (posts to
+qa.omp.sh) appears unless `dev.autoqa: false`, now in the lease config. The
+employee guard blocked a read outside its roots and an unapproved MCP call,
+and admitted the turn note and an approved MCP call.
+
+A missing or broken `--extension` only logs `Failed to load extension` and
+OMP runs unguarded (no strict option). The lease config therefore sets
+`tools.restrictedFolders` (owner home, employee native configs, lease
+parents, session transcripts): a read there asks for approval even with
+`--auto-approve` (checked), and Heimdall ends that turn as needs human.
+Restricted paths resolve symlinks: skills linked from the lease still read
+(checked: `<lease>/skills/<x>/SKILL.md` and `references/*.md` read, a lease
+secret asked). Claude 2.1.332 is different: `permissions.deny` matches the
+path the model names, so denying `~/.heimdall/**` blocked lease-linked
+skills. Claude therefore denies only each lease's top-level secrets
+(`*.json`, `*.db*`, `*.yml`, `*.toml`) and its `projects`/`sessions` links
+(checked with the generated settings: skills and references read; lease
+credentials, `mcp.json`, `config.yml`, transcripts and another lease's
+`agent.db` denied). Its `employee-guard` hook still confines every read.
+OMP writes `natives`, `cache`, `logs` and `run` under `~/.omp`; a read-only
+`~/.omp` fails with the hub's `pi_natives` error, so the layout makes it
+employee-owned. `TestNativeEmployeeOMPFlags` (`HEIMDALL_TEST_OMP=<omp>`)
+starts the generated launch in RPC mode and waits for `ready`.
+
 ## Codex 0.166.0
 
 Installed `features list` recognizes every disabled feature in the employee

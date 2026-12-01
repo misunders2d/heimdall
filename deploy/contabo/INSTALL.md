@@ -5,6 +5,12 @@
 > to the managed `runtime/omp/omp` (OMP is never copied) and checks them as
 > the employee account. Then `deploy/contabo/employee-probe.sh <engine>` before
 > listing an engine in `employee_harnesses` ([docs](../../docs/employee-engines.md)).
+> `/root` must be mode 700: at 711 the employee account can open known paths
+> such as `/root/.claude/projects` and `/root/.codex/sessions` (owner
+> transcripts). The install refuses, before any mount, while `/root` or an
+> owner native home (`.claude`, `.codex`, `.pi`, `.omp`) is reachable by
+> `heimdall-employee`; it never changes `/root` itself. It also makes
+> `~/.omp` employee-owned 0700 (OMP writes natives, cache and logs there).
 
 > Employee Pi update: see [employee-pi.md](../../docs/employee-pi.md). Caller-owned Mellanni/Linear
 > OAuth is the supported employee route; the older signed-token prerequisite

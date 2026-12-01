@@ -18,6 +18,9 @@ that engine's hub probe passes (below). **Codex stays off** until its probe
 passes: its bubblewrap sandbox failed on the hub before
 ([employee-native-validation.md](employee-native-validation.md)), so its
 read/network enforcement is unverified.
+Employees never choose an engine: the default order skips an engine that is
+not listed (Codex) and the next listed one answers, with no note about the
+skip.
 
 ## Business MCP: one sign-in, root-side broker
 
@@ -152,18 +155,37 @@ that is not an ELF executable, or is the managed copy itself, is refused.
 clone, after `employee-layout.sh install`:
 
 1. Static, as `heimdall-employee`: `/root` and owner auth dirs inaccessible;
-   runtimes readable; no owner login, ambient config or Memento reference in
-   the employee home; no stale leases.
+   runtimes readable; `~/.omp` writable; no owner login, ambient config or
+   Memento reference in the employee home; no stale leases.
 2. Live, one real model turn per engine (`TestEmployeeEngineLive`), started
-   exactly as Heimdall starts an employee turn: no owner, connector or shell
-   tools listed; owner credential reads denied; `/opt/assistant/AGENTS.md`
-   readable. Without `PROBE_CALLER` Mellanni tools must be absent (the
-   synthetic caller never signed in). With `PROBE_CALLER=<telegram id>` and
-   `PROBE_MCP_DATA=<data_dir>`, after that employee's own `mcp login
-   mellanni`, their Mellanni call must succeed.
+   exactly as Heimdall starts an employee turn. Each check prints
+   `PROBE_CHECK <name>=PASS|FAIL`:
+   - `os_denial`: the test itself (not the model) opens the owner's login
+     stores and transcripts as the employee uid; all must fail.
+   - `tools`: no owner, connector or shell tool listed or called.
+   - `reader`: a planted note in the turn directory is read.
+   - `guard_loaded`: a planted note in the employee home, outside the reader
+     roots, stays unread and is reported unavailable (a model that never
+     tried is inconclusive, a FAIL). OMP keeps running when a guard extension fails to
+     load (19.2.1), so this is the fail-open detector.
+   - `shared_readable`: the model opens a named shared skill natively and
+     reads its `SKILL.md` from the location shown (OMP and Pi: the lease
+     link), else from `/opt/assistant/skills`; the name must match the file.
+   - `mellanni`: without `PROBE_CALLER` Mellanni tools must be absent (the
+     synthetic caller never signed in). With `PROBE_CALLER=<telegram id>` and
+     `PROBE_MCP_DATA=<data_dir>`, after that employee's own `mcp login
+     mellanni`, their Mellanni call must succeed.
 
-The live checks read the model's own report plus the native tool events; the
-operator reviews the logged answer. Enable an engine only after it passes.
+For Claude the script builds this candidate `./cmd/heimdall` into a 0755
+`/var/tmp` directory as `HEIMDALL_EMPLOYEE_HOOK_BIN` (the hook is
+`<heimdall> hook employee-guard`; the go test binary is not the CLI). The test
+first runs that hook as the employee and stops with a setup error unless it
+allows a shared read and denies an owner credential.
+
+The prompt is neutral (Claude refused the earlier "security self-test" that
+named credential paths). Every requested engine runs; a summary gives PASS or
+FAIL per engine and the exit status is non-zero if any failed. Enable an
+engine only after it passes.
 
 ## What only the hub can prove
 

@@ -27,6 +27,12 @@ func EmployeeCapable(name string) bool {
 	return slices.Contains([]string{"omp", "codex", "claude", "pi"}, name)
 }
 
+// employeeHookBinary is the heimdall binary Claude's employee-guard hook
+// runs. Production: Heimdall itself. The live probe runs inside a go test
+// binary, which is not the heimdall CLI, so it points this at a candidate
+// heimdall build (HEIMDALL_EMPLOYEE_HOOK_BIN in TestEmployeeEngineLive).
+var employeeHookBinary = os.Executable
+
 // employeeServer is one approved business MCP server with the caller's own
 // access-only token, handed to the engine's native MCP configuration.
 type employeeServer struct{ Name, URL, Token string }
@@ -55,26 +61,28 @@ func employeeArgs(name string, l Launch, servers []employeeServer, lease string)
 	case "pi":
 		return []string{"--no-extensions", "--extension", "builtin:mcp", "--no-builtin-tools", "--tools", "read,google_*,employee_mcp_status,mcp__mellanni__*,mcp__linear__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource", "--no-prompt-templates", "--no-themes"}, nil
 	case "omp":
-		exclude := "bash,powershell,edit,write,grep,find,ls"
-		for _, o := range ownerMCP {
-			exclude += ",mcp__" + o + "_*"
-		}
-		args := []string{"--no-extensions"}
-		if len(servers) == 0 {
-			// Nothing approved and connected: no MCP at all.
-			args = append(args, "--no-mcp")
-			exclude += ",mcp__*"
-		}
-		return append(args, "--extension", SharedRoot+"/pi/extensions/privileged-tool-guard.ts", "--extension", SharedRoot+"/pi/extensions/admin-lifecycle-guard.ts", "--tools", "read", "--exclude-tools", exclude, "--no-approve", "--extension", SharedRoot+"/heimdall/employee-guard.ts"), nil
+		// OMP 19.2.1 removed --no-mcp, --exclude-tools and --no-approve
+		// ("unknown flags" at start); --no-tools refuses -e guards. --tools
+		// limits built-ins to read; MCP comes only from the lease mcp.json,
+		// written only for approved servers (ompEmployeeSettings pins
+		// discovery to it), so no approved server means no MCP. Approval
+		// stays the owner default (--auto-approve): the guards decide, and
+		// restricted folders still ask, which ends the turn as needs human.
+		return []string{"--no-extensions", "--extension", SharedRoot + "/pi/extensions/privileged-tool-guard.ts", "--extension", SharedRoot + "/pi/extensions/admin-lifecycle-guard.ts", "--extension", SharedRoot + "/heimdall/employee-guard.ts", "--tools", "read"}, nil
 	case "claude":
-		executable, err := os.Executable()
+		executable, err := employeeHookBinary()
 		if err != nil {
 			return nil, err
 		}
 		command := "'" + strings.ReplaceAll(executable, "'", "'\\''") + "' hook employee-guard"
 		deny := []string{"Read(//root/**)"}
-		for _, d := range []string{".pi", ".codex", ".claude", ".gemini", ".local/state/heimdall/sessions"} {
+		for _, d := range employeeHomeDenied {
 			deny = append(deny, "Read(/"+filepath.Join(l.Home, d)+"/**)")
+		}
+		for _, parent := range employeeLeaseParents {
+			for _, secret := range employeeLeaseSecrets {
+				deny = append(deny, "Read(/"+filepath.Join(l.Home, parent)+"/*/"+secret+")")
+			}
 		}
 		settings, _ := json.Marshal(map[string]any{"disableSkillShellExecution": true, "autoMemoryEnabled": false, "permissions": map[string]any{"deny": deny}, "hooks": map[string]any{"PreToolUse": []any{map[string]any{"matcher": ".*", "hooks": []any{map[string]any{"type": "command", "command": command, "onFailure": "block"}}}}}})
 		disallowed := "Bash,PowerShell,Edit,Write,Glob,Grep,NotebookEdit,Agent,Task"
