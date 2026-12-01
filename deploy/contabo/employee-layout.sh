@@ -94,18 +94,41 @@ bind_ro "$node_root/lib/node_modules/@earendil-works/pi-coding-agent" runtime/pi
 # source file; do not chmod the live checkout or expose the .secrets subtree.
 install -m 0644 "$repo/deploy/employee/employee-guard.ts" "$repo/deploy/employee/pi-employee-cli.mjs" "$repo/deploy/employee/google-runtime.mjs" "$repo/deploy/employee/google-tools.mjs" "$repo/deploy/employee/google-workspace.py" "$root/heimdall/"
 install -m 0755 "$repo/deploy/employee/pi" "$root/bin/pi"
-# Claude and Codex are single ELF binaries: copy them (root 0755) instead of
-# binding owner homes. Codex lives under /root/.codex, an owner auth directory
-# that is never bound. Rerun after every harness upgrade.
+# Claude and Codex are ELF binaries: copy them (root 0755) instead of binding
+# owner homes. Codex lives under /root/.codex, an owner auth directory that is
+# never bound. Codex 0.172+ spawns helpers from its own directory
+# (codex-code-mode-host, codex-exec-server), so each executable ELF named
+# <engine>-* next to the resolved binary is copied too; nothing else there is
+# (Claude's versions directory holds only version-named files). Managed
+# <engine>-* helpers no longer shipped upstream are removed. Rerun after every
+# harness upgrade.
 copy_engine() {
- local name=$1 src target
- target=$root/runtime/$name/$name
+ local name=$1 src srcdir dir target helper keep=' '
+ local -a helpers=()
+ dir=$root/runtime/$name
+ target=$dir/$name
  src=$(readlink -f "$2") || return 0
  [[ -f $src ]] || { echo "skip $name: $2 not installed"; return 0; }
  # Never a wrapper script, and never the managed copy itself.
  head -c4 "$src" | cmp -s - <(printf '\177ELF') || { echo "refuse $name: $src is not an ELF executable" >&2; exit 1; }
  [[ ! -e $target || ! $src -ef $target ]] || { echo "refuse $name: $src is already $target" >&2; exit 1; }
+ srcdir=${src%/*}
+ for helper in "$srcdir/$name"-*; do
+  [[ -e $helper || -L $helper ]] || continue
+  [[ $helper -ef $src ]] && continue
+  if [[ -f $helper && ! -L $helper && -x $helper ]] && head -c4 "$helper" | cmp -s - <(printf '\177ELF'); then
+   helpers+=("$helper")
+   keep+="${helper##*/} "
+  else
+   echo "skip $name helper $helper: not a regular executable ELF"
+  fi
+ done
  install -D -o root -g root -m 0755 "$src" "$target"
+ for helper in "${helpers[@]}"; do install -o root -g root -m 0755 "$helper" "$dir/"; done
+ for helper in "$dir/$name"-*; do
+  [[ -e $helper || -L $helper ]] || continue
+  [[ $keep == *" ${helper##*/} "* ]] || { rm -f -- "$helper"; echo "removed stale $name helper ${helper##*/}"; }
+ done
  ln -sfn "../runtime/$name/$name" "$root/bin/$name"
 }
 copy_engine claude /root/.local/bin/claude
@@ -141,6 +164,10 @@ done
 for name in claude codex omp; do
  [[ -e $root/bin/$name ]] || continue
  runuser -u heimdall-employee -- test -x "$root/bin/$name" || { echo "employee cannot run $root/bin/$name" >&2; exit 1; }
+done
+for path in "$root"/runtime/claude/claude-* "$root"/runtime/codex/codex-*; do
+ [[ -f $path ]] || continue
+ runuser -u heimdall-employee -- test -x "$path" || { echo "employee cannot run $path" >&2; exit 1; }
 done
 runuser -u heimdall-employee -- test -w "$emp_home/.omp" || { echo "employee cannot write $emp_home/.omp" >&2; exit 1; }
 echo 'Employee layout installed. No services reloaded/started. Mount units take effect on reboot.'

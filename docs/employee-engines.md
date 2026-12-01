@@ -144,7 +144,10 @@ after **every** harness upgrade. It applies `a+rX` to the node binary and the
 Pi package only (`NODE_ROOT` must be a `/root/.nvm/versions/node/v*`
 directory), copies the Claude and Codex ELF binaries to
 `/opt/assistant/runtime/<engine>/` (Codex lives under `/root/.codex`, an owner
-auth directory that is never bound), links `bin/omp` to the already managed
+auth directory that is never bound) together with each executable ELF helper
+named `<engine>-*` beside the resolved binary (Codex 0.172 spawns
+`codex-code-mode-host` and `codex-exec-server` from its own directory; nothing
+else there is copied, and managed helpers no longer shipped are removed), links `bin/omp` to the already managed
 `runtime/omp/omp` (never copied: `/root/.bun/bin/omp` is the pack's owner-only
 wrapper), and checks every runtime as the employee account. A copy source
 that is not an ELF executable, or is the managed copy itself, is refused.
