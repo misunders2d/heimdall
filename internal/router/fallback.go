@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/misunders2d/heimdall/internal/core"
 	"github.com/misunders2d/heimdall/internal/harness"
@@ -58,6 +59,12 @@ func (c *conv) fallback(t *turn, d *doneEvent) (next, line, note string) {
 	if res.Refusal != "" {
 		line = engineName(d.harness) + " was blocked; finishing with " + next + ". — heimdall"
 		note = "Note from Heimdall: the previous engine (" + d.harness + ") was blocked by its own safety check on " + res.Refusal + " and did not finish this request. Finish it. It may already have done part of the work, so check before repeating any step."
+		if a := strings.TrimSpace(c.r.scrub(res.Answer)); a != "" {
+			if r := []rune(a); len(r) > 2000 {
+				a = string(r[:2000]) + "…"
+			}
+			note += " Its last reply, so you do not repeat a send or change it already made:\n" + a
+		}
 	} else {
 		line = engineName(d.harness) + " lost its connection; finishing with " + next + ". — heimdall"
 		note = "Note from Heimdall: the previous engine (" + d.harness + ") lost its provider connection before running any tools. Handle this request from the start."

@@ -40,6 +40,8 @@ func TestClaudeRefusalFallsBackToNextEngine(t *testing.T) {
 			}
 			if in := lastInput(t, e); !strings.Contains(in, "blocked by its own safety check on Bash") || strings.Contains(in, "PRIVATE_COMMAND") {
 				t.Fatalf("next engine's input lacks the note or leaks input: %q", in)
+			} else if !strings.Contains(prompt, "DENIAL_EMPTY") && !strings.Contains(in, "Its last reply") {
+				t.Fatalf("next engine's input lacks Claude's last reply: %q", in)
 			}
 			e.noReply(300 * time.Millisecond)
 		})
