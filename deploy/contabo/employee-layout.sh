@@ -48,8 +48,17 @@ chmod a+rx "$node_root/bin/node"
 chmod -R a+rX "$node_root/lib/node_modules/@earendil-works/pi-coding-agent"
 bind_ro() {
  local source=$1 target=$root/$2 unit
- if [[ -d $source ]]; then [[ -d $target ]] || install -d -m 0755 "$target"; else [[ -e $target ]] || install -m 0644 /dev/null "$target"; fi
  unit=$(systemd-escape --path --suffix=mount "$target")
+ # Canonical hub layout: $root/AGENTS.md and $root/skills already ARE the
+ # shared sources. Never bind them read-only over themselves (that froze the
+ # live rules file and skills checkout); drop any such self-mount and unit.
+ if [[ $(readlink -f "$target") == "$(readlink -f "$source")" ]]; then
+  mountpoint -q "$(readlink -f "$target")" && umount "$(readlink -f "$target")"
+  rm -f "/etc/systemd/system/local-fs.target.wants/$unit" "/etc/systemd/system/$unit"
+  return 0
+ fi
+ if [[ -d $source ]]; then [[ -d $target ]] || install -d -m 0755 "$target"; else [[ -e $target ]] || install -m 0644 /dev/null "$target"; fi
+ :
  if mountpoint -q "$target" && [[ $(stat -Lc '%d:%i' "$source") != $(stat -Lc '%d:%i' "$target") ]]; then umount "$target"; fi
  if ! mountpoint -q "$target"; then mount --bind "$source" "$target"; mount --make-private "$target"; mount -o remount,bind,ro,nosuid,nodev "$target"; fi
  mount --make-private "$target"
@@ -121,7 +130,7 @@ for path in .pi .pi/agent .agents .codex .claude .gemini .gemini/config .heimdal
  install -d -o heimdall-employee -g heimdall-employee -m 0700 "$emp_home/$path"
 done
 link_new() {
- if [[ -e $2 || -L $2 ]]; then [[ $(readlink "$2") == "$1" ]]; else ln -s "$1" "$2"; chown -h heimdall-employee:heimdall-employee "$2"; fi
+ if [[ -e $2 || -L $2 ]]; then [[ $(readlink -f "$2") == "$(readlink -f "$1")" ]]; else ln -s "$1" "$2"; chown -h heimdall-employee:heimdall-employee "$2"; fi
 }
 for path in .pi/agent/AGENTS.md .codex/AGENTS.md .claude/CLAUDE.md .gemini/GEMINI.md; do link_new "$root/AGENTS.md" "$emp_home/$path"; done
 for path in .agents/skills .claude/skills .gemini/config/skills; do link_new "$root/skills" "$emp_home/$path"; done
