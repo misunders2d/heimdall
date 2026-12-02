@@ -270,7 +270,8 @@ the `heimdall-live` unit.
   review or native background work interrupted by a restart is reported to
   its chat and never re-run; an owner run continues (Durable owner runs),
   and background work of that same request is ended silently and named to
-  the continuing engine instead. A turn stopped or reset before the restart
+  the continuing engine instead (stored with the run, so a second restart
+  keeps it). A turn stopped or reset before the restart
   just ends, unreported (the stop already answered). Messages that never
   started run after the restart. A native session is resumed only when its
   last turn finished cleanly (AgentNet's rule), native tasks that settled
@@ -297,31 +298,46 @@ the `heimdall-live` unit.
   its time limit, an engine failure or a step its safety check refused, a
   recovered panic. The next attempt runs on the same engine (the first, a
   pin included, is stored with the turn) and reopens its session when the
-  native record allows. After a refusal or engine failure it runs on the
-  next engine in the live `harness_order` (wrapping) that has not failed in
-  this run; with none left the run ends as that attempt did, with its one
-  line. A fresh session gets the recovery note, the calls in doubt
+  native record holds this run's input (a user message since the run
+  began; a reused session's older history does not count). A refused
+  engine is excluded for the whole run; an engine that failed, before or
+  after its turn started, for the current pass. The run moves to the next
+  engine in the live `harness_order` (wrapping) left in the pass, the
+  no-progress count unchanged unless there was progress. When every engine
+  not refused failed, the pass is spent: counted once, the failures are
+  cleared and the next pass starts after the backoff (10 s doubling, at
+  most 5 min), stored with the attempt so a restart keeps that time and is
+  not counted. When every engine refused, the run ends at once as that
+  attempt did, with its one line. A fresh session gets the recovery note, the calls in doubt
   ("interrupted, outcome unknown: check the real effect before
-  repeating"), the exact request of an interrupted scheduler call
-  (repeated with its `request_id` it returns the saved result), replies
+  repeating"), the exact request of an interrupted scheduler call or of
+  one that returned an error (its outcome unknown; repeated with its
+  `request_id` it returns the saved result), replies
   already delivered and the run's stored messages: the original input and
   accepted steers, with their files. The continuing engine decides;
   nothing is held. Never continued: a stop or reset (committed before the stop; a stop
   that cannot be recorded is refused), job stop, removal or pause, an
   approval or sign-in only the person can give, a conversation too long to
   send again, an admission, identity or OS-account refusal. One fence: once
-  any of those is committed on the turn no attempt launches (checked where
-  an attempt binds its engine, before any input); a pause lets a launched
-  attempt finish. A fenced job run ends cancelled, without a notice, in
+  any of those is committed no attempt launches, checked in the
+  transaction where an attempt binds its engine, before any input, with a
+  scheduled run's job state (a pause committed before the turn existed
+  counts; a paused job's manual run may launch); a pause lets a launched
+  attempt finish. A run that gave up loses to a fence committed before its
+  end is written. A fenced job run ends cancelled, without a notice, in
   process and after a restart. Heimdall's turn, message, session and reply
   writes carry the attempt; native background events do not. Cutoffs
   without durable progress (no tool call completed without an error) are
-  counted, a clean shutdown not; at 5 in a row the run gives up with its
-  one line ("⚠ Stopped after N tries without progress; nothing more will
-  run for this request."). There is no other ceiling. Every owner turn is
-  told of every job run running or waiting to start: by name in the
-  owner's private chat and in scheduled runs, as counts in shared chats;
-  the private chat also gets the owner's tasks as `!work list` shows them.
+  counted (a restart, time limit or panic each, a spent pass once), a
+  clean shutdown not; at 5 in a row the run gives up with its one line
+  ("⚠ Stopped after N tries without progress; nothing more will run for
+  this request."). There is no other ceiling. Codex tool errors are read
+  from result text (its rollout has no per-call status), so a missed one
+  only counts as progress. Every owner turn is told of the job runs
+  running or waiting to start: by name in the owner's private chat and in
+  scheduled runs, as counts in shared chats; the private chat also gets
+  the owner's tasks as `!work list` shows them. The note is capped at
+  2000 characters, so a long list is cut.
 - **Commands** use the `!` prefix on every interface (Slack forbids `/` in
   threads): `!help`, `!status`, `!which`, `!stop`, `!cancel`, `!reset`, `!chatid`,
   `!use <harness>` (owner only; sticky per conversation: chat + thread), `!use default`,

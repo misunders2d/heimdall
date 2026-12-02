@@ -106,10 +106,12 @@ Outbound delivery retains its existing at-least-once semantics.
 An owner's live chat turn or scheduled agent run that is cut off (restart or
 crash, time limit, engine failure, refusal, recovered panic) continues as the
 same turn (AGENTS.md, Durable owner runs). SQLite records each attempt, the
-cutoffs without progress, the calls in doubt and the next engine with the
-failed ones before any engine call; a crash after that commit still counts.
-The fifth cutoff in a row without progress ends the run with one line; a clean
-shutdown does not count. Stop, reset and job stop, removal or pause fence the
+cutoffs without progress, the calls in doubt, the next engine with the
+refused (whole run) and failed (this pass) ones, the time a spent pass waits
+until, and the run's stored messages, in one transaction before any engine
+call; a crash after that commit still counts, a restart during the wait
+does not. The fifth cutoff in a row without progress ends the run with one
+line; a clean shutdown does not count. Stop, reset and job stop, removal or pause fence the
 turn first; no attempt launches after the fence.
 
 The continuation input asks the engine to verify before continuing and lists
@@ -127,7 +129,7 @@ run's answer, which goes to the original reply target.
 Native background continuations, commitment wakes, watch checks and employee
 turns follow their existing recovery rules, except background work of a
 request whose owner run continues: it is ended silently and named to the
-continuing engine.
+continuing engine, recorded with the run so a second restart keeps it.
 
 ## Verification and limits
 

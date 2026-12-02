@@ -449,11 +449,14 @@ whoever types, so list `local:...` owners only in test configs.
 - Inbound and outbound queues are persisted in SQLite before acknowledging.
 - An owner's live chat turn or scheduled agent run continues as the same
   turn after a restart, crash, time limit, engine failure or refusal: on
-  the same engine (its session reopened when it can be, else fresh with a
-  recovery note), or after a failure or refusal on the next engine in the
-  harness order that has not failed in this run; with none left the run
-  ends with that attempt's line. Stop and reset are final; 5
-  cutoffs in a row without progress end it with one line.
+  the same engine (its session reopened when it holds this run's input,
+  else fresh with a recovery note), or after a failure or refusal on the
+  next engine in the harness order: a refused engine never again in the
+  run, a failed one not again in this pass. When every engine failed the
+  run waits (backoff, kept across a restart) and tries them again; when
+  every engine refused it ends with that attempt's line. Stop, reset and a
+  job pause are final; 5 cutoffs in a row without progress (a spent pass
+  counts once) end it with one line.
 - Any other turn interrupted by a restart is reported to its chat, never
   re-run.
 - Fallback to the next harness only if the previous one failed before its
