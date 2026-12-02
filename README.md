@@ -450,7 +450,8 @@ whoever types, so list `local:...` owners only in test configs.
 - An owner's live chat turn or scheduled agent run continues as the same
   turn after a restart, crash, time limit, engine failure or refusal: the
   same engine's session when it can be reopened, otherwise the next engine
-  in the harness order with a recovery note. Stop and reset are final; 5
+  in the harness order with a recovery note (never one that already failed
+  or refused in this run). Stop and reset are final; 5
   cutoffs in a row without progress end it with one line.
 - Any other turn interrupted by a restart is reported to its chat, never
   re-run.

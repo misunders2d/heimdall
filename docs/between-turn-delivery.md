@@ -110,21 +110,24 @@ cutoffs without progress, the calls in doubt and the next engine with the
 failed ones before any engine call; a crash after that commit still counts.
 The fifth cutoff in a row without progress ends the run with one line; a clean
 shutdown does not count. Stop, reset and job stop, removal or pause fence the
-turn first.
+turn first; no attempt launches after the fence.
 
 The continuation input asks the engine to verify before continuing and lists
 tool calls with missing or interrupted results, and the exact request of an
 interrupted scheduler call. It includes messages caught mid-steer as
 unconfirmed context. On a fresh session it adds the replies already
 delivered, the previous engine's last words, its undelivered answer and the
-original input with accepted steers. Heimdall does not replay tools.
+run's stored messages: the original input and accepted steers, with their
+files. Heimdall does not replay tools.
 It reads the native transcript and uses synchronous Claude tool hooks to cover
 transcript write lag. The hooks record call IDs, names, selected argument
 summaries and start or completion. Nothing is said in the chat until the
 run's answer, which goes to the original reply target.
 
 Native background continuations, commitment wakes, watch checks and employee
-turns follow their existing recovery rules.
+turns follow their existing recovery rules, except background work of a
+request whose owner run continues: it is ended silently and named to the
+continuing engine.
 
 ## Verification and limits
 

@@ -189,8 +189,8 @@ Scheduled runs never capture memory (`MEMENTO_PROCESSING=1`). There is no per-jo
 - **Retries.** Only failures before the turn's ready signal are retried. That is the same no-side-effects boundary as harness fallback.
   - Backoff 1 min, 5 min, 15 min (±20%), at most 3 retries after the first attempt, all within `grace`.
   - Timeout and worker lifetime limits fail without a scheduler retry, even before ready: a turn may have produced effects without acknowledging readiness. An owner's agent run is not retried either; it continues as the same run (AGENTS.md, Durable owner runs): the same engine reopens its session when it can, or the next engine starts fresh with a recovery note, until 5 cutoffs in a row without progress.
-  - `rerun_on_timeout` is retired. Old definitions still parse; the field is dropped and ignored. Job stop, removal and pause fence the run's turn in the same transaction, so it is never continued after them.
-  - After the ready signal, nothing is replayed except that explicit repeat-safe timeout option.
+  - `rerun_on_timeout` is retired. Old definitions still parse; the field is dropped and ignored. Job stop, removal and pause fence the run's turn in the same transaction, so no attempt launches after them; a run a pause fenced ends cancelled (`job paused: not continued`) without a notice, in process and after a restart.
+  - After the ready signal, nothing is replayed.
 - **Always checked:** the answer is not empty (unless it is the quiet token), and the turn ended at the harness's native result event.
 - **Optional `expect` checks:**
   - `tools`: name patterns matched against native tool telemetry (`internal/harness/progress.go`). Telemetry carries names only, so a CLI run from the shell shows up only as the shell tool; use `files` or a checker for those.
