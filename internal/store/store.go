@@ -384,13 +384,19 @@ func (s *Store) SetInbound(id int64, state, detail string) error {
 // StartTurn records a running turn for conv and moves its initial messages
 // from pending to running in one transaction.
 func (s *Store) StartTurn(conv core.ConvKey, role core.Role, who, replyTo string, items []int64) (int64, error) {
+	return s.StartTurnOn(conv, role, who, replyTo, items, "")
+}
+
+// StartTurnOn is StartTurn with the engine chosen for the first attempt
+// (a one-message pin included), kept across a restart before it binds.
+func (s *Store) StartTurnOn(conv core.ConvKey, role core.Role, who, replyTo string, items []int64, next string) (int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`INSERT INTO turns(iface,chat,thread,role,principal,reply_to,started_at,state) VALUES(?,?,?,?,?,?,?,?)`,
-		conv.Interface, conv.Chat, conv.Thread, string(role), who, replyTo, now(), TurnRunning)
+	res, err := tx.Exec(`INSERT INTO turns(iface,chat,thread,role,principal,reply_to,started_at,state,next_harness) VALUES(?,?,?,?,?,?,?,?,?)`,
+		conv.Interface, conv.Chat, conv.Thread, string(role), who, replyTo, now(), TurnRunning, next)
 	if err != nil {
 		return 0, err
 	}
@@ -411,17 +417,31 @@ func (s *Store) StartTurn(conv core.ConvKey, role core.Role, who, replyTo string
 }
 
 // BindTurn records the harness taking a turn's attempt and marks its native
-// session in progress (not clean) until the turn ends. It runs before the
-// harness gets any input, when a cold launch acquires its native ID, and
-// again once the turn is ready. ErrStaleAttempt: the attempt is no longer
-// current; nothing is written.
+// session in progress (not clean) until the turn ends. It runs when a cold
+// launch acquires its native ID and again once the turn is ready.
+// ErrStaleAttempt: the attempt is no longer current; nothing is written.
 func (s *Store) BindTurn(turn int64, attempt int, conv core.ConvKey, who, harness, session string) error {
+	return s.bind(turn, attempt, conv, who, harness, session, false)
+}
+
+// LaunchTurn is BindTurn at the launch boundary, before the harness gets
+// any input: ErrFenced when a stop, reset or job change fenced the turn
+// (a pause lets a launched attempt finish, never start).
+func (s *Store) LaunchTurn(turn int64, attempt int, conv core.ConvKey, who, harness, session string) error {
+	return s.bind(turn, attempt, conv, who, harness, session, true)
+}
+
+func (s *Store) bind(turn int64, attempt int, conv core.ConvKey, who, harness, session string, fence bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := one(tx.Exec(`UPDATE turns SET harness=? WHERE id=? AND attempt=? AND state=?`, harness, turn, attempt, TurnRunning)); err != nil {
+	if err := one(tx.Exec(`UPDATE turns SET harness=?,next_harness=? WHERE id=? AND attempt=? AND state=? AND (no_resume=0 OR NOT ?)`, harness, harness, turn, attempt, TurnRunning, fence)); err != nil {
+		var fenced bool
+		if fence && tx.QueryRow(`SELECT no_resume FROM turns WHERE id=?`, turn).Scan(&fenced) == nil && fenced {
+			return ErrFenced
+		}
 		return err
 	}
 	if err := saveSession(tx, conv, who, harness, session, false); err != nil {
@@ -913,57 +933,45 @@ type Recovered struct {
 	Chat        []ChatResume
 }
 
-// Recover runs once at startup, before any interface: every turn still
-// running was cut off by the restart, and is interrupted with turnNotice.
-// A message caught mid-hand-over to a running turn is marked
-// unconfirmed and steerNotice tells its sender. All in one transaction;
-// nothing is re-run. Replies caught mid-send go back to the queue.
-func (s *Store) Recover(turnNotice func(Interrupted) core.Outbound, steerNotice func(InboundRow) core.Outbound) (Recovered, error) {
-	return s.recover(turnNotice, steerNotice, false)
-}
-
-// RecoverRuns is Recover, except that running owner runs (live chat turns
-// and scheduled agent runs) are claimed to continue as the same turn
-// (Recovered.Chat): they stay running, silently.
+// RecoverRuns runs once at startup, before any interface: every turn still
+// running was cut off by the restart. A running owner run (live chat turn or
+// scheduled agent run) is claimed to continue as the same turn
+// (Recovered.Chat) and stays running, silently, as does native background
+// work of that same request (its engine is named in ChatResume.Background
+// instead). Every other turn is interrupted with turnNotice. A message
+// caught mid-hand-over to a running turn is marked unconfirmed and
+// steerNotice tells its sender. All in one transaction; nothing is re-run.
+// Replies caught mid-send go back to the queue.
 func (s *Store) RecoverRuns(turnNotice func(Interrupted) core.Outbound, steerNotice func(InboundRow) core.Outbound) (Recovered, error) {
-	return s.recover(turnNotice, steerNotice, true)
-}
-
-func (s *Store) recover(turnNotice func(Interrupted) core.Outbound, steerNotice func(InboundRow) core.Outbound, claim bool) (Recovered, error) {
 	var rec Recovered
 	tx, err := s.db.Begin()
 	if err != nil {
 		return rec, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT t.id,t.iface,t.chat,t.thread,t.role,t.principal,t.harness,t.reply_to,(SELECT count(*) FROM inbound i WHERE i.turn_id=t.id AND i.state IN (?,?)),t.restart_count,t.no_resume FROM turns t WHERE t.state=? ORDER BY t.id`, InRunning, InSteered, TurnRunning)
+	cut, err := runningTurns(tx, 0)
 	if err != nil {
 		return rec, err
 	}
-	var cut []Interrupted
-	for rows.Next() {
-		var t Interrupted
-		var role string
-		if err := rows.Scan(&t.Turn, &t.Conv.Interface, &t.Conv.Chat, &t.Conv.Thread, &role, &t.Principal, &t.Harness, &t.ReplyTo, &t.Messages, &t.Cutoffs, &t.Stopped); err != nil {
-			rows.Close()
+	var rest []Interrupted
+	for _, t := range cut {
+		resume, err := claimRun(tx, &t)
+		if err != nil {
 			return rec, err
 		}
-		t.Role = core.Role(role)
-		cut = append(cut, t)
+		if resume != nil {
+			rec.Chat = append(rec.Chat, *resume)
+		} else {
+			rest = append(rest, t)
+		}
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return rec, err
-	}
-	for _, t := range cut {
-		if claim {
-			resume, err := claimRun(tx, &t)
-			if err != nil {
-				return rec, err
-			}
-			if resume != nil {
-				rec.Chat = append(rec.Chat, *resume)
-				continue
+	for _, t := range rest {
+		silent := t.Stopped
+		for i, c := range rec.Chat {
+			if t.Messages == 0 && t.Harness != "" && t.Conv == c.Conv && t.Principal == c.Principal && t.ReplyTo == c.ReplyTo {
+				// The claimed run's engine is told of it instead.
+				rec.Chat[i].Background, silent = append(c.Background, t.Harness), true
+				break
 			}
 		}
 		rec.Turns = append(rec.Turns, t)
@@ -985,13 +993,13 @@ func (s *Store) recover(turnNotice func(Interrupted) core.Outbound, steerNotice 
 		}
 		// A scheduled run's notice is the scheduler's (no notice here); a
 		// stopped run gets none.
-		if notice := turnNotice(t); notice.Conv.Interface != "" && !t.Stopped {
+		if notice := turnNotice(t); notice.Conv.Interface != "" && !silent {
 			if _, err := enqueue(tx, notice); err != nil {
 				return rec, err
 			}
 		}
 	}
-	rows, err = tx.Query("SELECT "+inboundColumns+" FROM inbound WHERE state=? ORDER BY id", InSteering)
+	rows, err := tx.Query("SELECT "+inboundColumns+" FROM inbound WHERE state=? ORDER BY id", InSteering)
 	if err != nil {
 		return rec, err
 	}
@@ -1014,6 +1022,26 @@ func (s *Store) recover(turnNotice func(Interrupted) core.Outbound, steerNotice 
 	}
 	rec.Unconfirmed = held
 	return rec, tx.Commit()
+}
+
+// runningTurns are the running turns (only: that one), oldest first.
+func runningTurns(tx *sql.Tx, only int64) ([]Interrupted, error) {
+	rows, err := tx.Query(`SELECT t.id,t.iface,t.chat,t.thread,t.role,t.principal,t.harness,t.reply_to,(SELECT count(*) FROM inbound i WHERE i.turn_id=t.id AND i.state IN (?,?)),t.restart_count,t.no_resume FROM turns t WHERE t.state=? AND (?=0 OR t.id=?) ORDER BY t.id`, InRunning, InSteered, TurnRunning, only, only)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Interrupted
+	for rows.Next() {
+		var t Interrupted
+		var role string
+		if err := rows.Scan(&t.Turn, &t.Conv.Interface, &t.Conv.Chat, &t.Conv.Thread, &role, &t.Principal, &t.Harness, &t.ReplyTo, &t.Messages, &t.Cutoffs, &t.Stopped); err != nil {
+			return nil, err
+		}
+		t.Role = core.Role(role)
+		out = append(out, t)
+	}
+	return out, rows.Err()
 }
 
 func clip(s string) string {

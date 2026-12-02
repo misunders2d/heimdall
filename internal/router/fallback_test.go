@@ -75,8 +75,8 @@ func TestOwnerPinnedRefusalStillContinues(t *testing.T) {
 }
 
 // An owner's run whose engine failed continues on the next engine, after a
-// tool ran too and when pinned; every engine failing is retried until the
-// no-progress cap gives up with one line.
+// tool ran too and when pinned; when every engine failed the run ends as the
+// last one did, never retrying an engine that failed.
 func TestOwnerEngineFailureContinues(t *testing.T) {
 	e := setup(t, core.ModeCorporate, []string{"omp", "pi", "codex"}, "omp", "pi", "codex")
 	e.send(owner, "c1", "x STREAMERR=omp")
@@ -90,10 +90,23 @@ func TestOwnerEngineFailureContinues(t *testing.T) {
 	want(t, e.reply(), "pi#")
 	e.send(owner, "c4", "!omp x STREAMERR=omp")
 	want(t, e.reply(), "pi#")
+	before := len(fakeharness.Inputs(e.state))
 	e.send(owner, "c5", "x FAILPOST=omp FAILPOST=pi FAILPOST=codex")
-	out := e.reply()
-	if out.Text != "⚠ Stopped after 5 tries without progress; nothing more will run for this request.\n— heimdall" {
-		t.Fatalf("give-up %q", out.Text)
+	want(t, e.reply(), "codex could not finish this")
+	if n := len(fakeharness.Inputs(e.state)) - before; n != 3 {
+		t.Fatalf("attempts %d, want one per engine", n)
+	}
+	e.noReply(300 * time.Millisecond)
+}
+
+// With no other engine, a refusal ends the run with its one line: the
+// blocked engine is never tried again.
+func TestOwnerSingleEngineRefusalEndsWithOneLine(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"claude"}, "claude")
+	e.send(owner, "c1", "work DENIAL_SYSTEM")
+	want(t, e.reply(), "safety check blocked Bash; no other engine was available")
+	if in := fakeharness.Inputs(e.state); len(in) != 1 {
+		t.Fatalf("attempts %d", len(in))
 	}
 	e.noReply(300 * time.Millisecond)
 }

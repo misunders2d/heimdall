@@ -1151,8 +1151,8 @@ func TestPromptNoteAndFormattedAnswers(t *testing.T) {
 	if out := e.reply(); out.Formatted {
 		t.Fatalf("Heimdall's own reply marked formatted: %+v", out)
 	}
-	e.send(owner, "c1", "x FAILPOST=omp") // the only engine: tried until the cap
-	if out := e.reply(); out.Formatted || !strings.Contains(out.Text, "Stopped after 5 tries without progress") {
+	e.send(owner, "c1", "x FAILPOST=omp") // the only engine: the run ends with its line
+	if out := e.reply(); out.Formatted || !strings.Contains(out.Text, "omp could not finish this") {
 		t.Fatalf("failure reply: %+v", out)
 	}
 }
@@ -1626,15 +1626,13 @@ func TestOutboxFilesAreSentAfterTheAnswer(t *testing.T) {
 	}
 
 	e.send(owner, "c1", "fail WRITE=c.txt:x FAILPOST=omp")
-	want(t, e.reply(), "Stopped after 5 tries without progress")
+	want(t, e.reply(), "omp could not finish this")
 	e.noReply(500 * time.Millisecond)
 	if entries, _ := os.ReadDir(e.opt.OutboxDir); len(entries) != 0 {
 		t.Fatalf("a failed turn's file was collected: %v", entries)
 	}
-	// Each cut-off attempt's files are discarded before the next attempt,
-	// the last one's when the run gives up.
-	if m, _ := filepath.Glob(filepath.Join(os.Getenv("HOME"), harness.TurnsDir, "2-*", "out", "*")); len(m) != 0 {
-		t.Fatalf("a given-up run's files were kept: %v", m)
+	if m, _ := filepath.Glob(filepath.Join(os.Getenv("HOME"), harness.TurnsDir, "2-*", "out", "c.txt")); len(m) != 1 {
+		t.Fatal("the fake did not write the failed turn's file")
 	}
 
 	// Without a file-sending interface there is no outbox.

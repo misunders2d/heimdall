@@ -363,7 +363,7 @@ func TestAmbiguousSendIsReconciledNotReenqueued(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Recover(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
+	if _, err := st.RecoverRuns(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()

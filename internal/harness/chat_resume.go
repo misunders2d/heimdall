@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ type toolRecord struct {
 	ID, Name, Args string
 	Done           bool
 	Aborted        bool `json:",omitempty"`
+	Failed         bool `json:",omitempty"` // a completed result that reports a tool error
 	At             time.Time
 }
 
@@ -53,6 +55,7 @@ func ClaudeToolRecord(in io.Reader, path string) error {
 	record := toolRecord{ID: e.ID, Name: e.Name, Args: toolArgs(e.Input), At: time.Now()}
 	record.Aborted = e.Event == "PostToolUseFailure" && e.Interrupt
 	record.Done = !record.Aborted && (e.Event == "PostToolUse" || e.Event == "PostToolUseFailure")
+	record.Failed = record.Done && e.Event == "PostToolUseFailure"
 	if err := json.NewEncoder(f).Encode(record); err != nil {
 		return err
 	}
@@ -138,6 +141,10 @@ func codexToolAbort(text string) bool {
 		text == "aborted by user" || strings.HasPrefix(text, "aborted by user after ")
 }
 
+// codexToolFailed matches Codex's completed-with-error results: a failed
+// script, or a command that exited non-zero.
+var codexToolFailed = regexp.MustCompile(`^Script failed\b|Process exited with code [1-9]|"exit_code":\s*[1-9]`).MatchString
+
 func ompToolAbort(text string) bool {
 	return text == "Tool execution was aborted" || text == "Command aborted" ||
 		text == "[Command cancelled]" || strings.HasPrefix(text, "[Command cancelled]\n") ||
@@ -153,8 +160,8 @@ func claudeToolAbort(text string) bool {
 type RunRecord struct {
 	Path     string   // the reopenable native record; "" when there is none
 	InDoubt  []string // tool calls since the run began with missing or interrupted results (labels, no bodies)
-	Progress bool     // a tool call made since the attempt began has a completed result
-	Done     []string // tool names with completed results since the run began
+	Progress bool     // a tool call made since the attempt began completed without error
+	Done     []string // tool names completed without error since the run began
 	Excerpt  string   // the run's last assistant text, at most excerptMax characters
 	// Requests are heimdall_scheduler calls in doubt, each its exact request
 	// JSON (request_id included): repeated exactly, the scheduler answers
@@ -164,7 +171,9 @@ type RunRecord struct {
 
 const (
 	excerptMax = 4000
-	requestMax = 4096
+	// requestMax is the scheduler control's request limit
+	// (scheduler.ControlMaxBytes): every accepted request replays exactly.
+	requestMax = 64 << 10
 )
 
 // ReadRunRecord reads an attempt's native session: the run began at run,
@@ -185,15 +194,20 @@ func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) Run
 	requests := map[string]string{} // call → exact heimdall_scheduler request
 	recent := map[string]bool{}     // calls made since the attempt began
 	var texts []string
-	results := map[string]bool{} // an explicit interruption dominates a generic result for the same call
+	// A completed call is ok or failed (neither in doubt; only ok is
+	// progress). An explicit interruption dominates a generic result for the
+	// same call: in doubt.
+	results := map[string]string{}
 	apply := func(t toolRecord) {
 		if t.ID == "" {
 			return
 		}
 		if t.Aborted {
-			results[t.ID] = false
-		} else if _, recorded := results[t.ID]; t.Done && !recorded {
-			results[t.ID] = true
+			results[t.ID] = "aborted"
+		} else if _, recorded := results[t.ID]; t.Done && !recorded && t.Failed {
+			results[t.ID] = "failed"
+		} else if t.Done && !recorded {
+			results[t.ID] = "ok"
 		}
 		if toolName(t.Name) && !t.At.Before(since) && (t.Args != "" || calls[t.ID] == "") {
 			label := t.Name
@@ -225,8 +239,8 @@ func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) Run
 			texts = append(texts, s)
 		}
 	}
-	result := func(id string, aborted bool) {
-		apply(toolRecord{ID: id, Aborted: aborted, Done: !aborted})
+	result := func(id string, aborted, failed bool) {
+		apply(toolRecord{ID: id, Aborted: aborted, Done: !aborted, Failed: failed})
 	}
 	hasHistory := false
 	if name == "claude" {
@@ -284,7 +298,7 @@ func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) Run
 				}
 			case "function_call_output", "custom_tool_call_output":
 				p := e.Payload
-				result(p.CallID, p.interrupted() || abortResultText(p.Output, codexToolAbort))
+				result(p.CallID, p.interrupted() || abortResultText(p.Output, codexToolAbort), abortResultText(p.Output, codexToolFailed))
 			}
 		}
 		if e.Message.Role == "user" || e.Message.Role == "assistant" {
@@ -294,7 +308,7 @@ func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) Run
 			m := e.Message
 			var details nativeToolStatus
 			_ = json.Unmarshal(m.Details, &details)
-			result(m.ToolCallID, m.interrupted() || details.interrupted() || m.IsError && abortResultText(m.Content, ompToolAbort))
+			result(m.ToolCallID, m.interrupted() || details.interrupted() || m.IsError && abortResultText(m.Content, ompToolAbort), m.IsError)
 		}
 		var blocks []struct {
 			nativeToolStatus
@@ -320,25 +334,29 @@ func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) Run
 				apply(toolRecord{ID: b.ID, Name: b.Name, Args: toolArgs(input), At: e.Timestamp})
 				request(b.ID, b.Name, e.Timestamp, input)
 			case "tool_result":
-				result(b.ToolUseID, b.interrupted() || b.IsError && abortResultText(b.Content, claudeToolAbort))
+				result(b.ToolUseID, b.interrupted() || b.IsError && abortResultText(b.Content, claudeToolAbort), b.IsError)
 			}
 		}
 	}) && hasHistory {
 		out.Path = path
 	}
 	for id, name := range names {
-		if results[id] {
+		switch results[id] {
+		case "ok":
 			if !slices.Contains(out.Done, name) {
 				out.Done = append(out.Done, name)
 			}
 			out.Progress = out.Progress || recent[id]
-		} else if r := requests[id]; r != "" {
-			out.Requests = append(out.Requests, r)
+		case "failed":
+		default:
+			if r := requests[id]; r != "" {
+				out.Requests = append(out.Requests, r)
+			}
 		}
 	}
 	slices.Sort(out.Done)
 	slices.Sort(out.Requests)
-	maps.DeleteFunc(calls, func(id, _ string) bool { return results[id] })
+	maps.DeleteFunc(calls, func(id, _ string) bool { return results[id] == "ok" || results[id] == "failed" })
 	out.InDoubt = slices.Sorted(maps.Values(calls))
 	excerpt := []rune(strings.Join(texts, "\n\n"))
 	if len(excerpt) > excerptMax {

@@ -19,7 +19,9 @@
 //	               exit with an error
 //	EARLYRESULT    (claude) report a result before replaying the prompt
 //	EARLYASK       (claude) ask for approval before replaying the prompt
-//	WAIT_STEER     wait for steering input until one contains FINISH (10s cap)
+//	WAIT_STEER     wait for steering input until one contains FINISH (10s cap;
+//	               none when the prompt holds FINISH); STEERFAIL=NAME then
+//	               exits with an error
 //	NOACK          (in a pi/omp steer) take the steer, create STATE/steer-held
 //	               and never acknowledge it
 //	SLEEP          stay busy for 30 seconds
@@ -573,9 +575,13 @@ func (f *fake) busy(steer func() bool) {
 	if f.has("SLEEP") {
 		time.Sleep(30 * time.Second)
 	}
-	if f.has("WAIT_STEER") {
+	if f.has("WAIT_STEER") && !f.has("FINISH") {
 		for steer() {
 			if len(f.steers) > 0 && strings.Contains(f.steers[len(f.steers)-1], "FINISH") {
+				if f.has("STEERFAIL=" + f.name) {
+					fmt.Fprintln(os.Stderr, "fake: crashed after a steer")
+					os.Exit(4)
+				}
 				return
 			}
 		}

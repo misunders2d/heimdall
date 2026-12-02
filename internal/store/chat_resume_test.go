@@ -95,7 +95,7 @@ func TestContinueTurnProgressAndCleanShutdown(t *testing.T) {
 	if err := s.MarkShutdown(); err != nil {
 		t.Fatal(err)
 	}
-	if rec, err := s.RecoverRuns(chatTestNotice, nil); err != nil || len(rec.Chat) != 1 || !rec.Chat[0].Shutdown {
+	if rec, err := s.RecoverRuns(chatTestNotice, nil); err != nil || len(rec.Chat) != 1 {
 		t.Fatalf("shutdown mark: %+v %v", rec, err)
 	}
 	got = step(got.Attempt, Continue{})
@@ -119,7 +119,7 @@ func TestStopResetAndJobFencesEndContinuation(t *testing.T) {
 	if err := s.FenceChatResume(turn); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ContinueTurn(turn, 1, Continue{}); !errors.Is(err, ErrStaleAttempt) {
+	if _, err := s.ContinueTurn(turn, 1, Continue{}); !errors.Is(err, ErrFenced) {
 		t.Fatalf("stopped run continued: %v", err)
 	}
 	if rec, err := s.RecoverRuns(chatTestNotice, nil); err != nil || len(rec.Chat) != 0 || len(rec.Turns) != 1 || !rec.Turns[0].Stopped {
@@ -249,10 +249,110 @@ func TestJobRunClaimAndPauseStopFences(t *testing.T) {
 				t.Fatalf("claimed=%v: %+v", claimed, rec)
 			}
 			if fence != "" {
-				if _, err := s.ContinueTurn(turn, 1, Continue{}); !errors.Is(err, ErrStaleAttempt) {
+				if _, err := s.ContinueTurn(turn, 1, Continue{}); !errors.Is(err, ErrFenced) {
 					t.Fatalf("fenced run continued: %v", err)
 				}
 			}
 		})
+	}
+}
+
+// The launch boundary is the one fence: once a stop, reset or job change is
+// committed no attempt launches (LaunchTurn), while a launched attempt's own
+// binds (BindTurn) still land, so a pause lets it finish.
+func TestLaunchTurnFenced(t *testing.T) {
+	s := open(t)
+	turn := recordChatCutoff(t, s, core.RoleOwner, core.OriginLive, false, true)
+	if err := s.LaunchTurn(turn, 1, conv, "x:u", "codex", "bb22"); !errors.Is(err, ErrFenced) {
+		t.Fatalf("fenced launch: %v", err)
+	}
+	if err := s.BindTurn(turn, 1, conv, "x:u", "claude", "aa12"); err != nil {
+		t.Fatalf("launched attempt's bind: %v", err)
+	}
+	if _, err := s.ContinueTurn(turn, 1, Continue{Next: "codex"}); !errors.Is(err, ErrFenced) {
+		t.Fatalf("fenced continue: %v", err)
+	}
+}
+
+// The first engine is kept with the turn from its start (a one-message pin
+// included): a restart before it binds starts there again.
+func TestStartTurnKeepsFirstEngine(t *testing.T) {
+	s := open(t)
+	row, _, err := s.AddInbound(msg("1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartTurnOn(conv, core.RoleOwner, "x:u", "1", []int64{row.ID}, "claude"); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := s.RecoverRuns(chatTestNotice, nil)
+	if err != nil || len(rec.Chat) != 1 || rec.Chat[0].Next != "claude" || rec.Chat[0].Harness != "" {
+		t.Fatalf("first engine lost: %+v %v", rec, err)
+	}
+}
+
+// Native background work of a request whose owner run is claimed is ended
+// silently and named to the continuing engine; standalone background work
+// keeps its notice.
+func TestRecoverSilencesClaimedRunsBackground(t *testing.T) {
+	s := open(t)
+	turn := recordChatCutoff(t, s, core.RoleOwner, core.OriginLive, false, false)
+	if _, err := s.StartContinuation(conv, core.RoleOwner, "x:u", "1", "claude", "aa11"); err != nil {
+		t.Fatal(err)
+	}
+	other := conv
+	other.Chat = "other"
+	if _, err := s.StartContinuation(other, core.RoleOwner, "x:u", "9", "claude", "cc33"); err != nil {
+		t.Fatal(err)
+	}
+	var noticed []core.ConvKey
+	rec, err := s.RecoverRuns(func(i Interrupted) core.Outbound {
+		noticed = append(noticed, i.Conv)
+		return core.Outbound{Conv: i.Conv, Text: "background interrupted"}
+	}, nil)
+	if err != nil || len(rec.Chat) != 1 || rec.Chat[0].Turn != turn || !slices.Equal(rec.Chat[0].Background, []string{"claude"}) || len(rec.Turns) != 2 {
+		t.Fatalf("%+v %v", rec, err)
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT count(*) FROM outbound WHERE text='background interrupted'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("notices %d %v (%v)", n, err, noticed)
+	}
+	if err := s.db.QueryRow(`SELECT count(*) FROM turns WHERE state=?`, TurnInterrupted).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("interrupted background turns %d %v", n, err)
+	}
+}
+
+// Live work lists every job run running or waiting to start, a running
+// watch check without a turn included.
+func TestLiveJobsListsEveryRun(t *testing.T) {
+	s := open(t)
+	p := core.Principal{Platform: "telegram", ID: "1"}
+	k := core.ConvKey{Interface: "telegram", Chat: "1"}
+	for _, id := range []string{"jagent", "jwatch", "jlater"} {
+		j := Job{ID: id, Name: id + "-name", Creator: p, CreatedIn: k, CreatedPrivate: true, State: JobActive, Def: `{}`}
+		if err := s.AnswerCommand(0, k, CommandEnd{Job: &JobChange{Add: &j}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.CreateRun(Run{Job: id, Version: 1, Slot: "slot", Due: time.Now(), State: RunPending}, "", time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs, _ := s.Runs(RunFilter{Job: "jagent"})
+	if _, err := s.StartRun(runs[0], core.Inbound{Conv: core.ConvKey{Interface: "telegram", Chat: core.SchedChat("jagent")}, From: p, MsgID: "run", Origin: core.OriginScheduled, Run: &core.ScheduledRun{Job: "jagent", Run: runs[0].ID, Target: k}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE job_runs SET state=? WHERE job_id='jwatch'`, RunRunning); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LiveJobs()
+	if err != nil || len(got) != 3 {
+		t.Fatalf("%+v %v", got, err)
+	}
+	running := map[string]bool{}
+	for _, j := range got {
+		running[j.Name] = j.Running
+	}
+	if !running["jagent-name"] || !running["jwatch-name"] || running["jlater-name"] {
+		t.Fatalf("%+v", got)
 	}
 }

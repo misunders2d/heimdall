@@ -359,7 +359,7 @@ func TestCommitmentReviewInterruptedIsNoVerdict(t *testing.T) {
 	if _, err := st.StartTurn(conv, core.RoleOwner, "fake:owner", in.MsgID, []int64{row.ID}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Recover(interruptedNotice, unconfirmedNotice); err != nil {
+	if _, err := st.RecoverRuns(interruptedNotice, unconfirmedNotice); err != nil {
 		t.Fatal(err)
 	}
 	o, _, err := st.InboundOutcome(conv, in.MsgID)

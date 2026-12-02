@@ -43,7 +43,7 @@ func TestCheckpointDurableReceiptsAndDuplicateSuppression(t *testing.T) {
 	if cp.Receipts[0].Status != store.OutSending {
 		t.Fatal(cp)
 	}
-	if _, err := r.st.Recover(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
+	if _, err := r.st.RecoverRuns(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.st.Close(); err != nil {

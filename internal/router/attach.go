@@ -3,7 +3,9 @@ package router
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -89,7 +91,14 @@ func (c *conv) file(t *turn, it item, i int, a core.Attachment, imageRoom bool) 
 	var path string
 	copyFile := func() error {
 		var e error
-		path, e = dir.Add(stored, fmt.Sprintf("%d-%d-%s", it.row.ID, i+1, name))
+		file := fmt.Sprintf("%d-%d-%s", it.row.ID, i+1, name)
+		if path, e = dir.Add(stored, file); errors.Is(e, fs.ErrExist) {
+			// A later attempt of the same run is handed the file again.
+			path = filepath.Join(dir.Path(), "in", file)
+			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+				e = nil
+			}
+		}
 		return e
 	}
 	if allocator, ok := c.r.ifaces[c.key.Interface].(interface {

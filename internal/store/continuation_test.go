@@ -48,7 +48,7 @@ func TestStartContinuationIsAtomicAndRecoverable(t *testing.T) {
 	if err != nil || clean {
 		t.Fatal("continuation session stayed clean")
 	}
-	rec, err := s.Recover(func(i Interrupted) core.Outbound { return core.Outbound{} }, func(InboundRow) core.Outbound { return core.Outbound{} })
+	rec, err := s.RecoverRuns(func(i Interrupted) core.Outbound { return core.Outbound{} }, func(InboundRow) core.Outbound { return core.Outbound{} })
 	if err != nil || len(rec.Turns) != 1 || rec.Turns[0].Harness != "claude" || rec.Turns[0].Turn != native {
 		t.Fatalf("recovery lost atomic continuation: %+v %v", rec, err)
 	}

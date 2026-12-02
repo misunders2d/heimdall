@@ -19,20 +19,24 @@ const RestartLimit = 5
 // owns it. Nothing was written.
 var ErrStaleAttempt = errors.New("turn attempt is no longer current")
 
+// ErrFenced: a stop, reset or job stop, removal or pause fenced the turn, so
+// no further attempt launches. Nothing was written.
+var ErrFenced = errors.New("turn fenced: no further attempt")
+
 // ChatResume is a running owner run a restart cut off, claimed to continue
 // as the same turn: an owner's live chat turn, or an owner's scheduled agent
 // run. The router reads its native record, counts the cutoff (ContinueTurn)
 // and starts the next attempt.
 type ChatResume struct {
 	Interrupted
-	Attempt   int
-	Session   string // the cut-off attempt's native session on Harness, if bound
-	Started   time.Time
-	AttemptAt time.Time    // when the cut-off attempt began
-	Shutdown  bool         // the cutoff was Heimdall's own clean shutdown
-	Inputs    []InboundRow // the run's messages: original, accepted steers, unconfirmed steers
-	Next      string       // engine chosen for the next attempt, if any
-	Failed    []string     // engines that failed in this run
+	Attempt    int
+	Session    string // the cut-off attempt's native session on Harness, if bound
+	Started    time.Time
+	AttemptAt  time.Time    // when the cut-off attempt began
+	Inputs     []InboundRow // the run's messages: original, accepted steers, unconfirmed steers
+	Next       string       // engine chosen for the next attempt, if any
+	Failed     []string     // engines that failed in this run
+	Background []string     // engines whose native background work for this request the restart interrupted
 }
 
 // claimRun claims a running owner run for continuation, or returns nil:
@@ -43,19 +47,15 @@ func claimRun(tx *sql.Tx, t *Interrupted) (*ChatResume, error) {
 		return nil, nil
 	}
 	var started, attemptAt int64
-	var shutdown, noResume, attempt int
+	var noResume, attempt int
 	var session, next, failed string
-	err := tx.QueryRow(`SELECT t.started_at,t.attempt_at,t.shutdown,t.no_resume,t.attempt,t.next_harness,t.failed_harnesses,
+	err := tx.QueryRow(`SELECT t.started_at,t.attempt_at,t.no_resume,t.attempt,t.next_harness,t.failed_harnesses,
 	coalesce((SELECT s.native_id FROM sessions s WHERE s.iface=t.iface AND s.chat=t.chat AND s.thread=t.thread AND s.principal=t.principal AND s.harness=t.harness AND t.harness<>''),'')
-	FROM turns t WHERE t.id=?`, t.Turn).Scan(&started, &attemptAt, &shutdown, &noResume, &attempt, &next, &failed, &session)
+	FROM turns t WHERE t.id=?`, t.Turn).Scan(&started, &attemptAt, &noResume, &attempt, &next, &failed, &session)
 	if err != nil || noResume != 0 {
 		return nil, err
 	}
-	rows, err := tx.Query("SELECT "+inboundColumns+" FROM inbound WHERE turn_id=? AND state IN (?,?,?) ORDER BY id", t.Turn, InRunning, InSteered, InUnconfirmed)
-	if err != nil {
-		return nil, err
-	}
-	inputs, err := readInbounds(rows)
+	inputs, err := runInputs(tx, t.Turn)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +87,7 @@ func claimRun(tx *sql.Tx, t *Interrupted) (*ChatResume, error) {
 	if attemptAt == 0 {
 		attemptAt = started
 	}
-	return &ChatResume{Interrupted: *t, Attempt: attempt, Session: session, Started: time.UnixMilli(started), AttemptAt: time.UnixMilli(attemptAt), Shutdown: shutdown != 0, Inputs: inputs, Next: next, Failed: list(failed)}, nil
+	return &ChatResume{Interrupted: *t, Attempt: attempt, Session: session, Started: time.UnixMilli(started), AttemptAt: time.UnixMilli(attemptAt), Inputs: inputs, Next: next, Failed: list(failed)}, nil
 }
 
 // ClaimTurn claims one running owner run for continuation in this process
@@ -96,18 +96,11 @@ func claimRun(tx *sql.Tx, t *Interrupted) (*ChatResume, error) {
 func (s *Store) ClaimTurn(turn int64) (*ChatResume, error) {
 	var out *ChatResume
 	err := s.tx(func(tx *sql.Tx) error {
-		t := Interrupted{Turn: turn}
-		var role string
-		if err := tx.QueryRow(`SELECT t.iface,t.chat,t.thread,t.role,t.principal,t.harness,t.reply_to,t.restart_count,(SELECT count(*) FROM inbound i WHERE i.turn_id=t.id AND i.state IN (?,?)) FROM turns t WHERE t.id=? AND t.state=?`, InRunning, InSteered, turn, TurnRunning).
-			Scan(&t.Conv.Interface, &t.Conv.Chat, &t.Conv.Thread, &role, &t.Principal, &t.Harness, &t.ReplyTo, &t.Cutoffs, &t.Messages); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
+		cut, err := runningTurns(tx, turn)
+		if err != nil || len(cut) == 0 {
 			return err
 		}
-		t.Role = core.Role(role)
-		var err error
-		out, err = claimRun(tx, &t)
+		out, err = claimRun(tx, &cut[0])
 		return err
 	})
 	return out, err
@@ -149,8 +142,9 @@ const maxInDoubt = 20
 // ContinueTurn records a cutoff of turn's attempt and starts its next
 // attempt, in one transaction: the no-progress count (a clean shutdown
 // counts neither way and its mark is cleared), the merged calls in doubt,
-// and the next engine with the failed set. ErrStaleAttempt: the turn ended,
-// a stop or reset fenced it, or another attempt owns it; nothing changed.
+// and the next engine with the failed set. ErrFenced: a stop, reset or job
+// change fenced it; ErrStaleAttempt: the turn ended or another attempt owns
+// it; nothing changed either way.
 // GiveUp leaves the attempt as it is, for EndTurn.
 func (s *Store) ContinueTurn(turn int64, attempt int, c Continue) (Continued, error) {
 	var out Continued
@@ -160,7 +154,10 @@ func (s *Store) ContinueTurn(turn int64, attempt int, c Continue) (Continued, er
 		if err := tx.QueryRow(`SELECT state,attempt,no_resume,shutdown,restart_count,in_doubt FROM turns WHERE id=?`, turn).Scan(&state, &current, &noResume, &shutdown, &cutoffs, &inDoubt); err != nil {
 			return err
 		}
-		if state != TurnRunning || current != attempt || noResume != 0 {
+		if noResume != 0 {
+			return ErrFenced
+		}
+		if state != TurnRunning || current != attempt {
 			return ErrStaleAttempt
 		}
 		switch {
@@ -220,21 +217,21 @@ func fenceJobTurns(tx *sql.Tx, job string) error {
 	return err
 }
 
-// RunInputs are a running turn's messages as a continuation needs them: the
-// original ones, accepted steers and unconfirmed steers, in order.
+// RunInputs are a running turn's messages as every fresh-session
+// continuation is handed them: the original ones, accepted steers and
+// unconfirmed steers, in order.
 func (s *Store) RunInputs(turn int64) ([]InboundRow, error) {
-	rows, err := s.db.Query("SELECT "+inboundColumns+" FROM inbound WHERE turn_id=? AND state IN (?,?,?) ORDER BY id", turn, InRunning, InSteered, InUnconfirmed)
+	return runInputs(s.db, turn)
+}
+
+func runInputs(q interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, turn int64) ([]InboundRow, error) {
+	rows, err := q.Query("SELECT "+inboundColumns+" FROM inbound WHERE turn_id=? AND state IN (?,?,?) ORDER BY id", turn, InRunning, InSteered, InUnconfirmed)
 	if err != nil {
 		return nil, err
 	}
 	return readInbounds(rows)
-}
-
-// RunInDoubt is the run's merged tool calls in doubt, from earlier attempts.
-func (s *Store) RunInDoubt(turn int64) ([]string, error) {
-	var v string
-	err := s.db.QueryRow(`SELECT in_doubt FROM turns WHERE id=?`, turn).Scan(&v)
-	return list(v), err
 }
 
 // SentForTurn are the texts of the turn's replies already delivered.

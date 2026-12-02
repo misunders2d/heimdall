@@ -24,9 +24,9 @@ func TestOwnerRequestContextNativeRecovery(t *testing.T) {
 			e.reply()
 			e.send(owner, "recovery", "status now?")
 			e.reply()
-			// Each failed request was tried until the no-progress cap.
+			// A failed request ends: no other engine has not failed in it.
 			inputs := fakeharness.Inputs(e.state)
-			if len(inputs) != 2*store.RestartLimit+1 {
+			if len(inputs) != 3 {
 				t.Fatalf("inputs=%+v", inputs)
 			}
 			last := inputs[len(inputs)-1]

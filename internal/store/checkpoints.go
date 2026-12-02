@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
@@ -328,24 +327,4 @@ func (s *Store) ControlOrigin(p core.Principal, k core.ConvKey, private bool) er
 		return errors.New("request origin has no matching live ingress")
 	}
 	return nil
-}
-
-// ControlsSince are the creator's committed scheduler control requests at
-// or after since, oldest first: "<action> <job> (request_id <id>)". A
-// continued run reads them to see which of its in-doubt calls committed.
-func (s *Store) ControlsSince(creator string, since time.Time) ([]string, error) {
-	rows, err := s.db.Query(`SELECT action,job_id,request_id FROM scheduler_controls WHERE creator=? AND created_at>=? ORDER BY created_at,request_id LIMIT 20`, creator, since.UnixMilli())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var action, job, id string
-		if err := rows.Scan(&action, &job, &id); err != nil {
-			return nil, err
-		}
-		out = append(out, strings.TrimSpace(action+" "+job)+" (request_id "+id+")")
-	}
-	return out, rows.Err()
 }

@@ -2,6 +2,8 @@ package router
 
 import (
 	"database/sql"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -9,16 +11,20 @@ import (
 	"github.com/misunders2d/heimdall/internal/core"
 	"github.com/misunders2d/heimdall/internal/durable"
 	"github.com/misunders2d/heimdall/internal/fakeharness"
+	"github.com/misunders2d/heimdall/internal/store"
 )
 
-// Owner turns are told of all other live work: in the owner's private chat
-// each item, in a shared chat only counts by kind, state and engine. Never
-// message text; employees are told nothing.
+// Owner turns are told of every job run: by name in the owner's private
+// chat, as counts in a shared chat. Never message text; employees are told
+// nothing.
 func TestOwnerTurnsSeeLiveWork(t *testing.T) {
-	e := setup(t, core.ModeCorporate, []string{"omp"}, "omp")
-	e.send(employee, "c1", "secret task WAIT_STEER")
-	e.waitReadyOn("c1", "omp")
-	ownerP := core.Principal{Platform: "fake", ID: "owner", Name: "owner"}
+	e := schedEnv(t, []string{"omp"}, "omp")
+	id := e.addJob(`{"name":"nightly-x","schedule":{"every":"1h"},"prompt":"SLEEP secret task"}`)
+	e.ask(ownerDM, "!job run "+id)
+	eventuallyTrue(t, "job running", func() bool {
+		jobs, _ := e.st.LiveJobs()
+		return len(jobs) == 1 && jobs[0].Running
+	})
 	prompt := func(marker string) string {
 		for _, in := range fakeharness.Inputs(e.state) {
 			if strings.Contains(in.Text, marker) {
@@ -28,25 +34,20 @@ func TestOwnerTurnsSeeLiveWork(t *testing.T) {
 		t.Fatalf("no input with %q", marker)
 		return ""
 	}
-	e.f.in <- core.Inbound{Conv: core.ConvKey{Interface: "fake", Chat: "c2"}, MsgID: "p1", From: ownerP, Origin: core.OriginLive, Text: "private hello", Private: true}
-	e.reply()
-	private := prompt("private hello")
-	if !strings.Contains(private, "other live work right now") || !strings.Contains(private, "- chat turn in fake/c1 (employee), running on omp, since ") || strings.Contains(private, "secret task") {
-		t.Fatalf("private prompt:\n%s", private)
+	e.ask(ownerDM, "private hello")
+	if p := prompt("private hello"); !strings.Contains(p, "other live work right now") || !strings.Contains(p, `Job runs (1 running, 0 waiting to start): "nightly-x" running`) || strings.Contains(p, "secret task") {
+		t.Fatalf("private prompt:\n%s", p)
 	}
-	e.send(owner, "c3", "shared hello")
-	e.reply()
-	shared := prompt("shared hello")
-	if !strings.Contains(shared, "other live work right now") || !strings.Contains(shared, "1 chat turn running on omp") || strings.Contains(shared, "fake/c1") {
-		t.Fatalf("shared prompt:\n%s", shared)
+	e.ask(group, "@bot shared hello")
+	if p := prompt("shared hello"); !strings.Contains(p, "Job runs: 1 running, 0 waiting to start.") || strings.Contains(p, "nightly-x") {
+		t.Fatalf("shared prompt:\n%s", p)
 	}
-	e.send(employee, "c4", "employee hello")
+	e.sendIn(core.Principal{Platform: "fake", ID: "employee", Name: "employee"}, core.ConvKey{Interface: "telegram", Chat: "5"}, "employee hello")
 	e.reply()
 	if p := prompt("employee hello"); strings.Contains(p, "live work") {
 		t.Fatalf("employee prompt:\n%s", p)
 	}
-	e.send(employee, "c1", "FINISH")
-	e.reply()
+	want(t, e.ask(ownerDM, "!job stop "+id), "Stopping")
 }
 
 // A stop whose fence cannot be recorded fails: the turn keeps running (a
@@ -96,14 +97,11 @@ func TestOwnerContinuationOnClaudeHasHookContext(t *testing.T) {
 	}
 }
 
-// Open durable tasks are part of live work: listed in the owner's private
-// chat, counted in a shared chat.
+// The owner's tasks are part of live work in the owner's private chat, as
+// !work list shows them; a shared chat gets no task lines.
 func TestOwnerTurnsSeeOpenTasks(t *testing.T) {
 	e, rt := workEnv(t)
 	ownerP := core.Principal{Platform: "fake", ID: "owner", Name: "owner"}
-	if _, err := rt.Admit(durable.Commitment{Issue: "MEL-9", Title: "Confirm the supplier PO", Brief: "synthetic", Owner: ownerP, Creator: ownerP.Key(), Route: core.ConvKey{Interface: "fake", Chat: "c2"}, Resource: "default"}); err != nil {
-		t.Fatal(err)
-	}
 	seen := func(marker string) string {
 		for _, in := range fakeharness.Inputs(e.state) {
 			if strings.Contains(in.Text, marker) {
@@ -113,14 +111,77 @@ func TestOwnerTurnsSeeOpenTasks(t *testing.T) {
 		t.Fatalf("no input with %q", marker)
 		return ""
 	}
+	e.f.in <- core.Inbound{Conv: core.ConvKey{Interface: "fake", Chat: "c2"}, MsgID: "p0", From: ownerP, Origin: core.OriginLive, Text: "nothing yet", Private: true}
+	e.reply()
+	if p := seen("nothing yet"); strings.Contains(p, "live work") || strings.Contains(p, "No tracked") {
+		t.Fatalf("empty task list leaked:\n%s", p)
+	}
+	if _, err := rt.Admit(durable.Commitment{Issue: "MEL-9", Title: "Confirm the supplier PO", Brief: "synthetic", Owner: ownerP, Creator: ownerP.Key(), Route: core.ConvKey{Interface: "fake", Chat: "c2"}, Resource: "default"}); err != nil {
+		t.Fatal(err)
+	}
 	e.f.in <- core.Inbound{Conv: core.ConvKey{Interface: "fake", Chat: "c2"}, MsgID: "p1", From: ownerP, Origin: core.OriginLive, Text: "private hello", Private: true}
 	e.reply()
-	if p := seen("private hello"); !strings.Contains(p, `- task MEL-9 "Confirm the supplier PO", `) {
+	if p := seen("private hello"); !strings.Contains(p, "Tasks (!work list):\nMEL-9 Confirm the supplier PO — ") {
 		t.Fatalf("private prompt:\n%s", p)
 	}
 	e.send(owner, "c3", "shared hello")
 	e.reply()
-	if p := seen("shared hello"); !strings.Contains(p, "1 task ") || strings.Contains(p, "MEL-9") {
+	if p := seen("shared hello"); strings.Contains(p, "MEL-9") {
 		t.Fatalf("shared prompt:\n%s", p)
 	}
+}
+
+// An engine failure after an accepted steer: the next engine gets the steer
+// again from the stored messages, with its image.
+func TestOwnerContinuationCarriesSteerImages(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"omp", "pi"}, "omp", "pi")
+	e.send(owner, "c1", "x WAIT_STEER STEERFAIL=omp")
+	e.waitReadyOn("c1", "omp")
+	p := filepath.Join(e.uploads, "s1")
+	if err := os.WriteFile(p, []byte("\x89PNG fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.f.in <- core.Inbound{Conv: core.ConvKey{Interface: "fake", Chat: "c1"}, MsgID: "s1", From: core.Principal{Platform: "fake", ID: "owner", Name: "owner"}, Origin: core.OriginLive, Text: "look FINISH", Attachments: []core.Attachment{{Kind: "photo", Name: "photo.png", MIME: "image/png", Size: 10, Source: "message", Stored: p}}}
+	want(t, e.reply(), "pi#1")
+	in := fakeharness.Inputs(e.state)
+	last := in[len(in)-1]
+	if last.Harness != "pi" || last.Images != 1 || !strings.Contains(last.Text, "Steer accepted during the request:") || !strings.Contains(last.Text, "look FINISH") {
+		t.Fatalf("next engine input %+v", last)
+	}
+}
+
+// A job pause committed while a cut-off run waits to try again: nothing
+// launches, and the run ends once, cancelled, with no further line.
+func TestOwnerJobPausedDuringBackoffLaunchesNothing(t *testing.T) {
+	e := schedEnv(t, []string{"omp"}, "omp")
+	e.stop()
+	stopOnce.Delete(e.st)
+	e.opt.Harness.RunTimeoutSeconds = 1
+	e.tune = func(r *Router) { r.contBackoff = 3 * time.Second }
+	e.start()
+	id := e.addJob(`{"name":"slow","schedule":{"every":"1h"},"prompt":"SLEEP"}`)
+	e.ask(ownerDM, "!job run "+id)
+	db, err := sql.Open("sqlite", "file:"+e.dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	eventuallyTrue(t, "second attempt waiting", func() bool {
+		var attempt int
+		return db.QueryRow(`SELECT attempt FROM turns WHERE chat=?`, core.SchedChat(id)).Scan(&attempt) == nil && attempt == 2
+	})
+	want(t, e.ask(ownerDM, "!job pause "+id), "Paused")
+	eventuallyTrue(t, "run settled", func() bool {
+		var state string
+		return db.QueryRow(`SELECT state FROM job_runs WHERE job_id=?`, id).Scan(&state) == nil && state == store.RunCancelled
+	})
+	var state, cause string
+	var noResume int
+	if err := db.QueryRow(`SELECT t.state,t.no_resume,r.cause FROM turns t, job_runs r WHERE t.chat=? AND r.job_id=?`, core.SchedChat(id), id).Scan(&state, &noResume, &cause); err != nil || state != store.TurnCancelled || noResume != 1 || cause != "job paused: not continued" {
+		t.Fatalf("turn %s fenced %d run cause %q %v", state, noResume, cause, err)
+	}
+	if n := len(fakeharness.Inputs(e.state)); n != 1 {
+		t.Fatalf("launches %d", n)
+	}
+	e.noReply(500 * time.Millisecond)
 }

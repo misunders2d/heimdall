@@ -641,10 +641,16 @@ func (s *Scheduler) Recover() error {
 		return err
 	}
 	discarded := map[int64]bool{}
+	started := map[int64]bool{}
+	for _, h := range held {
+		started[h.ID] = h.InState != store.InPending && h.InState != ""
+	}
 	for _, r := range runs {
 		j, _, _ := s.st.Job(r.Job)
 		d, _, _ := parse(j)
-		if r.Replayed && strings.Contains(causeLabel(r.Cause), "timeout retry") {
+		// Only a rerun that never started: a started one settles below, and
+		// one the router claimed continues.
+		if r.Replayed && strings.Contains(causeLabel(r.Cause), "timeout retry") && !started[r.ID] {
 			discarded[r.ID] = true
 			s.endRun(j, d, store.RunEnd{ID: r.ID, Job: r.Job, State: store.RunInterrupted, Inbound: r.Inbound, Cause: "timeout retry discarded on restart"}, s.notices(j, d, true, s.text(j, d, "was interrupted by a restart and was not re-run", r.Due, "restart", r.Attempt+1))...)
 		}
@@ -667,9 +673,8 @@ func (s *Scheduler) Recover() error {
 			// Claimed by the router: the same run continues (Resume).
 		case store.InCancelled:
 			// A pause fenced it (a job stop cancels the run itself): never
-			// continued, and its creator is told as before.
-			s.endRun(j, d, store.RunEnd{ID: h.ID, Job: h.Job, State: store.RunInterrupted, Cause: "Heimdall restarted during the run"},
-				s.notices(j, d, true, s.text(j, d, "was interrupted by a restart and was not re-run", h.Due, "restart", h.Attempt+1))...)
+			// continued, settled as a fenced run is in process (End).
+			s.endRun(j, d, store.RunEnd{ID: h.ID, Job: h.Job, State: store.RunCancelled, Cause: pausedCause})
 		case store.InInterrupted:
 			if !h.Ready || d.Idempotent && !h.Replayed && now.Sub(h.Due) <= s.grace(d, sched) {
 				why := "queued again: interrupted before the harness was ready"
@@ -806,6 +811,9 @@ func (s *Scheduler) notes(t *Turn, j store.Job, d Def, now time.Time) {
 	}
 }
 
+// pausedCause ends a run a job pause fenced: its attempt was not continued.
+const pausedCause = "job paused: not continued"
+
 // Outcome is how a scheduled turn ended, as the router saw it.
 type Outcome struct {
 	Turn       *Turn
@@ -821,6 +829,7 @@ type Outcome struct {
 	ToolErrors []string // completed native failures invalidate checkpoint scans
 	SignIn     []string // services a tool result said need a sign-in (harness.Progress.SignIn)
 	GaveUp     string   // an owner's agent run stopped continuing: why (no retry)
+	Fenced     bool     // a job stop, removal or pause fenced the run before an attempt launched
 }
 
 var (
@@ -862,6 +871,11 @@ func (s *Scheduler) End(o Outcome) store.TurnEnd {
 	case o.Stopped:
 		e.State, e.ItemState, e.Detail = store.TurnCancelled, store.InCancelled, "stopped by command"
 		run.State, run.Cause = store.RunCancelled, "stopped by command"
+	case o.Fenced:
+		// The one end of a fenced run: no retry, no notice (the command
+		// answered; a stop's cancelled run settles as stopped).
+		e.State, e.ItemState, e.Detail = store.TurnCancelled, store.InCancelled, pausedCause
+		run.State, run.Cause = store.RunCancelled, pausedCause
 	case o.GaveUp != "":
 		fail(o.GaveUp)
 	case errors.Is(o.Identity, ErrTemporary):

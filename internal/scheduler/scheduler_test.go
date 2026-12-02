@@ -259,7 +259,7 @@ func TestRecoverAfterRestart(t *testing.T) {
 			_ = r.st.TurnReady(turn, 1)
 		}
 	}
-	if _, err := r.st.Recover(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
+	if _, err := r.st.RecoverRuns(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.s.Recover(); err != nil {
@@ -280,7 +280,7 @@ func TestRecoverAfterRestart(t *testing.T) {
 	r.rows = slices.DeleteFunc(r.rows, func(row store.InboundRow) bool { return row.Run.Job != idem })
 	turn, _ := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), "", []int64{r.rows[0].ID})
 	_ = r.st.TurnReady(turn, 1)
-	_, _ = r.st.Recover(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} })
+	_, _ = r.st.RecoverRuns(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} })
 	_ = r.s.Recover()
 	if got := r.runs(idem)[0]; got.State != store.RunInterrupted {
 		t.Fatalf("idempotent twice: %+v", got)
@@ -653,7 +653,7 @@ func TestIdempotentReplayOnce(t *testing.T) {
 		if ready {
 			_ = r.st.TurnReady(turn, 1)
 		}
-		if _, err := r.st.Recover(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
+		if _, err := r.st.RecoverRuns(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
 			t.Fatal(err)
 		}
 		if err := r.s.Recover(); err != nil {
@@ -1266,7 +1266,9 @@ func TestStopFenceWinsLateTimeoutEnd(t *testing.T) {
 
 // A run a pause fenced, then a restart cut off, is never continued: the
 // router ends its turn, and its creator is told it was interrupted.
-func TestPausedRunCutByRestartIsReported(t *testing.T) {
+// A paused job's run cut off by a restart ends as a fenced run does in
+// process (End): cancelled, never continued, no second line.
+func TestPausedRunCutByRestartEndsFenced(t *testing.T) {
 	r := newRig(t)
 	id := r.add(asBoss, `{"name":"paused","schedule":{"every":"1h"},"prompt":"p"}`)
 	r.now = r.now.Add(time.Hour)
@@ -1286,7 +1288,12 @@ func TestPausedRunCutByRestartIsReported(t *testing.T) {
 	if err := r.s.Recover(); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.runs(id)[0]; got.State != store.RunInterrupted || !strings.Contains(texts(r.sent()), "interrupted by a restart") {
+	if got := r.runs(id)[0]; got.State != store.RunCancelled || got.Cause != pausedCause || strings.Contains(texts(r.sent()), "interrupted by a restart") {
 		t.Fatalf("paused run: %+v %q", got, texts(r.sent()))
+	}
+	// The in-process fence ends the same way.
+	e := r.s.End(Outcome{Turn: &Turn{Job: id, Run: 1}, Fenced: true})
+	if e.State != store.TurnCancelled || e.Run == nil || e.Run.State != store.RunCancelled || e.Run.Cause != pausedCause || e.Run.Retry != (time.Time{}) || len(e.Notices) != 0 || e.Reply != nil {
+		t.Fatalf("fenced end: %+v", e)
 	}
 }

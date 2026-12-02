@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -164,5 +165,71 @@ func TestClaudeRunRecordKeepsExactSchedulerRequestInDoubt(t *testing.T) {
 	r := ReadRunRecord("claude", l, id, time.Time{}, time.Time{})
 	if want := []string{`{"action":"pause","id":"j1","request_id":"pause-7"}`}; !slices.Equal(r.Requests, want) {
 		t.Fatalf("requests %q, want %q", r.Requests, want)
+	}
+}
+
+// A completed tool call that reports an error is neither progress nor in
+// doubt: only successful results count as progress.
+func TestRunRecordToolErrorsAreNotProgress(t *testing.T) {
+	const id = "12345678-aaaa-1234-aaaa-123456789abc"
+	l := Launch{Home: t.TempDir()}
+	path := filepath.Join(l.Home, ".codex/sessions/2026/01/02/rollout-"+id+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	failed := `{"type":"response_item","timestamp":"2026-01-02T00:00:00Z","payload":{"type":"function_call","call_id":"a","name":"exec_command","arguments":"{}"}}
+{"type":"response_item","timestamp":"2026-01-02T00:00:00Z","payload":{"type":"function_call_output","call_id":"a","output":"Process exited with code 1\nOutput:\nno"}}
+{"type":"response_item","timestamp":"2026-01-02T00:00:00Z","payload":{"type":"custom_tool_call","call_id":"b","name":"exec","input":"x"}}
+{"type":"response_item","timestamp":"2026-01-02T00:00:00Z","payload":{"type":"custom_tool_call_output","call_id":"b","output":[{"type":"input_text","text":"Script failed\nWall time 1.0 seconds\nOutput:\n"}]}}
+`
+	if err := os.WriteFile(path, []byte(failed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if r := ReadRunRecord("codex", l, id, time.Time{}, time.Time{}); r.Progress || len(r.Done) != 0 || len(r.InDoubt) != 0 {
+		t.Fatalf("errors counted: %+v", r)
+	}
+	ok := failed + `{"type":"response_item","timestamp":"2026-01-02T00:00:01Z","payload":{"type":"function_call","call_id":"c","name":"exec_command","arguments":"{}"}}
+{"type":"response_item","timestamp":"2026-01-02T00:00:01Z","payload":{"type":"function_call_output","call_id":"c","output":"Process exited with code 0\nOutput:\nyes"}}
+`
+	if err := os.WriteFile(path, []byte(ok), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if r := ReadRunRecord("codex", l, id, time.Time{}, time.Time{}); !r.Progress || !slices.Equal(r.Done, []string{"exec_command"}) {
+		t.Fatalf("success not counted: %+v", r)
+	}
+	claude := filepath.Join(l.Home, ".claude/projects/work/"+id+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(claude), 0700); err != nil {
+		t.Fatal(err)
+	}
+	record := `{"type":"assistant","timestamp":"2026-01-02T00:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"e","name":"Bash","input":{}}]}}
+{"type":"user","timestamp":"2026-01-02T00:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"e","is_error":true,"content":"exit 1"}]}}
+`
+	if err := os.WriteFile(claude, []byte(record), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if r := ReadRunRecord("claude", l, id, time.Time{}, time.Time{}); r.Progress || len(r.InDoubt) != 0 {
+		t.Fatalf("claude error counted: %+v", r)
+	}
+}
+
+// Every request the scheduler control accepts replays exactly: a 16000-byte
+// definition (the control's limit) survives the record.
+func TestRunRecordKeepsLargeSchedulerRequest(t *testing.T) {
+	const id = "12345678-aaaa-1234-aaaa-123456789abc"
+	l := Launch{Home: t.TempDir()}
+	path := filepath.Join(l.Home, ".codex/sessions/2026/01/02/rollout-"+id+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	prompt := strings.Repeat("\"", 7000) // escaped twice in the native record
+	req, _ := json.Marshal(map[string]any{"action": "create", "request_id": "big-1", "definition": map[string]string{"name": "big", "prompt": prompt}})
+	args, _ := json.Marshal(string(req))
+	line, _ := json.Marshal(map[string]any{"type": "response_item", "timestamp": "2026-01-02T00:00:01Z", "payload": map[string]any{"type": "function_call", "call_id": "lost", "name": "mcp__heimdall__heimdall_scheduler", "arguments": json.RawMessage(args)}})
+	if err := os.WriteFile(path, append(line, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := ReadRunRecord("codex", l, id, time.Time{}, time.Time{})
+	if len(r.Requests) != 1 || r.Requests[0] != string(req) {
+		t.Fatalf("large request lost: %d request(s)", len(r.Requests))
 	}
 }

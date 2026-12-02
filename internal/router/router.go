@@ -219,11 +219,6 @@ func (r *Router) Run(parent context.Context) error {
 	r.pruneOutbox()
 	for i := range rec.Chat {
 		resume := &rec.Chat[i]
-		for _, row := range rec.Unconfirmed {
-			if row.TurnID == resume.Turn && row.Conv == resume.Conv && row.From.Key() == resume.Principal && row.Origin == core.OriginLive && !row.MCPControl {
-				resume.Inputs = append(resume.Inputs, row)
-			}
-		}
 		r.log.Printf("turn %d in %s: claimed to continue (attempt %d on %q, cutoffs without progress %d)", resume.Turn, resume.Conv, resume.Attempt, resume.Harness, resume.Cutoffs)
 		r.conversation(resume.Conv).push(item{row: resume.Inputs[0], role: core.RoleOwner, resume: resume})
 	}
@@ -691,14 +686,13 @@ type turn struct {
 	// time limit or engine failure as this same turn (continue.go); cont
 	// describes the cut-off attempt the current one continues, failed the
 	// engines that failed in this run.
-	attempt    int
-	durable    bool
-	cont       *continuation
-	failed     []string
-	attemptAt  time.Time      // when the current attempt began (loop-owned)
-	toolsDone  int            // tool results the current attempt completed, as observed live (t.mu)
-	steerTexts []string       // accepted steers as handed over, for a continuation (loop-owned)
-	held       []core.Inbound // accepted steers of a durable turn: uploads released at settlement
+	attempt   int
+	durable   bool
+	cont      *continuation
+	failed    []string
+	attemptAt time.Time      // when the current attempt began (loop-owned)
+	toolsDone int            // tool results the current attempt completed, as observed live (t.mu)
+	held      []core.Inbound // accepted steers of a durable turn: uploads released at settlement
 
 	interruption string // native process loss; separate from user stop/reset
 	detached     bool   // native continuation: no inbound batch or parallelism reservation
@@ -762,7 +756,6 @@ type steerEvent struct {
 	attempt int
 	items   []item // one message, or the parts of one album
 	refs    []string
-	text    string // the steer as handed over
 	outcome harness.SteerOutcome
 }
 
@@ -780,6 +773,7 @@ type doneEvent struct {
 	account  bool              // the turn's OS account refused it: no engine can run it
 	gaveUp   int               // a durable run stopped after this many cutoffs without progress
 	final    bool              // a durable run ends with this, never continued
+	fenced   bool              // a stop, reset or job change fenced the run before this attempt launched
 }
 
 func (c *conv) push(it item) {
@@ -1547,13 +1541,44 @@ func (c *conv) start(ctx context.Context) {
 	for i, it := range batch {
 		ids[i] = it.row.ID
 	}
+	var cands []string
+	explicit := false
+	// Scheduled sessions stay in sched:<job>, while their routing preference
+	// comes from the creator-bound source conversation at actual turn start.
+	route := c.key
+	if job != nil {
+		route = job.Source
+	}
+	if review != nil {
+		route = review.Target // the creator's harness choice there
+	}
+	switch sticky, _ := c.r.store.ChatHarness(route); {
+	case job != nil && job.Def.Harness != "":
+		cands, explicit = []string{job.Def.Harness}, true
+	case job != nil && sticky != "":
+		cands, explicit = []string{sticky}, true
+	case job != nil:
+		cands = c.r.opt.Order
+	case first.harness != "":
+		cands, explicit = []string{first.harness}, true
+	case sticky != "":
+		cands, explicit = []string{sticky}, true
+	default:
+		cands = c.r.opt.Order
+	}
 	who := first.row.From.Key()
 	var id int64
 	var err error
 	if first.resume != nil {
 		id = first.resume.Turn
 	} else {
-		id, err = c.r.store.StartTurn(c.key, first.role, who, first.row.MsgID, ids)
+		// The first engine is kept with the turn: a restart before it binds
+		// starts there again (a one-message pin included).
+		next := ""
+		if len(cands) > 0 {
+			next = cands[0]
+		}
+		id, err = c.r.store.StartTurnOn(c.key, first.role, who, first.row.MsgID, ids, next)
 	}
 	if err != nil {
 		c.r.log.Printf("turn in %s not started: %v", c.key, err)
@@ -1588,29 +1613,9 @@ func (c *conv) start(ctx context.Context) {
 	if first.resume != nil {
 		t.attempt, t.started, t.failed = first.resume.Attempt, first.resume.Started, first.resume.Failed
 	}
-	// Scheduled sessions stay in sched:<job>, while their routing preference
-	// comes from the creator-bound source conversation at actual turn start.
-	route := c.key
-	if job != nil {
-		route = job.Source
-	}
+	t.candidates, t.explicit = cands, explicit
 	if review != nil {
-		route = review.Target // the creator's harness choice there
 		t.private, t.replyTo = false, ""
-	}
-	switch sticky, _ := c.r.store.ChatHarness(route); {
-	case job != nil && job.Def.Harness != "":
-		t.candidates, t.explicit = []string{job.Def.Harness}, true
-	case job != nil && sticky != "":
-		t.candidates, t.explicit = []string{sticky}, true
-	case job != nil:
-		t.candidates = c.r.opt.Order
-	case first.harness != "":
-		t.candidates, t.explicit = []string{first.harness}, true
-	case sticky != "":
-		t.candidates, t.explicit = []string{sticky}, true
-	default:
-		t.candidates = c.r.opt.Order
 	}
 	c.turn = t
 	if job != nil {
@@ -1629,13 +1634,12 @@ func (c *conv) start(ctx context.Context) {
 	if r := first.resume; r != nil {
 		// Continued after a restart: the cut-off attempt's engine first
 		// (or the one already chosen before the cutoff).
-		first := r.Next
-		if first == "" || slices.Contains(r.Failed, first) {
-			first = r.Harness
+		first := or(r.Next, r.Harness)
+		if first == "" && len(t.candidates) > 0 {
+			first = t.candidates[0]
 		}
-		cont := &continuation{why: "restart", prev: r.Harness, session: r.Session, attemptAt: r.AttemptAt, inputs: r.Inputs}
-		cands, failed := c.engines(t, first, r.Failed)
-		go c.prepare(ctx, t, t.attempt, cont, nil, cands, failed)
+		cont := &continuation{why: "restart", prev: r.Harness, session: r.Session, attemptAt: r.AttemptAt, background: r.Background}
+		go c.prepare(ctx, t, t.attempt, cont, nil, c.engines(t, first, r.Failed), r.Failed)
 		return
 	}
 	go c.runTurn(ctx, t, batch, t.attempt)
@@ -1754,6 +1758,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 	}
 	var identity error
 	accountRefused := false // the turn's OS account refused it: no engine can run it
+	fenced := false         // a stop, reset or job change fenced the run before launch
 	bound := ""             // the turn's engine before this attempt bound one
 	if t.cont != nil {
 		bound = t.cont.prev
@@ -1915,8 +1920,11 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			prompt, images = c.contPrompt(t, resumed)
 			t.nativeText, t.nativeContext = prompt, frameContext(batch[0])
 		}
-		// Mark the native binding in progress before handing it input.
-		if err := c.r.store.BindTurn(t.id, attempt, c.key, t.who, h, sess.ID); err != nil {
+		// Mark the native binding in progress before handing it input: the
+		// launch boundary, where a committed stop, reset or job change ends
+		// the run instead (one fence for every attempt).
+		if err := c.r.store.LaunchTurn(t.id, attempt, c.key, t.who, h, sess.ID); err != nil {
+			fenced = errors.Is(err, store.ErrFenced) || errors.Is(err, store.ErrStaleAttempt)
 			notes = append(notes, "turn not recordable, so it did not run: "+err.Error())
 			break
 		}
@@ -2195,7 +2203,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		notes = append(notes, h+" failed before starting: "+why)
 	}
 	notes = append(gated, notes...)
-	c.sendDone(ctx, doneEvent{t: t, attempt: attempt, res: harness.Result{Cancelled: ctx.Err() != nil || t.stopped.Load()}, notes: notes, refused: refused, account: accountRefused, identity: identity})
+	c.sendDone(ctx, doneEvent{t: t, attempt: attempt, res: harness.Result{Cancelled: ctx.Err() != nil || t.stopped.Load() || fenced}, notes: notes, refused: refused, account: accountRefused, identity: identity, fenced: fenced})
 }
 
 // commit ends the turn's attempt with harness h's outcome: h took the
@@ -2287,12 +2295,11 @@ func (c *conv) steerNext(ctx context.Context, t *turn) {
 				c.send(ctx, steerEvent{t: t, attempt: attempt, items: items, refs: refs, outcome: harness.SteerUnknown})
 			}
 		}()
-		var parts, contextParts, framed []string
+		var parts, contextParts []string
 		var images []harness.Image
 		refs = c.react(t, items)
 		for _, it := range items {
 			blocks, ims := c.files(t, it)
-			framed = append(framed, frame(it, blocks))
 			if t.harness == "codex" || t.harness == "claude" || t.harness == "pi" {
 				parts = append(parts, humanText(it, blocks))
 				contextParts = append(contextParts, frameContext(it))
@@ -2305,7 +2312,7 @@ func (c *conv) steerNext(ctx context.Context, t *turn) {
 			images = images[:maxImages]
 		}
 		outcome := run.SteerContext(ctx, fmt.Sprintf("heimdall-%d", items[0].row.ID), strings.Join(parts, "\n\n"), images, strings.Join(contextParts, "\n\n"))
-		c.send(ctx, steerEvent{t: t, attempt: attempt, items: items, refs: refs, outcome: outcome, text: strings.Join(framed, "\n\n")})
+		c.send(ctx, steerEvent{t: t, attempt: attempt, items: items, refs: refs, outcome: outcome})
 	}()
 }
 
@@ -2316,16 +2323,13 @@ func (c *conv) steerDone(ctx context.Context, ev steerEvent) {
 	case harness.SteerAccepted:
 		c.observe(ctx, t, "steer", harness.Progress{})
 		t.steered += messages(ev.items)
-		if t.durable {
-			// A later attempt is handed every accepted steer again, with its
-			// files: they are kept until the run settles.
-			t.steerTexts = append(t.steerTexts, ev.text)
-		}
 		for _, it := range ev.items {
 			if err := c.r.store.Steered(t.id, it.row.ID); err != nil {
 				c.r.log.Printf("message %d: steer not recorded: %v", it.row.ID, err)
 			}
 			if t.durable {
+				// A later attempt is handed every accepted steer again, with
+				// its files: they are kept until the run settles.
 				t.held = append(t.held, it.row.Inbound)
 			} else {
 				c.r.release(it.row.Inbound)
@@ -2394,8 +2398,8 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		// A terminal event during shutdown leaves the turn running for recovery.
 		return
 	}
-	if why, ok := c.continuable(t, d); ok {
-		c.continueRun(ctx, t, d, why)
+	if why, cands, failed := c.next(t, d); why != "" {
+		c.continueRun(ctx, t, d, why, cands, failed)
 		return
 	}
 	if next, line, note := c.fallback(t, d); next != "" {
@@ -2507,16 +2511,17 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 	e := store.TurnEnd{Harness: d.harness, Session: res.SessionID, Forget: t.reset}
 	var text string
 	switch {
-	case d.gaveUp > 0:
-		// The one line a durable run gets: it gave up.
-		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, res.Failure
-		text, footer = fmt.Sprintf("⚠ Stopped after %d tries without progress; nothing more will run for this request.\n— heimdall", d.gaveUp), ""
-	case res.Cancelled && t.stopped.Load():
+	case res.Cancelled && (t.stopped.Load() || d.fenced):
+		// A recorded stop beats a queued give-up: no second line.
 		e.State, e.ItemState, e.Detail = store.TurnCancelled, store.InCancelled, "stopped by stop or reset"
 		if t.interruption != "" {
 			e.Detail = "pending background work interrupted: " + t.interruption
 		}
 		text = "⏹ Stopped."
+	case d.gaveUp > 0:
+		// The one line a durable run gets: it gave up.
+		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, res.Failure
+		text, footer = fmt.Sprintf("⚠ Stopped after %d tries without progress; nothing more will run for this request.\n— heimdall", d.gaveUp), ""
 	case res.Cancelled && res.Cause.Limited():
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, string(res.Cause)
 		text = "⏱ This took too long, so it was stopped. Some of it may already be done and nothing was repeated; check before asking again. Your next message starts fresh.\n— heimdall"
@@ -2706,7 +2711,7 @@ func (c *conv) jobEnd(t *turn, d *doneEvent, res harness.Result) store.TurnEnd {
 	// Structured checkpoint state is persisted too; apply the same existing
 	// secret/callback redaction before the scheduler parses any result fields.
 	res.Answer = c.r.scrub(stripHarnessTag(res.Answer, d.harness))
-	out := scheduler.Outcome{Turn: t.job, TurnID: t.id, Harness: d.harness, Result: res, Stopped: t.stopped.Load(), Refused: d.refused, Identity: d.identity, Notes: d.notes, Files: files, Tools: tools, ToolErrors: toolErrors, SignIn: signIn}
+	out := scheduler.Outcome{Turn: t.job, TurnID: t.id, Harness: d.harness, Result: res, Stopped: t.stopped.Load(), Fenced: d.fenced, Refused: d.refused, Identity: d.identity, Notes: d.notes, Files: files, Tools: tools, ToolErrors: toolErrors, SignIn: signIn}
 	if d.gaveUp > 0 {
 		out.GaveUp = res.Failure
 	}
