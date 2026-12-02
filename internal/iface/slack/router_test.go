@@ -121,7 +121,7 @@ func TestSlackThroughNativeProtocolsAndRouter(t *testing.T) {
 	}
 	// !use is sticky only for this thread.
 	f.push(f.event("D1", "im", "Uowner", "!use codex", dm.TS))
-	waitFor(t, "sticky command", func() bool { return f.hasText("now uses codex") })
+	waitFor(t, "sticky command", func() bool { return f.hasText("now starts with codex") })
 	f.push(f.event("D1", "im", "Uowner", "chosen harness", dm.TS))
 	waitFor(t, "Codex native protocol", func() bool { return f.hasText("codex#1") })
 	reaction := f.event("D2", "im", "Uowner", "REACT=thumbsup REACTONLY", "")
@@ -165,7 +165,7 @@ func TestSlackThroughNativeProtocolsAndRouter(t *testing.T) {
 	f.push(f.event("D1", "im", "Uowner", "fresh harness", dm.TS))
 	waitFor(t, "fresh session after reset", func() bool { return f.hasText(`last="fresh harness"`) })
 }
-func TestSlackRestartDoesNotReplayStartedTurn(t *testing.T) {
+func TestSlackRestartContinuesOwnerRunSilently(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("MEMENTO_PROCESSING", "1")
 	f := newSlackFake(t)
@@ -203,12 +203,15 @@ func TestSlackRestartDoesNotReplayStartedTurn(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	waitFor(t, "interrupted report", func() bool { return f.hasText("not re-run") })
-	if got := len(fakeharness.Inputs(state)); got != 1 {
-		t.Fatalf("interrupted input replayed: %d", got)
+	// An owner's run continues silently as the same turn: a fresh session
+	// (no reopenable record) with the recovery note and the request.
+	waitFor(t, "continued run", func() bool { return len(fakeharness.Inputs(state)) == 2 })
+	if in := fakeharness.Inputs(state)[1].Text; !strings.Contains(in, "Heimdall continues this request") || !strings.Contains(in, "work WAIT_STEER") {
+		t.Fatalf("continuation input: %q", in)
 	}
-	f.push(f.event("D1", "im", "Uowner", "next request", work.TS))
-	waitFor(t, "fresh process", func() bool { return len(fakeharness.Inputs(state)) == 2 })
+	if f.hasText("not re-run") || f.hasText("Heimdall restarted") {
+		t.Fatal("restart notice in chat")
+	}
 	current, _, err := st.Session(key, "slack:uowner@example.test", "omp")
 	if err != nil || current == previous {
 		t.Fatal("unclean session resumed")

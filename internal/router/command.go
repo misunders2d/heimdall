@@ -116,7 +116,7 @@ func helpText(order []string) string {
 		"!cancel (or cancel, abort, nevermind) — clear your queued messages; the turn keeps running",
 		"!reset (or reset) — your next message here starts a fresh session (stops your running turn)",
 		"!chatid (or chatid) — show this conversation's and your IDs",
-		"!use <harness> — this conversation (chat + thread) uses <harness> (no fallback) until !use default (owner)",
+		"!use <harness> — this conversation (chat + thread) starts with <harness> until !use default (owner)",
 		"!use default — back to the default order: " + strings.Join(order, " → ") + " (owner)",
 		"!<harness> <msg> — send only this message to <harness>",
 		"!next <msg> — queue as a follow-up instead of steering the running turn",

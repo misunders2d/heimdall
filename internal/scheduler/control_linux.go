@@ -428,7 +428,7 @@ func (c *Control) executeLocked(ctx context.Context, uid uint32, req ControlRequ
 		return fail(errors.New("receipt fields require acknowledge"))
 	}
 	if req.Action == "discover" {
-		return ControlResult{Reply: "list, show, history, checkpoint, create, edit, run, pause, resume, stop, remove, acknowledge; task_add, task_list, task_show, task_wake, task_pause, task_resume, task_close for durable tasks (task_add: id = Linear issue, title, request_id; worked by your own assistant until verified; no worker, resource, gate or next step; task_wake: id + request_id, wakes it now). acknowledge requires the exact failed receipt key/revision/outbound_id, retains history and never replays. create/edit/remove prepare a draft in the originating conversation; only its real human can confirm there (an external or trusted T3 owner origin's create/edit apply at once; removal and rerun_on_timeout still ask). Other operations use existing job commands. Identity is bound by OS peer credentials and the active verified ingress turn."}
+		return ControlResult{Reply: "list, show, history, checkpoint, create, edit, run, pause, resume, stop, remove, acknowledge; task_add, task_list, task_show, task_wake, task_pause, task_resume, task_close for durable tasks (task_add: id = Linear issue, title, request_id; worked by your own assistant until verified; no worker, resource, gate or next step; task_wake: id + request_id, wakes it now). acknowledge requires the exact failed receipt key/revision/outbound_id, retains history and never replays. create/edit/remove prepare a draft in the originating conversation; only its real human can confirm there (an external or trusted T3 owner origin's create/edit apply at once; removal still asks). Other operations use existing job commands. Identity is bound by OS peer credentials and the active verified ingress turn."}
 	}
 	var job store.Job
 	if req.ID != "" {
@@ -511,9 +511,9 @@ func (c *Control) executeLocked(ctx context.Context, uid uint32, req ControlRequ
 		result = ControlResult{Reply: c.s.card(who, j), DraftID: j.ID, Changed: true}
 		change = &store.JobChange{Add: &j}
 		// An external owner origin has no Heimdall chat to confirm in: like a
-		// direct owner chat request, create/edit apply at once. Removal and
-		// rerun_on_timeout keep the draft and its human confirmation.
-		if d, _, _ := parse(j); who.External != "" && req.Action != "remove" && !d.RerunOnTimeout {
+		// direct owner chat request, create/edit apply at once. Removal keeps
+		// the draft and its human confirmation.
+		if who.External != "" && req.Action != "remove" {
 			msg, applied := c.s.confirmJob(who, j)
 			if applied == nil {
 				return fail(errors.New(strings.ReplaceAll(msg, "\n", " ")))
@@ -558,8 +558,8 @@ func (c *Control) executeLocked(ctx context.Context, uid uint32, req ControlRequ
 // Manage opt-in, and then only the bound creator's jobs (exact creator via
 // readable) and tasks (creator via durable controls). Owner, 2026-11-11: "T3
 // is a trusted source of scheduling": create and edit apply at once like
-// any external owner origin (no chat to confirm in; rerun_on_timeout still
-// asks); never remove, checkpoint, acknowledge or confirm.
+// any external owner origin (no chat to confirm in); never remove,
+// checkpoint, acknowledge or confirm.
 func (c *Control) manages(who Caller, action string) bool {
 	if who.Registered != trustedT3 || c.s.TrustedT3 == nil || !c.s.TrustedT3.Manage {
 		return false

@@ -263,6 +263,7 @@ func (e *env) start() {
 		e.opt.Jobs.Reverify = e.reverify
 	}
 	r := New(e.opt, st, iface)
+	r.contBackoff = 20 * time.Millisecond
 	if e.tune != nil {
 		e.tune(r)
 	}
@@ -366,8 +367,14 @@ func (e *env) waitReady(chat string) { e.t.Helper(); e.waitReadyOn(chat, "omp") 
 
 func (e *env) waitReadyOn(chat, h string) {
 	e.t.Helper()
+	e.waitReadyAs(core.Principal{Platform: "fake", ID: "owner", Name: "owner"}, chat, h)
+}
+
+// waitReadyAs waits as from, who must be admitted in chat.
+func (e *env) waitReadyAs(from core.Principal, chat, h string) {
+	e.t.Helper()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		e.send(owner, chat, "!status")
+		e.sendAs(from, chat, "!status")
 		if strings.Contains(e.reply().Text, "Running: "+h+" turn") {
 			return
 		}
@@ -392,11 +399,24 @@ func TestFallbackOnlyBeforeTurnStarted(t *testing.T) {
 	e := setup(t, core.ModeCorporate, []string{"omp", "codex", "claude"}, "omp", "codex", "claude")
 	e.send(owner, "c1", "x FAILPRE=omp")
 	out := e.reply()
-	want(t, out, "codex#1", "\n\n(omp failed before starting: ")
+	// An owner run is silent about it: the service log only.
+	want(t, out, "codex#1")
+	if strings.Contains(out.Text, "failed before starting") || !strings.Contains(e.logs.String(), "omp failed before starting (detail withheld)") {
+		t.Fatalf("reply %q", out.Text)
+	}
 	unsigned(t, out)
 
-	// After the harness was ready, a failure is reported, never retried elsewhere.
+	// An owner's run continues after a failure too, on the next engine.
 	e.send(owner, "c2", "x FAILPOST=omp")
+	want(t, e.reply(), "codex#1")
+	if in := lastInput(t, e); !strings.Contains(in, "Heimdall continues this request") {
+		t.Fatalf("continuation prompt %q", in)
+	}
+
+	// After the harness was ready, an employee's failure is reported, never
+	// retried elsewhere.
+	e, emp := employeeSetup(t, []string{"omp", "codex", "claude"}, "omp", "codex", "claude")
+	e.sendAs(emp, "-102", "x FAILPOST=omp")
 	out = e.reply()
 	want(t, out, "⚠ omp could not finish this: the engine stopped with an error. Please try again; send reset if it keeps happening.")
 	unsigned(t, out)
@@ -408,21 +428,43 @@ func TestFallbackOnlyBeforeTurnStarted(t *testing.T) {
 func TestMissingHarnessFallsBack(t *testing.T) {
 	e := setup(t, core.ModeCorporate, []string{"omp", "codex"}, "codex")
 	e.send(owner, "c1", "hi")
-	want(t, e.reply(), "codex#1", "omp not found on the PATH")
+	// An owner run is silent about it: the service log only.
+	if out := e.reply(); !strings.Contains(out.Text, "codex#1") || strings.Contains(out.Text, "not found") || !strings.Contains(e.logs.String(), "turn 1: omp (detail withheld)") {
+		t.Fatalf("reply %q", out.Text)
+	}
 }
 
 func TestExplicitHarnessNeverFallsBack(t *testing.T) {
-	e := setup(t, core.ModeCorporate, []string{"omp", "codex"}, "codex")
-	e.send(owner, "c1", "!omp hi")
+	e, emp := employeeSetup(t, []string{"omp", "codex"}, "codex")
+	e.opt.EmployeeHarnesses = []string{"omp", "codex", "claude"}
+	e.stop()
+	stopOnce.Delete(e.st)
+	e.start()
+	e.sendAs(emp, "-101", "!omp hi")
 	out := e.reply()
 	want(t, out, "No harness could take this turn", "omp not found")
 	if strings.Contains(out.Text, "codex#") {
 		t.Fatalf("explicit harness fell back: %q", out.Text)
 	}
-	e.send(owner, "c1", "!claude hi")
+	e.sendAs(emp, "-101", "!claude hi")
 	want(t, e.reply(), "No harness could take this turn")
-	e.send(owner, "c1", "!codex only this")
+	e.sendAs(emp, "-101", "!codex only this")
 	want(t, e.reply(), "codex#1", `last="only this"`)
+}
+
+// An owner's explicit engine only picks the first one: when it cannot
+// start, the run continues on the live order, with the original request.
+func TestOwnerExplicitHarnessContinuesWhenItCannotStart(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"omp", "codex"}, "codex")
+	e.send(owner, "c1", "!omp hi there")
+	out := e.reply()
+	want(t, out, "codex#1")
+	if strings.Contains(out.Text, "omp") {
+		t.Fatalf("engine note in an owner reply: %q", out.Text)
+	}
+	if in := lastInput(t, e); !strings.Contains(in, "Heimdall continues this request") || !strings.Contains(in, "hi there") || !strings.Contains(in, "[Heimdall | from") {
+		t.Fatalf("continuation lost the original request: %q", in)
+	}
 }
 
 func TestUseIsStickyPerConversation(t *testing.T) {
@@ -440,7 +482,7 @@ func TestUseIsStickyPerConversation(t *testing.T) {
 		}
 		want(t, out, parts...)
 	}
-	in(t1, "!use codex", "This conversation now uses codex")
+	in(t1, "!use codex", "This conversation now starts with codex")
 	in(t1, "one", "codex#1")
 	in(t2, "other thread", "omp#1")
 	in(channel, "the channel itself", "omp#1")
@@ -469,7 +511,7 @@ func TestWhich(t *testing.T) {
 	want(t, e.reply(), "codex#1")
 	which("c1", "omp (default order: omp → codex)\nModel: default\nThinking: default\nLast reply came from codex.")
 	e.send(owner, "c1", "!use codex")
-	want(t, e.reply(), "now uses codex")
+	want(t, e.reply(), "now starts with codex")
 	which("c1", "codex (set with !use; !use default goes back to omp → codex)\nModel: default\nThinking: default")
 
 	// Codex's own config under the caller's home: only the top-level key.
@@ -496,7 +538,7 @@ func TestWhich(t *testing.T) {
 
 	// Fallback answers on the next harness; other conversations are unaffected.
 	e.send(owner, "c2", "x FAILPRE=omp")
-	want(t, e.reply(), "codex#1", "(omp failed before starting: ")
+	want(t, e.reply(), "codex#1") // an owner run: no engine note in chat
 	which("c2", "omp (default order: omp → codex)\nModel: default\nThinking: default\nLast reply came from codex.")
 	which("c3", "omp (default order: omp → codex)\nModel: default\nThinking: default")
 
@@ -517,7 +559,7 @@ func TestWhichOMPConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.send(owner, "c1", "!use omp")
-	want(t, e.reply(), "now uses omp")
+	want(t, e.reply(), "now starts with omp")
 	e.send(owner, "c1", "!which")
 	want(t, e.reply(), "omp (set with !use", "Model: google-antigravity/gemini-3.8-flash\nThinking: high", "— heimdall")
 
@@ -725,9 +767,10 @@ func TestHelpStatusAndUnknownCommand(t *testing.T) {
 }
 
 func TestRestartReportsInterruptedTurnAndNeverReruns(t *testing.T) {
-	e := setup(t, core.ModeCorporate, []string{"omp"}, "omp")
-	e.send(owner, "c1", "SLEEP")
-	e.waitReady("c1")
+	// An employee's turn; owner runs continue (chat_resume_test.go).
+	e, emp := employeeSetup(t, []string{"omp"}, "omp")
+	e.sendAs(emp, "-101", "SLEEP")
+	e.waitReadyAs(emp, "-101", "omp")
 	e.waitRecorded()
 	e.stop()
 	stopOnce.Delete(e.st)
@@ -736,7 +779,7 @@ func TestRestartReportsInterruptedTurnAndNeverReruns(t *testing.T) {
 	out := e.reply()
 	want(t, out, "Heimdall restarted while omp was working", "not re-run")
 	e.noReply(500 * time.Millisecond)
-	e.send(owner, "c1", "next")
+	e.sendAs(emp, "-101", "next")
 	wantFresh(t, e.reply(), "omp#1 resumed=false")
 }
 
@@ -896,10 +939,10 @@ func TestPrivateChatReachesHarness(t *testing.T) {
 }
 
 func TestRestartDuringSteerHandoverNeverReplays(t *testing.T) {
-	e := setup(t, core.ModeCorporate, []string{"omp"}, "omp")
-	e.send(owner, "c1", "work WAIT_STEER")
-	e.waitReady("c1")
-	e.send(owner, "c1", "NOACK also this")
+	e, emp := employeeSetup(t, []string{"omp"}, "omp")
+	e.sendAs(emp, "-101", "work WAIT_STEER")
+	e.waitReadyAs(emp, "-101", "omp")
+	e.sendAs(emp, "-101", "NOACK also this")
 	// The harness has the message; Heimdall dies before recording its answer.
 	e.waitFile("steer-held")
 	e.stop()
@@ -923,17 +966,17 @@ func (e *env) waitFile(name string) {
 }
 
 func TestRestartBeforeReadyNeverResumesSession(t *testing.T) {
-	e := setup(t, core.ModeCorporate, []string{"omp"}, "omp")
-	e.send(owner, "c1", "hi")
+	e, emp := employeeSetup(t, []string{"omp"}, "omp")
+	e.sendAs(emp, "-101", "hi")
 	want(t, e.reply(), "omp#1 resumed=false")
 	// omp has the input but is not ready yet when Heimdall dies.
-	e.send(owner, "c1", "x HANGPRE=omp")
+	e.sendAs(emp, "-101", "x HANGPRE=omp")
 	e.waitFile("hang-pre")
 	e.stop()
 	stopOnce.Delete(e.st)
 	e.start()
 	want(t, e.reply(), "Heimdall restarted while omp was working")
-	e.send(owner, "c1", "next")
+	e.sendAs(emp, "-101", "next")
 	wantFresh(t, e.reply(), "omp#1 resumed=false")
 }
 
@@ -942,7 +985,7 @@ func TestFailureBeforeReadyKeepsSessionResumable(t *testing.T) {
 	e.send(owner, "c1", "hi")
 	want(t, e.reply(), "omp#1 resumed=false")
 	e.send(owner, "c1", "x FAILPRE=omp")
-	want(t, e.reply(), "codex#1", "omp failed before starting")
+	want(t, e.reply(), "codex#1") // an owner run: no engine note in chat
 	e.send(owner, "c1", "again")
 	want(t, e.reply(), "omp#2 resumed=true")
 }
@@ -1045,7 +1088,7 @@ func TestCommandReplyIsNeverLost(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.start()
-	want(t, e.reply(), "now uses codex")
+	want(t, e.reply(), "now starts with codex")
 	if h, _ := e.st.ChatHarness(conv); h != "codex" {
 		t.Fatalf("harness after restart = %q", h)
 	}
@@ -1108,8 +1151,8 @@ func TestPromptNoteAndFormattedAnswers(t *testing.T) {
 	if out := e.reply(); out.Formatted {
 		t.Fatalf("Heimdall's own reply marked formatted: %+v", out)
 	}
-	e.send(owner, "c1", "x FAILPOST=omp")
-	if out := e.reply(); out.Formatted || !strings.Contains(out.Text, "could not finish") {
+	e.send(owner, "c1", "x FAILPOST=omp") // the only engine: tried until the cap
+	if out := e.reply(); out.Formatted || !strings.Contains(out.Text, "Stopped after 5 tries without progress") {
 		t.Fatalf("failure reply: %+v", out)
 	}
 }
@@ -1583,13 +1626,15 @@ func TestOutboxFilesAreSentAfterTheAnswer(t *testing.T) {
 	}
 
 	e.send(owner, "c1", "fail WRITE=c.txt:x FAILPOST=omp")
-	want(t, e.reply(), "omp could not finish")
+	want(t, e.reply(), "Stopped after 5 tries without progress")
 	e.noReply(500 * time.Millisecond)
 	if entries, _ := os.ReadDir(e.opt.OutboxDir); len(entries) != 0 {
 		t.Fatalf("a failed turn's file was collected: %v", entries)
 	}
-	if m, _ := filepath.Glob(filepath.Join(os.Getenv("HOME"), harness.TurnsDir, "2-*", "out", "c.txt")); len(m) != 1 {
-		t.Fatal("the fake did not write the failed turn's file")
+	// Each cut-off attempt's files are discarded before the next attempt,
+	// the last one's when the run gives up.
+	if m, _ := filepath.Glob(filepath.Join(os.Getenv("HOME"), harness.TurnsDir, "2-*", "out", "*")); len(m) != 0 {
+		t.Fatalf("a given-up run's files were kept: %v", m)
 	}
 
 	// Without a file-sending interface there is no outbox.
@@ -1970,7 +2015,9 @@ func TestAnswerBeforeReadyNeverFallsBack(t *testing.T) {
 func TestFallbackWaitsForTheFailedProcessToExit(t *testing.T) {
 	e := setup(t, core.ModeCorporate, []string{"omp", "codex"}, "omp", "codex")
 	e.send(owner, "c1", "x BADLINE=omp")
-	want(t, e.reply(), "codex#1", "omp failed before starting:")
+	if out := e.reply(); !strings.Contains(out.Text, "codex#1") || strings.Contains(out.Text, "failed before starting") || !strings.Contains(e.logs.String(), "omp failed before starting (detail withheld)") {
+		t.Fatalf("reply %q", out.Text)
+	}
 	if _, err := os.Stat(filepath.Join(e.state, "overlap")); err == nil {
 		t.Fatal("the fallback started while the failed harness process still ran")
 	}
@@ -2093,9 +2140,9 @@ func TestTurnRechecksRoleAndAdmissionBeforeLaunch(t *testing.T) {
 			t.Setenv("ADMIN_USER_IDS", "1")
 			r := New(Options{Access: core.Access{Dir: dir}, EmployeeHarnesses: []string{"pi"}}, nil)
 			c := &conv{r: r, key: core.ConvKey{Interface: "fake", Chat: "c1"}, events: make(chan any, 1)}
-			tr := &turn{from: core.Principal{Platform: "telegram", ID: "7"}, role: role, candidates: []string{"pi"}}
+			tr := &turn{attempt: 1, from: core.Principal{Platform: "telegram", ID: "7"}, role: role, candidates: []string{"pi"}}
 			// Admission was revoked after the turn was queued.
-			c.runTurn(context.Background(), tr, nil)
+			c.runTurn(context.Background(), tr, nil, 1)
 			ev := (<-c.events).(doneEvent)
 			if !strings.Contains(strings.Join(ev.notes, " "), "caller admission or role changed") {
 				t.Fatal(ev.notes)
@@ -2105,8 +2152,8 @@ func TestTurnRechecksRoleAndAdmissionBeforeLaunch(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(dir, "whitelist.json"), []byte(`{"users":["7"]}`), 0600); err != nil {
 					t.Fatal(err)
 				}
-				tr.doneSent.Store(false) // the same turn runs a second time here
-				c.runTurn(context.Background(), tr, nil)
+				tr.doneSent.Store(0) // the same turn runs a second time here
+				c.runTurn(context.Background(), tr, nil, 1)
 				ev = (<-c.events).(doneEvent)
 				if !strings.Contains(strings.Join(ev.notes, " "), "caller admission or role changed") {
 					t.Fatal(ev.notes)
@@ -2194,7 +2241,11 @@ func TestSessionPointerScopesAndUncleanPrevious(t *testing.T) {
 	c := &conv{r: e.r, key: k}
 	tr := &turn{role: core.RoleOwner, who: owner}
 	// The newest binding is unclean and still available before BindTurn replaces it.
-	if err := e.st.BindTurn(0, k, owner, "pi", id); err != nil {
+	bound, err := e.st.StartTurn(k, core.RoleOwner, owner, "m", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.BindTurn(bound, 1, k, owner, "pi", id); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.sessionPointer(tr, "pi", harness.Session{}, l, false); !strings.Contains(got, dir) {
@@ -2216,7 +2267,7 @@ func TestSessionPointerScopesAndUncleanPrevious(t *testing.T) {
 	if err := os.WriteFile(newPath, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.st.BindTurn(0, k, owner, "codex", newID); err != nil {
+	if err := e.st.BindTurn(bound, 1, k, owner, "codex", newID); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.sessionPointer(tr, "pi", harness.Session{}, l, false); !strings.Contains(got, newPath) || strings.Contains(got, dir) {
@@ -2248,47 +2299,57 @@ func TestSessionPointerScopesAndUncleanPrevious(t *testing.T) {
 
 func TestTimeoutCauseAndFreshSession(t *testing.T) {
 	// TempDir includes the subtest name. Keep fake control words out of
-	// session paths, which OMP receives in the next turn's pointer note.
+	// session paths.
 	for _, tc := range []struct{ name, prompt string }{
 		{"pre_ready", "HANGPRE=omp"},
 		{"termination", "HANGTERM"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := setup(t, core.ModeCorporate, []string{"omp", "codex"}, "omp", "codex")
+			// An employee's turn ends at its time limit.
+			e, emp := employeeSetup(t, []string{"omp", "codex"}, "omp", "codex")
 			e.stop()
 			stopOnce.Delete(e.st)
 			e.opt.Harness.RunTimeoutSeconds = 1
-			home := os.Getenv("HOME")
 			e.start()
-			e.send(owner, "c1", "hi")
+			e.sendAs(emp, "-101", "hi")
 			want(t, e.reply(), "resumed=false")
-			k := core.ConvKey{Interface: "fake", Chat: "c1"}
-			id, _, err := e.st.Session(k, owner, "omp")
-			if err != nil {
-				t.Fatal(err)
-			}
-			path := filepath.Join(home, ".local", "state", "heimdall", "sessions", "omp", id, "native.jsonl")
-			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, nil, 0600); err != nil {
-				t.Fatal(err)
-			}
-			e.send(owner, "c1", tc.prompt)
+			e.sendAs(emp, "-101", tc.prompt)
 			out := e.reply()
 			want(t, out, "took too long", "nothing was repeated", "starts fresh")
 			if strings.Contains(out.Text, "cancelled") || strings.Contains(out.Text, "codex#") {
 				t.Fatal(out.Text)
 			}
-			e.send(owner, "c1", "next")
-			out = e.reply()
-			want(t, out, "omp#1 resumed=false")
-			inputs := fakeharness.Inputs(e.state)
-			if len(inputs) != 3 || !strings.Contains(inputs[2].Text, filepath.Dir(path)) {
-				t.Fatalf("next turn missing timed-out session pointer %q: %+v", filepath.Dir(path), inputs)
-			}
+			e.sendAs(emp, "-101", "next")
+			want(t, e.reply(), "omp#1 resumed=false")
 		})
 	}
+}
+
+// An owner's run cut off by its time limit continues as the same run; one
+// that never progresses gives up with one line at the cap.
+func TestOwnerTimeLimitContinuesUntilCap(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"omp"}, "omp")
+	e.stop()
+	stopOnce.Delete(e.st)
+	e.opt.Harness.RunTimeoutSeconds = 1
+	e.start()
+	e.send(owner, "c1", "HANGTERM")
+	// Each cutoff before ready waits out the harness's TermGrace.
+	var out core.Outbound
+	select {
+	case out = <-e.f.out:
+	case <-time.After(time.Duration(store.RestartLimit) * (harness.TermGrace + 5*time.Second)):
+		t.Fatal("no reply")
+	}
+	want(t, out, "Stopped after 5 tries without progress")
+	if strings.Contains(out.Text, "took too long") {
+		t.Fatal(out.Text)
+	}
+	if in := fakeharness.Inputs(e.state); len(in) != 5 {
+		t.Fatalf("attempts: %d", len(in))
+	}
+	e.send(owner, "c1", "next")
+	want(t, e.reply(), "omp#")
 }
 
 func TestPreReadyStopKeepsPriorCleanSession(t *testing.T) {

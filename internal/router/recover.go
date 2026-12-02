@@ -42,11 +42,13 @@ func guarded[T any](r *Router, site string, f func(T)) func(T) {
 const panicNotice = "⚠ Something went wrong in Heimdall while handling this chat. Any turn running here was stopped and not re-run; resend if still needed.\n— heimdall"
 
 // afterPanic restores the conversation loop after a recovered panic: the
-// running turn is stopped, recorded as failed and forgotten (its later
-// events are ignored), the message being routed is failed, the slot is
-// given back, and the chat is told once.
+// running turn is stopped and forgotten (its later events are ignored),
+// the message being routed is failed, the slot is given back, and the chat
+// is told once. An owner's durable run is claimed to continue, silently,
+// once its process exited (a counted cutoff); any other turn fails.
 func (c *conv) afterPanic(ctx context.Context) {
 	replyTo := ""
+	notice := true
 	if t := c.turn; t != nil && !t.detached {
 		c.turn = nil
 		t.abandoned = true
@@ -63,7 +65,21 @@ func (c *conv) afterPanic(ctx context.Context) {
 		}
 		c.r.warm.Invalidate(c.key, "") // never reuse a worker of the failed turn
 		replyTo = t.replyTo
-		if _, err := c.r.store.EndTurn(t.id, c.key, t.who, store.TurnEnd{State: store.TurnFailed, ItemState: store.InFailed, Detail: "internal error"}); err != nil {
+		var resume *store.ChatResume
+		if t.durable {
+			var err error
+			if resume, err = c.r.store.ClaimTurn(t.id); err != nil {
+				c.r.log.Printf("turn %d: not claimed to continue: %v", t.id, err)
+			}
+		}
+		if resume != nil {
+			notice = false
+			if run != nil {
+				c.exited = run.Exited()
+			}
+			c.queue = append([]item{{row: resume.Inputs[0], role: core.RoleOwner, resume: resume}}, c.queue...)
+			c.r.log.Printf("turn %d in %s: claimed to continue after a recovered panic", t.id, c.key)
+		} else if _, err := c.r.store.EndTurn(t.id, t.attempt, c.key, t.who, store.TurnEnd{State: store.TurnFailed, ItemState: store.InFailed, Detail: "internal error"}); err != nil {
 			c.r.log.Printf("turn %d: failed end not recorded: %v", t.id, err)
 		}
 		if t.job != nil {
@@ -77,9 +93,12 @@ func (c *conv) afterPanic(ctx context.Context) {
 			c.r.log.Printf("message %d: failure not recorded: %v", c.routing, err)
 		}
 		c.routing = 0
+		notice = true
 	}
 	c.releaseSlot()
-	c.r.enqueue(core.Outbound{Conv: c.key, ReplyTo: replyTo, Text: panicNotice})
+	if notice {
+		c.r.enqueue(core.Outbound{Conv: c.key, ReplyTo: replyTo, Text: panicNotice})
+	}
 }
 
 // stopTyping ends a turn's typing indicator, once.
@@ -90,17 +109,23 @@ func (c *conv) stopTyping(t *turn) {
 	}
 }
 
-// sendDone hands a turn's end to the loop, at most once per turn.
+// sendDone hands a turn attempt's end to the loop, at most once per attempt.
 func (c *conv) sendDone(ctx context.Context, ev doneEvent) {
-	if ev.t.doneSent.Swap(true) {
-		return
+	for {
+		sent := ev.t.doneSent.Load()
+		if sent >= int64(ev.attempt) {
+			return
+		}
+		if ev.t.doneSent.CompareAndSwap(sent, int64(ev.attempt)) {
+			break
+		}
 	}
 	c.send(ctx, ev)
 }
 
 // recoverTurn ends a turn whose runner panicked: its harness is stopped
 // and the turn fails, unless it already ended.
-func (c *conv) recoverTurn(ctx context.Context, t *turn) {
+func (c *conv) recoverTurn(ctx context.Context, t *turn, attempt int) {
 	p := recover()
 	if p == nil {
 		return
@@ -112,7 +137,7 @@ func (c *conv) recoverTurn(ctx context.Context, t *turn) {
 	if run != nil {
 		run.Cancel()
 	}
-	c.sendDone(ctx, doneEvent{t: t, res: harness.Result{Failure: "internal error"}, panicked: true})
+	c.sendDone(ctx, doneEvent{t: t, attempt: attempt, res: harness.Result{Failure: "internal error"}, panicked: true})
 }
 
 // sendSafely is i.Send with a panic reported as a transient failure: the

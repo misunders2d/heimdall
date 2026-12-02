@@ -19,7 +19,7 @@ func scheduledReceipt(t *testing.T, s *Store, id string, source core.Principal, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := s.EndTurn(turn, in.Conv, source.Key(), TurnEnd{State: TurnDone, ItemState: InDone, Harness: "claude", Session: "scheduled-private-session", Reply: &core.Outbound{TurnID: turn, Conv: target, Text: text}})
+	out, err := s.EndTurn(turn, 1, in.Conv, source.Key(), TurnEnd{State: TurnDone, ItemState: InDone, Harness: "claude", Session: "scheduled-private-session", Reply: &core.Outbound{TurnID: turn, Conv: target, Text: text}})
 	if err != nil {
 		t.Fatal(err)
 	}

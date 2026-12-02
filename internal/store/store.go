@@ -170,6 +170,19 @@ ALTER TABLE turns ADD COLUMN no_resume INTEGER NOT NULL DEFAULT 0;`,
 		rule TEXT NOT NULL, revision INTEGER NOT NULL,
 		changed INTEGER NOT NULL, PRIMARY KEY(chat, thread));`,
 	`ALTER TABLE slack_watches ADD COLUMN delay_seconds INTEGER NOT NULL DEFAULT 0;`,
+	// Durable owner runs: a turn is continued as the same run after a
+	// restart, crash or time limit. attempt fences every write of a stale
+	// attempt; attempt_at is when the current attempt began; shutdown marks a
+	// cutoff by Heimdall's own clean shutdown; in_doubt holds tool calls whose
+	// outcome is unknown (JSON); next_harness and failed_harnesses carry the
+	// engine choice across a restart. restart_count counts cutoffs in a row
+	// without progress.
+	`ALTER TABLE turns ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE turns ADD COLUMN attempt_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE turns ADD COLUMN shutdown INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE turns ADD COLUMN in_doubt TEXT NOT NULL DEFAULT '';
+ALTER TABLE turns ADD COLUMN next_harness TEXT NOT NULL DEFAULT '';
+ALTER TABLE turns ADD COLUMN failed_harnesses TEXT NOT NULL DEFAULT '';`,
 }
 
 // inExtra is the inbound extra column: what the interface added beyond the
@@ -397,17 +410,18 @@ func (s *Store) StartTurn(conv core.ConvKey, role core.Role, who, replyTo string
 	return id, tx.Commit()
 }
 
-// BindTurn records the harness taking a turn and marks its native session
-// in progress (not clean) until the turn ends. It runs before the harness
-// gets any input, when a cold launch acquires its native ID, and again
-// once the turn is ready.
-func (s *Store) BindTurn(turn int64, conv core.ConvKey, who, harness, session string) error {
+// BindTurn records the harness taking a turn's attempt and marks its native
+// session in progress (not clean) until the turn ends. It runs before the
+// harness gets any input, when a cold launch acquires its native ID, and
+// again once the turn is ready. ErrStaleAttempt: the attempt is no longer
+// current; nothing is written.
+func (s *Store) BindTurn(turn int64, attempt int, conv core.ConvKey, who, harness, session string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE turns SET harness=? WHERE id=?`, harness, turn); err != nil {
+	if err := one(tx.Exec(`UPDATE turns SET harness=? WHERE id=? AND attempt=? AND state=?`, harness, turn, attempt, TurnRunning)); err != nil {
 		return err
 	}
 	if err := saveSession(tx, conv, who, harness, session, false); err != nil {
@@ -416,16 +430,16 @@ func (s *Store) BindTurn(turn int64, conv core.ConvKey, who, harness, session st
 	return tx.Commit()
 }
 
-// UnbindTurn undoes BindTurn for a harness that failed before its turn
+// UnbindTurn undoes BindTurn for a harness that failed before its attempt
 // was ready, so nothing can have happened: the session gets back its
-// previous binding.
-func (s *Store) UnbindTurn(turn int64, conv core.ConvKey, who, harness, prevSession string, prevClean bool) error {
+// previous binding, and the turn its engine bound before (bound).
+func (s *Store) UnbindTurn(turn int64, attempt int, conv core.ConvKey, who, harness, prevSession string, prevClean bool, bound string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE turns SET harness='' WHERE id=? AND harness=?`, turn, harness); err != nil {
+	if err := one(tx.Exec(`UPDATE turns SET harness=? WHERE id=? AND harness=? AND attempt=? AND state=?`, bound, turn, harness, attempt, TurnRunning)); err != nil {
 		return err
 	}
 	if err := saveSession(tx, conv, who, harness, prevSession, prevClean); err != nil {
@@ -481,14 +495,23 @@ type TurnEnd struct {
 	Job        *JobChange      // activation of that draft, in this same transaction
 }
 
-// EndTurn settles a turn, its messages, its session binding and its reply
-// in one transaction.
-func (s *Store) EndTurn(turn int64, conv core.ConvKey, who string, e TurnEnd) (replyID int64, err error) {
+// EndTurn settles a turn's current attempt, its messages, its session
+// binding and its reply in one transaction. ErrStaleAttempt: the turn is no
+// longer running, or attempt is not its current one; nothing is written.
+func (s *Store) EndTurn(turn int64, attempt int, conv core.ConvKey, who string, e TurnEnd) (replyID int64, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
+	var current int
+	var state string
+	if err = tx.QueryRow(`SELECT state,attempt FROM turns WHERE id=?`, turn).Scan(&state, &current); err != nil {
+		return 0, err
+	}
+	if state != TurnRunning || current != attempt {
+		return 0, ErrStaleAttempt
+	}
 	if e.Run != nil {
 		var state string
 		var current bool
@@ -508,7 +531,7 @@ func (s *Store) EndTurn(turn int64, conv core.ConvKey, who string, e TurnEnd) (r
 			e.Run = &RunEnd{ID: e.Run.ID, Job: e.Run.Job, State: RunCancelled, Cause: "stopped by command"}
 		}
 	}
-	if _, err = tx.Exec(`UPDATE turns SET state=?,detail=?,ended_at=?,harness=CASE WHEN ? != '' THEN ? ELSE harness END WHERE id=? AND state=?`, e.State, e.Detail, now(), e.Harness, e.Harness, turn, TurnRunning); err != nil {
+	if err = one(tx.Exec(`UPDATE turns SET state=?,detail=?,ended_at=?,harness=CASE WHEN ? != '' THEN ? ELSE harness END WHERE id=? AND state=? AND attempt=?`, e.State, e.Detail, now(), e.Harness, e.Harness, turn, TurnRunning, attempt)); err != nil {
 		return 0, err
 	}
 	if _, err = tx.Exec(`UPDATE inbound SET state=? WHERE turn_id=? AND state IN (?,?)`, e.ItemState, turn, InRunning, InSteered); err != nil {
@@ -638,6 +661,10 @@ func (s *Store) AnswerCommand(item int64, conv core.ConvKey, e CommandEnd) error
 	}
 	if e.Forget != "" {
 		if err := forgetSessions(tx, conv, e.Forget); err != nil {
+			return err
+		}
+		// A reset also ends the caller's running work there: never continued.
+		if err := fenceCallerTurns(tx, conv, e.Forget); err != nil {
 			return err
 		}
 	}
@@ -876,6 +903,7 @@ type Interrupted struct {
 	ReplyTo   string
 	Messages  int
 	Cutoffs   int
+	Stopped   bool // a stop or reset fenced it: it already had its answer
 }
 
 // Recovered is what a restart cut off.
@@ -886,19 +914,29 @@ type Recovered struct {
 }
 
 // Recover runs once at startup, before any interface: every turn still
-// running was cut off by the restart. Eligible owner chat turns may be
-// claimed for native continuation by prepareChat; the rest are interrupted.
+// running was cut off by the restart, and is interrupted with turnNotice.
 // A message caught mid-hand-over to a running turn is marked
 // unconfirmed and steerNotice tells its sender. All in one transaction;
 // nothing is re-run. Replies caught mid-send go back to the queue.
-func (s *Store) Recover(turnNotice func(Interrupted) core.Outbound, steerNotice func(InboundRow) core.Outbound, prepareChat ...func(*ChatResume) (core.Outbound, bool)) (Recovered, error) {
+func (s *Store) Recover(turnNotice func(Interrupted) core.Outbound, steerNotice func(InboundRow) core.Outbound) (Recovered, error) {
+	return s.recover(turnNotice, steerNotice, false)
+}
+
+// RecoverRuns is Recover, except that running owner runs (live chat turns
+// and scheduled agent runs) are claimed to continue as the same turn
+// (Recovered.Chat): they stay running, silently.
+func (s *Store) RecoverRuns(turnNotice func(Interrupted) core.Outbound, steerNotice func(InboundRow) core.Outbound) (Recovered, error) {
+	return s.recover(turnNotice, steerNotice, true)
+}
+
+func (s *Store) recover(turnNotice func(Interrupted) core.Outbound, steerNotice func(InboundRow) core.Outbound, claim bool) (Recovered, error) {
 	var rec Recovered
 	tx, err := s.db.Begin()
 	if err != nil {
 		return rec, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT t.id,t.iface,t.chat,t.thread,t.role,t.principal,t.harness,t.reply_to,(SELECT count(*) FROM inbound i WHERE i.turn_id=t.id AND i.state IN (?,?)),t.restart_count FROM turns t WHERE t.state=? ORDER BY t.id`, InRunning, InSteered, TurnRunning)
+	rows, err := tx.Query(`SELECT t.id,t.iface,t.chat,t.thread,t.role,t.principal,t.harness,t.reply_to,(SELECT count(*) FROM inbound i WHERE i.turn_id=t.id AND i.state IN (?,?)),t.restart_count,t.no_resume FROM turns t WHERE t.state=? ORDER BY t.id`, InRunning, InSteered, TurnRunning)
 	if err != nil {
 		return rec, err
 	}
@@ -906,7 +944,7 @@ func (s *Store) Recover(turnNotice func(Interrupted) core.Outbound, steerNotice 
 	for rows.Next() {
 		var t Interrupted
 		var role string
-		if err := rows.Scan(&t.Turn, &t.Conv.Interface, &t.Conv.Chat, &t.Conv.Thread, &role, &t.Principal, &t.Harness, &t.ReplyTo, &t.Messages, &t.Cutoffs); err != nil {
+		if err := rows.Scan(&t.Turn, &t.Conv.Interface, &t.Conv.Chat, &t.Conv.Thread, &role, &t.Principal, &t.Harness, &t.ReplyTo, &t.Messages, &t.Cutoffs, &t.Stopped); err != nil {
 			rows.Close()
 			return rec, err
 		}
@@ -918,29 +956,26 @@ func (s *Store) Recover(turnNotice func(Interrupted) core.Outbound, steerNotice 
 		return rec, err
 	}
 	for _, t := range cut {
-		var notice core.Outbound
-		if len(prepareChat) != 0 {
-			resume, err := claimChat(tx, &t)
+		if claim {
+			resume, err := claimRun(tx, &t)
 			if err != nil {
 				return rec, err
 			}
 			if resume != nil {
-				var ready bool
-				notice, ready = prepareChat[0](resume)
-				if ready {
-					if _, err := enqueue(tx, notice); err != nil {
-						return rec, err
-					}
-					rec.Chat = append(rec.Chat, *resume)
-					continue
-				}
+				rec.Chat = append(rec.Chat, *resume)
+				continue
 			}
 		}
 		rec.Turns = append(rec.Turns, t)
-		if _, err := tx.Exec(`UPDATE turns SET state=?,detail=?,ended_at=? WHERE id=?`, TurnInterrupted, "Heimdall restarted during this turn; not re-run", now(), t.Turn); err != nil {
+		state, detail, item, itemDetail := TurnInterrupted, "Heimdall restarted during this turn; not re-run", InInterrupted, "turn interrupted by restart; not re-run"
+		if t.Stopped {
+			// The stop or reset was answered; the restart only ended it.
+			state, detail, item, itemDetail = TurnCancelled, "stopped by stop or reset; ended by restart", InCancelled, "stopped by stop or reset"
+		}
+		if _, err := tx.Exec(`UPDATE turns SET state=?,detail=?,ended_at=? WHERE id=?`, state, detail, now(), t.Turn); err != nil {
 			return rec, err
 		}
-		if _, err := tx.Exec(`UPDATE inbound SET state=?,detail=? WHERE turn_id=? AND state IN (?,?)`, InInterrupted, "turn interrupted by restart; not re-run", t.Turn, InRunning, InSteered); err != nil {
+		if _, err := tx.Exec(`UPDATE inbound SET state=?,detail=? WHERE turn_id=? AND state IN (?,?)`, item, itemDetail, t.Turn, InRunning, InSteered); err != nil {
 			return rec, err
 		}
 		if t.Harness != "" {
@@ -948,11 +983,9 @@ func (s *Store) Recover(turnNotice func(Interrupted) core.Outbound, steerNotice 
 				return rec, err
 			}
 		}
-		// A scheduled run's notice is the scheduler's (no notice here).
-		if notice.Conv.Interface == "" {
-			notice = turnNotice(t)
-		}
-		if notice.Conv.Interface != "" {
+		// A scheduled run's notice is the scheduler's (no notice here); a
+		// stopped run gets none.
+		if notice := turnNotice(t); notice.Conv.Interface != "" && !t.Stopped {
 			if _, err := enqueue(tx, notice); err != nil {
 				return rec, err
 			}

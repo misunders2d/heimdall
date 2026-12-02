@@ -124,7 +124,10 @@ type Router struct {
 
 	// endRetry and endAttempts bound how a turn's end is recorded again
 	// after a failed write (backoff doubling from endRetry).
-	endRetry    time.Duration
+	endRetry time.Duration
+	// contBackoff starts the wait before a durable run tries an engine
+	// again that just cut off without progress (doubling, at most 5 min).
+	contBackoff time.Duration
 	endAttempts int
 
 	// ifaceGrace is how long after its first start an interface's failure
@@ -155,7 +158,7 @@ func New(opt Options, st *store.Store, ifaces ...Interface) *Router {
 	if opt.MaxParallel > 1 {
 		general, reserved = opt.MaxParallel-1, make(chan struct{}, 1)
 	}
-	r := &Router{ifaceGrace: 30 * time.Second, ifaceBackoff: 2 * time.Second, endRetry: 250 * time.Millisecond, endAttempts: 5, accessRetry: time.Second, warm: harness.NewPool(opt.Harness), noticeRetry: time.Minute, noticeQueue: make(chan core.Inbound, 128), opt: opt, store: st, ifaces: map[string]Interface{}, sem: make(chan struct{}, general), reserved: reserved, log: opt.Log, convs: map[core.ConvKey]*conv{}, jobs: map[string]*turn{}, ready: make(chan struct{}), wakeOut: map[string]chan struct{}{}, runs: map[*harness.Run]struct{}{}}
+	r := &Router{ifaceGrace: 30 * time.Second, ifaceBackoff: 2 * time.Second, endRetry: 250 * time.Millisecond, endAttempts: 5, contBackoff: 10 * time.Second, accessRetry: time.Second, warm: harness.NewPool(opt.Harness), noticeRetry: time.Minute, noticeQueue: make(chan core.Inbound, 128), opt: opt, store: st, ifaces: map[string]Interface{}, sem: make(chan struct{}, general), reserved: reserved, log: opt.Log, convs: map[core.ConvKey]*conv{}, jobs: map[string]*turn{}, ready: make(chan struct{}), wakeOut: map[string]chan struct{}{}, runs: map[*harness.Run]struct{}{}}
 	if opt.Jobs != nil {
 		opt.Jobs.ResolveControl = r.schedulerCaller
 	}
@@ -188,11 +191,15 @@ func (r *Router) Run(parent context.Context) error {
 	r.runsMu.Lock()
 	r.procCtx = procCtx
 	r.runsMu.Unlock()
-	rec, err := r.store.Recover(interruptedNotice, unconfirmedNotice, r.prepareChatResume)
+	rec, err := r.store.RecoverRuns(interruptedNotice, unconfirmedNotice)
 	if err != nil {
 		return fmt.Errorf("recover: %w", err)
 	}
 	for _, t := range rec.Turns {
+		if t.Stopped {
+			r.log.Printf("turn %d in %s stopped before the restart (harness %q); ended, not reported", t.Turn, t.Conv, t.Harness)
+			continue
+		}
 		r.log.Printf("turn %d in %s interrupted by restart (harness %q); reported, not re-run", t.Turn, t.Conv, t.Harness)
 	}
 	for _, m := range rec.Unconfirmed {
@@ -217,9 +224,8 @@ func (r *Router) Run(parent context.Context) error {
 				resume.Inputs = append(resume.Inputs, row)
 			}
 		}
-		r.log.Printf("turn %d in %s: claimed %s chat recovery after cutoff %d", resume.Turn, resume.Conv, resume.Harness, resume.Cutoffs)
-		c := r.conversation(resume.Conv)
-		c.push(item{row: resume.Inputs[0], role: core.RoleOwner, harness: resume.Harness, resume: resume})
+		r.log.Printf("turn %d in %s: claimed to continue (attempt %d on %q, cutoffs without progress %d)", resume.Turn, resume.Conv, resume.Attempt, resume.Harness, resume.Cutoffs)
+		r.conversation(resume.Conv).push(item{row: resume.Inputs[0], role: core.RoleOwner, resume: resume})
 	}
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -256,7 +262,13 @@ func (r *Router) Run(parent context.Context) error {
 	}
 	cancel()
 	wg.Wait()
-	r.stopRuns(kill)
+	if r.stopRuns(kill) {
+		// Every harness process exited: the running turns were cut off by
+		// this clean shutdown, which does not count against them.
+		if err := r.store.MarkShutdown(); err != nil {
+			r.log.Printf("shutdown mark not recorded: %v", err)
+		}
+	}
 	return err
 }
 
@@ -293,7 +305,8 @@ func (r *Router) startRun(spec harness.Spec) (*harness.Run, error) {
 // 90 s stop timeout), then kills the groups of any left (kill) and waits
 // for those briefly. A process's group is killed once the process exited,
 // so helpers it started in its group do not outlive Heimdall either.
-func (r *Router) stopRuns(kill context.CancelFunc) {
+// It reports whether every process exited.
+func (r *Router) stopRuns(kill context.CancelFunc) bool {
 	r.runsMu.Lock()
 	r.stopping = true
 	r.runsMu.Unlock()
@@ -304,7 +317,7 @@ func (r *Router) stopRuns(kill context.CancelFunc) {
 	runs := slices.Collect(maps.Keys(r.runs))
 	r.runsMu.Unlock()
 	if len(runs) == 0 {
-		return
+		return true
 	}
 	r.log.Printf("shutdown: stopping %d harness process(es)", len(runs))
 	for _, run := range runs {
@@ -315,8 +328,10 @@ func (r *Router) stopRuns(kill context.CancelFunc) {
 		kill()
 		if left := waitExited(runs, 10*time.Second); left > 0 {
 			r.log.Printf("shutdown: %d harness process(es) did not exit", left)
+			return false
 		}
 	}
+	return true
 }
 
 // waitExited waits up to d for every run's process to exit and returns how
@@ -666,9 +681,24 @@ type turn struct {
 	startCtx      context.Context
 	startCancel   context.CancelFunc
 
-	abandoned     bool        // loop-owned: dropped after a recovered panic; its events are ignored
-	typingStopped bool        // loop-owned: typing was closed
-	doneSent      atomic.Bool // the runner handed over its end (sendDone)
+	abandoned     bool         // loop-owned: dropped after a recovered panic; its events are ignored
+	typingStopped bool         // loop-owned: typing was closed
+	doneSent      atomic.Int64 // the newest attempt whose runner handed over its end (sendDone)
+
+	// attempt is the turn's current attempt (loop-owned); the store fences
+	// every write by it, and events of an older attempt are ignored. A
+	// durable turn is an owner run that continues after a restart, crash,
+	// time limit or engine failure as this same turn (continue.go); cont
+	// describes the cut-off attempt the current one continues, failed the
+	// engines that failed in this run.
+	attempt    int
+	durable    bool
+	cont       *continuation
+	failed     []string
+	attemptAt  time.Time      // when the current attempt began (loop-owned)
+	toolsDone  int            // tool results the current attempt completed, as observed live (t.mu)
+	steerTexts []string       // accepted steers as handed over, for a continuation (loop-owned)
+	held       []core.Inbound // accepted steers of a durable turn: uploads released at settlement
 
 	interruption string // native process loss; separate from user stop/reset
 	detached     bool   // native continuation: no inbound batch or parallelism reservation
@@ -723,18 +753,22 @@ type turn struct {
 
 type readyEvent struct {
 	t       *turn
+	attempt int
 	harness string
 }
 
 type steerEvent struct {
 	t       *turn
+	attempt int
 	items   []item // one message, or the parts of one album
 	refs    []string
+	text    string // the steer as handed over
 	outcome harness.SteerOutcome
 }
 
 type doneEvent struct {
 	t        *turn
+	attempt  int
 	harness  string // "" when no harness became ready
 	res      harness.Result
 	notes    []string
@@ -743,6 +777,9 @@ type doneEvent struct {
 	refused  bool              // the caller's admission or role changed: refused before any harness
 	identity error             // a scheduled turn's creator check failed (scheduler.Admit): no harness ran
 	panicked bool              // the turn runner panicked: Heimdall's own failure
+	account  bool              // the turn's OS account refused it: no engine can run it
+	gaveUp   int               // a durable run stopped after this many cutoffs without progress
+	final    bool              // a durable run ends with this, never continued
 }
 
 func (c *conv) push(it item) {
@@ -819,24 +856,29 @@ func (c *conv) step(ctx context.Context) bool {
 				}
 			}
 		case readyEvent:
-			if ev.t.abandoned {
+			if ev.t.abandoned || ev.attempt != ev.t.attempt {
 				break
 			}
 			ev.t.harness, ev.t.ready = ev.harness, true
 			c.steerNext(ctx, ev.t)
 		case steerEvent:
-			if ev.t.abandoned {
+			if ev.t.abandoned || ev.attempt != ev.t.attempt {
 				break
 			}
 			c.steerDone(ctx, ev)
 		case doneEvent:
-			if ev.t.abandoned {
+			if ev.t.abandoned || ev.attempt != ev.t.attempt {
 				break
 			}
 			ev.t.done = &ev
 			if !ev.t.steering {
 				c.finish(ctx, ev.t)
 			}
+		case continuedEvent:
+			if ev.t.abandoned || c.turn != ev.t {
+				break
+			}
+			c.continued(ctx, ev)
 		}
 	case sem := <-c.slot:
 		c.waiting = false
@@ -1114,7 +1156,7 @@ func (c *conv) routeRow(row store.InboundRow, choice *command) bool {
 			c.generation[who]++
 		}
 		c.r.warm.Invalidate(c.key, "")
-		text := "This conversation now uses " + cmd.Harness + " (no fallback) until !use default."
+		text := "This conversation now starts with " + cmd.Harness + " until !use default."
 		if cmd.Harness == "" {
 			text = "This conversation is back to the default order: " + strings.Join(c.r.opt.Order, " → ") + "."
 		}
@@ -1174,7 +1216,10 @@ func (c *conv) stop(role core.Role, who string) string {
 	// Cancel the pending person request BEFORE stopping a background worker:
 	// process exit must not release a gate into a new, already-stopped launch.
 	if authorized {
-		c.cancelTurn(t)
+		if err := c.cancelTurn(t); err != nil {
+			c.r.log.Printf("turn %d: stop not recorded: %v", t.id, err)
+			return "⚠ Stop could not be recorded; try again."
+		}
 	}
 	backgrounds := c.cancelNative(c.r.ctx, who, role == core.RoleOwner, true)
 	if active && !authorized {
@@ -1200,14 +1245,19 @@ func (c *conv) stop(role core.Role, who string) string {
 	return text
 }
 
-func (c *conv) cancelTurn(t *turn) {
-	if !t.stopped.CompareAndSwap(false, true) {
-		return
+// cancelTurn stops t. The stop is committed first, so the run is never
+// continued after it (by a restart included); if that fails nothing stops.
+func (c *conv) cancelTurn(t *turn) error {
+	if t.stopped.Load() {
+		return nil
 	}
-	if len(t.batch) > 0 && liveOwnerChat(t, t.batch[0].row) {
+	if t.id != 0 {
 		if err := c.r.store.FenceChatResume(t.id); err != nil {
-			c.r.log.Printf("turn %d: could not record stop for recovery: %v", t.id, err)
+			return err
 		}
+	}
+	if !t.stopped.CompareAndSwap(false, true) {
+		return nil
 	}
 	if t.startCancel != nil {
 		t.startCancel()
@@ -1219,6 +1269,7 @@ func (c *conv) cancelTurn(t *turn) {
 	if run != nil {
 		run.Cancel()
 	}
+	return nil
 }
 
 // cancelQueued drops queued messages that have not reached a harness: the
@@ -1232,7 +1283,7 @@ func (c *conv) cancelQueued(role core.Role, who, why string) int {
 			if role == core.RoleOwner || it.row.From.Key() == who {
 				var err error
 				if it.resume != nil {
-					_, err = c.r.store.EndTurn(it.resume.Turn, c.key, it.resume.Principal, store.TurnEnd{State: store.TurnCancelled, ItemState: store.InCancelled, Detail: why})
+					_, err = c.r.store.EndTurn(it.resume.Turn, it.resume.Attempt, c.key, it.resume.Principal, store.TurnEnd{State: store.TurnCancelled, ItemState: store.InCancelled, Detail: why})
 				} else {
 					err = c.r.store.SetInbound(it.row.ID, store.InCancelled, why)
 				}
@@ -1279,8 +1330,9 @@ func albumItems(a *album) []item {
 // touched; the caller's own running turn is stopped and its session is not
 // kept either. Native session files are left in place.
 func (c *conv) reset(who string) string {
+	// The store fenced the caller's running turns with the reply.
 	if c.turn != nil && c.turn.who == who {
-		c.cancelTurn(c.turn)
+		_ = c.cancelTurn(c.turn)
 	}
 	c.cancelNative(c.r.ctx, who, false, true)
 	if c.generation == nil {
@@ -1292,7 +1344,7 @@ func (c *conv) reset(who string) string {
 	if t := c.turn; t != nil && t.who == who {
 		t.reset = true
 		if t.done == nil {
-			c.cancelTurn(t)
+			_ = c.cancelTurn(t)
 			text = "Stopping your running turn. " + text
 		}
 	}
@@ -1435,7 +1487,30 @@ func (c *conv) start(ctx context.Context) {
 	first := c.queue[0]
 	n := 1
 	var job *scheduler.Turn
-	if first.row.Run != nil {
+	if first.resume != nil && first.row.Run != nil {
+		// A claimed scheduled run continues if its job still may: refused,
+		// its turn, message and run settle together.
+		var end *store.TurnEnd
+		if c.r.opt.Jobs != nil {
+			job, end = c.r.opt.Jobs.Resume(first.row)
+		} else {
+			end = &store.TurnEnd{State: store.TurnCancelled, ItemState: store.InCancelled, Detail: "scheduler disabled"}
+		}
+		if end != nil {
+			if _, err := c.r.store.EndTurn(first.resume.Turn, first.resume.Attempt, c.key, first.resume.Principal, *end); err != nil {
+				c.r.log.Printf("turn %d: refused continuation not recorded: %v", first.resume.Turn, err)
+			}
+			c.queue = c.queue[1:]
+			c.r.release(first.row.Inbound)
+			c.releaseSlot()
+			if c.r.opt.Jobs != nil {
+				c.r.opt.Jobs.Wake()
+			}
+			return
+		}
+		first.job = job.Name
+		c.queue[0] = first
+	} else if first.row.Run != nil {
 		// A scheduled run is a turn of its own, if it may still start.
 		ok := false
 		if c.r.opt.Jobs != nil {
@@ -1508,7 +1583,11 @@ func (c *conv) start(ctx context.Context) {
 	}
 	c.generation[who] = c.generation[who]
 	startCtx, startCancel := context.WithCancel(ctx)
-	t := &turn{startCtx: startCtx, startCancel: startCancel, generation: c.generation[who], id: id, resume: first.resume, role: first.role, from: first.row.From, who: who, private: first.row.Private, replyTo: first.row.MsgID, started: time.Now(), batch: batch, job: job, review: review}
+	t := &turn{startCtx: startCtx, startCancel: startCancel, generation: c.generation[who], id: id, attempt: 1, resume: first.resume, role: first.role, from: first.row.From, who: who, private: first.row.Private, replyTo: first.row.MsgID, started: time.Now(), batch: batch, job: job, review: review}
+	t.durable = durableRun(first, job, review)
+	if first.resume != nil {
+		t.attempt, t.started, t.failed = first.resume.Attempt, first.resume.Started, first.resume.Failed
+	}
 	// Scheduled sessions stay in sched:<job>, while their routing preference
 	// comes from the creator-bound source conversation at actual turn start.
 	route := c.key
@@ -1547,7 +1626,19 @@ func (c *conv) start(ctx context.Context) {
 	}
 	c.r.log.Printf("turn %d in %s: %d message(s), role %s, candidates %s", id, c.key, len(batch), t.role, strings.Join(t.candidates, ","))
 	c.startTyping(ctx, t)
-	go c.runTurn(ctx, t, batch)
+	if r := first.resume; r != nil {
+		// Continued after a restart: the cut-off attempt's engine first
+		// (or the one already chosen before the cutoff).
+		first := r.Next
+		if first == "" || slices.Contains(r.Failed, first) {
+			first = r.Harness
+		}
+		cont := &continuation{why: "restart", prev: r.Harness, session: r.Session, attemptAt: r.AttemptAt, inputs: r.Inputs}
+		cands, failed := c.engines(t, first, r.Failed)
+		go c.prepare(ctx, t, t.attempt, cont, nil, cands, failed)
+		return
+	}
+	go c.runTurn(ctx, t, batch, t.attempt)
 }
 
 // prompt is a turn's input: the interface's prompt note, then each message
@@ -1644,8 +1735,8 @@ func (c *conv) send(ctx context.Context, ev any) {
 // runTurn tries the candidates in order. A candidate that fails before its
 // turn is ready did nothing, so the next one may take over; once a harness
 // is ready the turn is committed to it.
-func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
-	defer c.recoverTurn(ctx, t)
+func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) {
+	defer c.recoverTurn(ctx, t, attempt)
 	c.observe(ctx, t, "start", harness.Progress{})
 	var notes []string
 	// gated holds employee-gate skips. They only reach the reply when no
@@ -1662,6 +1753,11 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 		actor, installation = batch[0].row.OAuthActor, batch[0].row.OAuthInstallation
 	}
 	var identity error
+	accountRefused := false // the turn's OS account refused it: no engine can run it
+	bound := ""             // the turn's engine before this attempt bound one
+	if t.cont != nil {
+		bound = t.cont.prev
+	}
 	if t.resume != nil && from.Platform == core.PlatformSlack {
 		verifier, ok := c.r.ifaces[c.key.Interface].(interface {
 			Reverify(context.Context, core.Principal) (scheduler.Verified, bool, error)
@@ -1738,6 +1834,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 		var account *harness.AccountError
 		if errors.As(err, &account) {
 			notes = append(notes, err.Error())
+			accountRefused = true
 			break // every harness would fail the same way
 		}
 		if err != nil {
@@ -1754,14 +1851,10 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 			t.mu.Lock()
 			t.launch = launch
 			t.mu.Unlock()
-			if t.resume != nil {
-				prompt = recoveryInput(t)
+			if t.cont != nil {
+				prompt = "continuation" // built per candidate below
 				if p, ok := c.r.ifaces[c.key.Interface].(Prompter); ok {
 					t.instructions = strings.TrimSpace(p.PromptNote())
-				}
-				t.nativeText, t.nativeContext = prompt, c.outboxNote(t)
-				if t.nativeContext != "" {
-					prompt += "\n\n" + t.nativeContext
 				}
 			} else if t.firstPrompt != "" {
 				prompt, images = t.firstPrompt, t.firstImages
@@ -1792,15 +1885,14 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 				liveID, liveWorker = c.r.warm.NativeSession(c.key, t.who, h)
 			}
 		}
+		resumed := false
 		switch {
 		case err != nil:
 			notes = append(notes, h+": session lookup failed: "+err.Error())
 			continue
-		case t.resume != nil:
-			if t.resume.Session != prev {
-				continue
-			}
-			sess = harness.Session{ID: prev, Resume: true, RecoveryPath: t.resume.Record}
+		case t.cont != nil && h == t.cont.prev && t.cont.session != "" && t.cont.session == prev && t.cont.record.Path != "":
+			// The same engine reopens the cut-off attempt's own session.
+			sess, resumed = harness.Session{ID: prev, Resume: true, RecoveryPath: t.cont.record.Path}, true
 		case t.job != nil && t.job.Def.Session != "job", t.review != nil:
 			sess.ID = harness.NewSessionID(h)
 		case prev != "" && (clean || liveID == prev):
@@ -1813,12 +1905,18 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 			}
 		}
 		var sessionNote, ownerInputs string
-		if t.resume == nil {
+		if t.cont == nil {
 			sessionNote = c.sessionPointer(t, h, sess, launch, batch[0].row.MCPControl)
 			ownerInputs = c.ownerRequestContext(t, h, sess, prev, clean, batch[0].row.Inbound)
+		} else {
+			// The whole continuation is the native input: every engine reads
+			// it. The caller's frame is its turn context, as on a first
+			// attempt: Claude's input hook requires context with every prompt.
+			prompt, images = c.contPrompt(t, resumed)
+			t.nativeText, t.nativeContext = prompt, frameContext(batch[0])
 		}
 		// Mark the native binding in progress before handing it input.
-		if err := c.r.store.BindTurn(t.id, c.key, t.who, h, sess.ID); err != nil {
+		if err := c.r.store.BindTurn(t.id, attempt, c.key, t.who, h, sess.ID); err != nil {
 			notes = append(notes, "turn not recordable, so it did not run: "+err.Error())
 			break
 		}
@@ -1831,9 +1929,13 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 			// provider connection before any tool may move to the next engine.
 			_, observed := c.r.ifaces[c.key.Interface].(TurnObserver)
 			progress = func(p harness.Progress) {
-				if p.Tool != "" && !p.Completed {
+				if p.Tool != "" {
 					t.mu.Lock()
-					t.toolStarted = true
+					if !p.Completed {
+						t.toolStarted = true
+					} else if !p.Error {
+						t.toolsDone++
+					}
 					t.mu.Unlock()
 				}
 				if observed {
@@ -1852,6 +1954,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 					}
 					if p.Completed && !p.Error && p.SignIn == "" {
 						t.tools = append(t.tools, p.Tool)
+						t.toolsDone++
 					}
 					if p.Completed && p.Error {
 						if len(t.toolErrors) < 2 {
@@ -1906,6 +2009,12 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 		if t.fallbackNote != "" {
 			note = strings.TrimSpace(note + "\n\n" + t.fallbackNote)
 		}
+		if t.role == core.RoleOwner && t.review == nil && !t.detached && !batch[0].row.MCPControl {
+			// Every owner turn knows what else runs, on every engine.
+			if live := c.liveWork(t); live != "" {
+				note = strings.TrimSpace(note + "\n\n" + c.r.scrub(live))
+			}
+		}
 		// Pi reads notes in the message itself.
 		switch {
 		case note == "":
@@ -1938,16 +2047,15 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 		}
 		progress, notify = guarded(c.r, "harness progress", progress), guarded(c.r, "harness notice", notify)
 		spec := harness.Spec{SchedulerControl: t.job == nil && !batch[0].row.MCPControl && batch[0].row.Origin == core.OriginLive || t.job != nil && t.role == core.RoleOwner, StartContext: t.startCtx, LiveWorkerOnly: liveWorker, MCPNotify: notify, Google: c.r.opt.Google, MCP: c.r.opt.MCP, OwnerSlack: c.r.opt.OwnerSlack, Harness: h, Prompt: nativePrompt, Instructions: instructions, Context: turnContext, Images: images, Session: sess, Launch: launch, Caller: caller, Log: logf, Progress: progress}
-		spec.RecordClaudeTools = h == "claude" && ownerLive(batch[0])
-		if liveOwnerChat(t, batch[0].row) && (h == "codex" || h == "omp" || h == "claude") {
+		spec.RecordClaudeTools = h == "claude" && (ownerLive(batch[0]) || t.durable)
+		if (liveOwnerChat(t, batch[0].row) || t.durable) && (h == "codex" || h == "omp" || h == "claude" || h == "pi") {
+			// The native ID is recorded, fenced by this attempt, before the
+			// engine gets any input: a cutoff can always find its record.
 			spec.SessionOpened = func(id string) error {
 				if id == sess.ID {
 					return nil
 				}
-				if t.resume != nil {
-					return errors.New("recovery cannot switch native sessions")
-				}
-				return c.r.store.BindTurn(t.id, c.key, t.who, h, id)
+				return c.r.store.BindTurn(t.id, attempt, c.key, t.who, h, id)
 			}
 		}
 		if t.review != nil {
@@ -2019,37 +2127,18 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 			// scheduler re-verifies the run, creator and owner per call.
 			spec.ScheduledJob, spec.ScheduledRun = t.job.Job, t.job.Run
 			spec.OneShot, spec.Timeout = true, t.job.Timeout
-			if t.job.Def.RerunOnTimeout {
-				// All candidates share this execution's limit. A rerun additionally
-				// shares the slot's absolute recovery deadline.
-				deadline := t.started.Add(t.job.Timeout)
-				if t.job.Replayed {
-					limit, _ := time.ParseDuration(t.job.Def.Timeout)
-					if recovery := t.job.Due.Add(2 * limit); recovery.Before(deadline) {
-						deadline = recovery
-					}
-				}
-				remaining := time.Until(deadline)
-				if remaining <= 0 {
-					c.sendDone(ctx, doneEvent{t: t, harness: h, res: harness.Result{Cancelled: true, Cause: harness.CauseTimeout}, notes: notes})
-					return
-				}
-				spec.Timeout = min(spec.Timeout, remaining)
-			}
 		}
 		if t.review != nil && t.review.SlackWork != nil {
 			live, err := c.r.store.SlackWatch(target.Chat, target.Thread)
 			if err != nil || !live.Matches(t.review.SlackWork.Watch.Ref()) {
 				refused = true
-				c.unbind(t, h, prev, clean)
+				c.unbind(t, attempt, h, prev, clean, bound)
 				break
 			}
 		}
 		run, err := c.startCandidate(ctx, t, spec)
 		if err != nil {
-			if t.resume == nil {
-				c.unbind(t, h, prev, clean)
-			}
+			c.unbind(t, attempt, h, prev, clean, bound)
 			if t.stopped.Load() || t.startCtx != nil && t.startCtx.Err() != nil {
 				break
 			}
@@ -2068,7 +2157,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 		}
 		select {
 		case <-run.Ready():
-			c.commit(ctx, t, h, run, notes)
+			c.commit(ctx, t, h, run, notes, attempt)
 			return
 		default:
 		}
@@ -2083,12 +2172,12 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 			// It answered, or asked for an approval, without signalling
 			// ready first: it took the turn, so side effects were possible
 			// and no other harness may run it.
-			c.commit(ctx, t, h, run, notes)
+			c.commit(ctx, t, h, run, notes, attempt)
 			return
 		}
 		<-run.Exited()
-		if !res.Cause.Limited() && t.resume == nil {
-			c.unbind(t, h, prev, clean)
+		if !res.Cause.Limited() {
+			c.unbind(t, attempt, h, prev, clean, bound)
 		}
 		if res.Cancelled && !res.Cause.Limited() {
 			break
@@ -2096,7 +2185,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 		if res.Cancelled {
 			// Preserve a pre-ready limit result. It must not become a generic
 			// startup failure (or a scheduler startup retry).
-			c.sendDone(ctx, doneEvent{t: t, harness: h, res: res, notes: notes})
+			c.sendDone(ctx, doneEvent{t: t, attempt: attempt, harness: h, res: res, notes: notes})
 			return
 		}
 		why := res.Failure
@@ -2106,25 +2195,25 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 		notes = append(notes, h+" failed before starting: "+why)
 	}
 	notes = append(gated, notes...)
-	c.sendDone(ctx, doneEvent{t: t, res: harness.Result{Cancelled: ctx.Err() != nil || t.stopped.Load()}, notes: notes, refused: refused, identity: identity})
+	c.sendDone(ctx, doneEvent{t: t, attempt: attempt, res: harness.Result{Cancelled: ctx.Err() != nil || t.stopped.Load()}, notes: notes, refused: refused, account: accountRefused, identity: identity})
 }
 
-// commit ends the turn with harness h's outcome: h took the turn, so no
-// other harness runs it.
-func (c *conv) commit(ctx context.Context, t *turn, h string, run *harness.Run, notes []string) {
+// commit ends the turn's attempt with harness h's outcome: h took the
+// attempt, so no other harness runs it.
+func (c *conv) commit(ctx context.Context, t *turn, h string, run *harness.Run, notes []string, attempt int) {
 	if t.job != nil {
-		// Past the side-effect boundary: a restart now never re-runs it.
-		if err := c.r.store.TurnReady(t.id); err != nil {
+		// Past the side-effect boundary.
+		if err := c.r.store.TurnReady(t.id, attempt); err != nil {
 			c.r.log.Printf("turn %d: ready not recorded: %v", t.id, err)
 		}
 	}
 	c.observe(ctx, t, "progress", harness.Progress{Phase: "running"})
-	if err := c.r.store.BindTurn(t.id, c.key, t.who, h, run.SessionID()); err != nil {
+	if err := c.r.store.BindTurn(t.id, attempt, c.key, t.who, h, run.SessionID()); err != nil {
 		// The session is already recorded as in progress.
 		c.r.log.Printf("turn %d: native session ID not recorded: %v", t.id, err)
 	}
-	c.send(ctx, readyEvent{t: t, harness: h})
-	done := doneEvent{t: t, harness: h, res: run.Result(), notes: notes}
+	c.send(ctx, readyEvent{t: t, attempt: attempt, harness: h})
+	done := doneEvent{t: t, attempt: attempt, harness: h, res: run.Result(), notes: notes}
 	if r := done.res; r.Failure == "" && r.NeedsHuman == "" && !r.Cancelled {
 		done.files, done.skipped = c.collect(t)
 	}
@@ -2148,11 +2237,12 @@ func (c *conv) sessionPointer(t *turn, h string, sess harness.Session, launch ha
 	return sessionNote
 }
 
-// unbind restores h's session binding after h failed before its turn was
-// ready. If that cannot be recorded the session stays not resumable, which
-// only costs a fresh session.
-func (c *conv) unbind(t *turn, h, prev string, clean bool) {
-	if err := c.r.store.UnbindTurn(t.id, c.key, t.who, h, prev, clean); err != nil {
+// unbind restores h's session binding after h failed before its attempt was
+// ready, and the turn's engine to the one bound before (bound). If that
+// cannot be recorded the session stays not resumable, which only costs a
+// fresh session.
+func (c *conv) unbind(t *turn, attempt int, h, prev string, clean bool, bound string) {
+	if err := c.r.store.UnbindTurn(t.id, attempt, c.key, t.who, h, prev, clean, bound); err != nil {
 		c.r.log.Printf("turn %d: %s session binding not restored: %v", t.id, h, err)
 	}
 }
@@ -2187,20 +2277,22 @@ func (c *conv) steerNext(ctx context.Context, t *turn) {
 	t.mu.Lock()
 	run := t.run
 	t.mu.Unlock()
+	attempt := t.attempt
 	go func() {
 		var refs []string
 		defer func() {
 			if p := recover(); p != nil {
 				// Whether the harness got it is unknown: never replayed.
 				c.r.log.Printf("recovered panic (%T) in turn %d steer", p, t.id)
-				c.send(ctx, steerEvent{t: t, items: items, refs: refs, outcome: harness.SteerUnknown})
+				c.send(ctx, steerEvent{t: t, attempt: attempt, items: items, refs: refs, outcome: harness.SteerUnknown})
 			}
 		}()
-		var parts, contextParts []string
+		var parts, contextParts, framed []string
 		var images []harness.Image
 		refs = c.react(t, items)
 		for _, it := range items {
 			blocks, ims := c.files(t, it)
+			framed = append(framed, frame(it, blocks))
 			if t.harness == "codex" || t.harness == "claude" || t.harness == "pi" {
 				parts = append(parts, humanText(it, blocks))
 				contextParts = append(contextParts, frameContext(it))
@@ -2213,7 +2305,7 @@ func (c *conv) steerNext(ctx context.Context, t *turn) {
 			images = images[:maxImages]
 		}
 		outcome := run.SteerContext(ctx, fmt.Sprintf("heimdall-%d", items[0].row.ID), strings.Join(parts, "\n\n"), images, strings.Join(contextParts, "\n\n"))
-		c.send(ctx, steerEvent{t: t, items: items, refs: refs, outcome: outcome})
+		c.send(ctx, steerEvent{t: t, attempt: attempt, items: items, refs: refs, outcome: outcome, text: strings.Join(framed, "\n\n")})
 	}()
 }
 
@@ -2224,11 +2316,20 @@ func (c *conv) steerDone(ctx context.Context, ev steerEvent) {
 	case harness.SteerAccepted:
 		c.observe(ctx, t, "steer", harness.Progress{})
 		t.steered += messages(ev.items)
+		if t.durable {
+			// A later attempt is handed every accepted steer again, with its
+			// files: they are kept until the run settles.
+			t.steerTexts = append(t.steerTexts, ev.text)
+		}
 		for _, it := range ev.items {
 			if err := c.r.store.Steered(t.id, it.row.ID); err != nil {
 				c.r.log.Printf("message %d: steer not recorded: %v", it.row.ID, err)
 			}
-			c.r.release(it.row.Inbound)
+			if t.durable {
+				t.held = append(t.held, it.row.Inbound)
+			} else {
+				c.r.release(it.row.Inbound)
+			}
 		}
 		if t.done == nil {
 			c.typedOnce(ctx)
@@ -2293,6 +2394,10 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		// A terminal event during shutdown leaves the turn running for recovery.
 		return
 	}
+	if why, ok := c.continuable(t, d); ok {
+		c.continueRun(ctx, t, d, why)
+		return
+	}
 	if next, line, note := c.fallback(t, d); next != "" {
 		c.fallBack(ctx, t, d, next, line, note)
 		return
@@ -2332,20 +2437,11 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 			res.Answers = answers
 		}
 	}
-	if t.resume != nil && d.harness == "" && !t.stopped.Load() && !d.panicked {
-		c.settle(ctx, t, store.TurnEnd{State: store.TurnInterrupted, ItemState: store.InInterrupted, Detail: "native recovery could not start"})
-		return
-	}
 	if t.review != nil {
 		c.settle(ctx, t, c.reviewEnd(t, d, res))
 		return
 	}
 	if t.job != nil {
-		// A timeout rerun may be dispatched as soon as EndTurn commits. Reap
-		// the old native process before making that durable transition.
-		if run != nil && res.Cause.Limited() {
-			<-run.Exited()
-		}
 		c.settle(ctx, t, c.jobEnd(t, d, res))
 		return
 	}
@@ -2377,11 +2473,20 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 	// Harness answers carry no signature (!which tells); only Heimdall's
 	// own notice is signed. Notes stay as a plain footer.
 	notes := d.notes
+	if t.durable && d.harness != "" {
+		// An owner run that got an answer is silent about engines that
+		// could not start: the service log only, metadata (no native text).
+		for _, n := range notes {
+			head, _, _ := strings.Cut(n, ":")
+			c.r.log.Printf("turn %d: %s (detail withheld)", t.id, head)
+		}
+		notes = nil
+	}
 	if res.Warning != "" {
 		notes = append(notes, res.Warning)
 	}
-	if res.Refusal != "" && res.NeedsHuman == "" {
-		notes = append(notes, refusalNote(t, res))
+	if res.Refusal != "" && res.NeedsHuman == "" && d.gaveUp == 0 {
+		notes = append(notes, refusalNote(t, d.harness, res))
 	}
 	for _, s := range d.skipped {
 		notes = append(notes, "file not sent: "+s)
@@ -2402,6 +2507,10 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 	e := store.TurnEnd{Harness: d.harness, Session: res.SessionID, Forget: t.reset}
 	var text string
 	switch {
+	case d.gaveUp > 0:
+		// The one line a durable run gets: it gave up.
+		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, res.Failure
+		text, footer = fmt.Sprintf("⚠ Stopped after %d tries without progress; nothing more will run for this request.\n— heimdall", d.gaveUp), ""
 	case res.Cancelled && t.stopped.Load():
 		e.State, e.ItemState, e.Detail = store.TurnCancelled, store.InCancelled, "stopped by stop or reset"
 		if t.interruption != "" {
@@ -2419,7 +2528,7 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		text = "⚠ No harness could take this turn."
 	case res.NeedsHuman != "" && res.Refusal != "":
 		e.State, e.ItemState, e.Detail = store.TurnNeedsHuman, store.InNeedsHuman, res.NeedsHuman
-		text = "⚠ " + refusalNote(t, res) + "."
+		text = "⚠ " + refusalNote(t, d.harness, res) + "."
 	case res.NeedsHuman != "":
 		e.State, e.ItemState, e.Detail = store.TurnNeedsHuman, store.InNeedsHuman, res.NeedsHuman
 		text = "⚠ " + d.harness + " needs a native approval or input that this turn cannot collect. Nothing was approved.\n" + res.NeedsHuman
@@ -2499,6 +2608,10 @@ func (c *conv) settle(ctx context.Context, t *turn, e store.TurnEnd) {
 			c.r.release(it.row.Inbound)
 		}
 	}
+	for _, in := range t.held {
+		c.r.release(in)
+	}
+	t.held = nil
 	if !(e.State == store.TurnCancelled && t.stopped.Load()) {
 		c.observe(ctx, t, e.State, harness.Progress{})
 	}
@@ -2535,28 +2648,34 @@ func (c *conv) settle(ctx context.Context, t *turn, e store.TurnEnd) {
 // reply text is sent once straight to its chat (best effort, outside the
 // outbox) and the turn is left running for restart recovery to report.
 func (c *conv) endTurn(ctx context.Context, t *turn, e store.TurnEnd) {
-	_, err := c.r.store.EndTurn(t.id, c.key, t.who, e)
-	for attempt := 0; err != nil && attempt < c.r.endAttempts && ctx.Err() == nil; attempt++ {
+	_, err := c.r.store.EndTurn(t.id, t.attempt, c.key, t.who, e)
+	for try := 0; err != nil && !errors.Is(err, store.ErrStaleAttempt) && try < c.r.endAttempts && ctx.Err() == nil; try++ {
 		c.r.log.Printf("turn %d: end not recorded, retrying: %v", t.id, err)
-		sleep(ctx, c.r.endRetry<<attempt)
-		running, rerr := c.r.store.TurnIsRunning(t.id)
+		sleep(ctx, c.r.endRetry<<try)
+		running, rerr := c.r.store.TurnIsRunning(t.id, t.attempt)
 		switch {
 		case rerr != nil:
 			err = rerr
 		case !running:
 			return // the earlier write was recorded after all
 		default:
-			_, err = c.r.store.EndTurn(t.id, c.key, t.who, e)
+			_, err = c.r.store.EndTurn(t.id, t.attempt, c.key, t.who, e)
 		}
 	}
 	if err == nil {
 		return
 	}
 	c.r.log.Printf("turn %d: end not recorded: %v", t.id, err)
+	if errors.Is(err, store.ErrStaleAttempt) {
+		return // ended, or another attempt owns the turn: nothing of this one is sent
+	}
 	if ctx.Err() != nil || e.Reply == nil || strings.TrimSpace(e.Reply.Text) == "" {
 		return
 	}
-	if running, rerr := c.r.store.TurnIsRunning(t.id); rerr != nil || !running {
+	if t.durable {
+		return // restart recovery continues it; its reply goes through the outbox
+	}
+	if running, rerr := c.r.store.TurnIsRunning(t.id, t.attempt); rerr != nil || !running {
 		return // unknown, or recorded: the outbox has (or may have) the reply
 	}
 	i := c.r.ifaces[e.Reply.Conv.Interface]
@@ -2587,7 +2706,11 @@ func (c *conv) jobEnd(t *turn, d *doneEvent, res harness.Result) store.TurnEnd {
 	// Structured checkpoint state is persisted too; apply the same existing
 	// secret/callback redaction before the scheduler parses any result fields.
 	res.Answer = c.r.scrub(stripHarnessTag(res.Answer, d.harness))
-	e := c.r.opt.Jobs.End(scheduler.Outcome{Turn: t.job, TurnID: t.id, Harness: d.harness, Result: res, Stopped: t.stopped.Load(), Refused: d.refused, Identity: d.identity, Notes: d.notes, Files: files, Tools: tools, ToolErrors: toolErrors, SignIn: signIn})
+	out := scheduler.Outcome{Turn: t.job, TurnID: t.id, Harness: d.harness, Result: res, Stopped: t.stopped.Load(), Refused: d.refused, Identity: d.identity, Notes: d.notes, Files: files, Tools: tools, ToolErrors: toolErrors, SignIn: signIn}
+	if d.gaveUp > 0 {
+		out.GaveUp = res.Failure
+	}
+	e := c.r.opt.Jobs.End(out)
 	e.Harness, e.Session, e.Clean = d.harness, res.SessionID, e.State == store.TurnDone && !res.Unclean
 	if e.Reply != nil {
 		e.Reply.Text = c.r.scrub(e.Reply.Text)
@@ -2679,9 +2802,6 @@ func unconfirmedNotice(m store.InboundRow) core.Outbound {
 }
 
 func interruptedNotice(t store.Interrupted) core.Outbound {
-	if t.Cutoffs >= store.ChatRestartLimit {
-		return core.Outbound{Conv: t.Conv, ReplyTo: t.ReplyTo, Text: fmt.Sprintf("⚠ Heimdall stopped recovery after %d interruptions. Check what already took effect before continuing.\n— heimdall", t.Cutoffs)}
-	}
 	if t.Conv.IsSched() {
 		return core.Outbound{} // the scheduler tells the job's creator (Jobs.Recover)
 	}

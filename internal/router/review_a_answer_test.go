@@ -51,14 +51,28 @@ func TestAnswerSurvivesFailedEndWrite(t *testing.T) {
 	want(t, e.reply(), "omp#2 resumed=true")
 }
 
-// When the end cannot be recorded at all, the answer is still sent once,
-// straight to the chat; the turn is left for restart recovery.
+// When an employee's turn end cannot be recorded at all, the answer is
+// still sent once, straight to the chat; the turn is left for restart
+// recovery.
 func TestAnswerSentDirectlyWhenEndCannotBeRecorded(t *testing.T) {
 	e, db := answerEnv(t, 2)
 	exec(t, db, noTurnEnd)
-	e.send(owner, "c1", "hello")
+	e.send(employee, "c1", "hello")
 	want(t, e.reply(), "omp#1", `last="hello"`)
 	e.noReply(500 * time.Millisecond)
+	var state string
+	if err := db.QueryRow(`SELECT state FROM turns ORDER BY id DESC LIMIT 1`).Scan(&state); err != nil || state != "running" {
+		t.Fatalf("turn state %q (%v), want running for restart recovery", state, err)
+	}
+}
+
+// An owner's run is never sent around the outbox: it stays running, and
+// restart recovery continues it.
+func TestOwnerAnswerNotSentDirectlyWhenEndCannotBeRecorded(t *testing.T) {
+	e, db := answerEnv(t, 2)
+	exec(t, db, noTurnEnd)
+	e.send(owner, "c1", "hello")
+	e.noReply(time.Second)
 	var state string
 	if err := db.QueryRow(`SELECT state FROM turns ORDER BY id DESC LIMIT 1`).Scan(&state); err != nil || state != "running" {
 		t.Fatalf("turn state %q (%v), want running for restart recovery", state, err)

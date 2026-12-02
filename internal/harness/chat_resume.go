@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"maps"
@@ -148,18 +149,42 @@ func claudeToolAbort(text string) bool {
 		strings.HasPrefix(text, "[Tool call interrupted:")
 }
 
-// ChatResumeRecord finds the original session and reads tool calls with
-// missing or interrupted results. Claude needs more than transcript headers.
-func ChatResumeRecord(name string, l Launch, id string, since time.Time) (record string, actions []string) {
+// RunRecord is what a continuation needs from an attempt's native session.
+type RunRecord struct {
+	Path     string   // the reopenable native record; "" when there is none
+	InDoubt  []string // tool calls since the run began with missing or interrupted results (labels, no bodies)
+	Progress bool     // a tool call made since the attempt began has a completed result
+	Done     []string // tool names with completed results since the run began
+	Excerpt  string   // the run's last assistant text, at most excerptMax characters
+	// Requests are heimdall_scheduler calls in doubt, each its exact request
+	// JSON (request_id included): repeated exactly, the scheduler answers
+	// with the saved result instead of applying it twice. Never a label.
+	Requests []string
+}
+
+const (
+	excerptMax = 4000
+	requestMax = 4096
+)
+
+// ReadRunRecord reads an attempt's native session: the run began at run,
+// the attempt at attempt.
+func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) RunRecord {
+	since := run
+	var out RunRecord
 	path := SessionPath(name, l, id)
-	if name == "omp" && path != "" {
+	if (name == "omp" || name == "pi") && path != "" {
 		paths, _ := filepath.Glob(filepath.Join(path, "*.jsonl"))
 		if len(paths) != 1 {
-			return "", nil
+			return out
 		}
 		path = paths[0]
 	}
 	calls := map[string]string{}
+	names := map[string]string{}    // call → tool name, for every call since the run began
+	requests := map[string]string{} // call → exact heimdall_scheduler request
+	recent := map[string]bool{}     // calls made since the attempt began
+	var texts []string
 	results := map[string]bool{} // an explicit interruption dominates a generic result for the same call
 	apply := func(t toolRecord) {
 		if t.ID == "" {
@@ -176,6 +201,28 @@ func ChatResumeRecord(name string, l Launch, id string, since time.Time) (record
 				label += " (" + t.Args + ")"
 			}
 			calls[t.ID] = label
+			names[t.ID] = t.Name
+			if !t.At.Before(attempt) {
+				recent[t.ID] = true
+			}
+		}
+	}
+	request := func(id, name string, at time.Time, input json.RawMessage) {
+		if id == "" || at.Before(since) || !strings.Contains(name, "heimdall_scheduler") {
+			return
+		}
+		var encoded string
+		if json.Unmarshal(input, &encoded) == nil {
+			input = json.RawMessage(encoded)
+		}
+		var compact bytes.Buffer
+		if json.Compact(&compact, input) == nil && compact.Len() <= requestMax {
+			requests[id] = compact.String()
+		}
+	}
+	text := func(at time.Time, s string) {
+		if s = strings.TrimSpace(s); s != "" && !at.Before(since) {
+			texts = append(texts, s)
 		}
 	}
 	result := func(id string, aborted bool) {
@@ -204,10 +251,12 @@ func ChatResumeRecord(name string, l Launch, id string, since time.Time) (record
 			}
 			Payload struct {
 				nativeToolStatus
-				Type, Name string
-				Arguments  json.RawMessage
-				Output     json.RawMessage
-				CallID     string `json:"call_id"`
+				Type, Name, Role string
+				Arguments        json.RawMessage
+				Input            json.RawMessage
+				Output           json.RawMessage
+				Content          json.RawMessage
+				CallID           string `json:"call_id"`
 			}
 		}
 		if json.Unmarshal(data, &e) != nil {
@@ -217,7 +266,22 @@ func ChatResumeRecord(name string, l Launch, id string, since time.Time) (record
 			hasHistory = true
 			switch e.Payload.Type {
 			case "function_call", "custom_tool_call":
-				apply(toolRecord{ID: e.Payload.CallID, Name: e.Payload.Name, Args: toolArgs(e.Payload.Arguments), At: e.Timestamp})
+				args := e.Payload.Arguments
+				if len(args) == 0 {
+					args = e.Payload.Input
+				}
+				apply(toolRecord{ID: e.Payload.CallID, Name: e.Payload.Name, Args: toolArgs(args), At: e.Timestamp})
+				request(e.Payload.CallID, e.Payload.Name, e.Timestamp, args)
+			case "message":
+				if e.Payload.Role == "assistant" {
+					var blocks []struct{ Type, Text string }
+					_ = json.Unmarshal(e.Payload.Content, &blocks)
+					for _, b := range blocks {
+						if b.Type == "output_text" || b.Type == "text" {
+							text(e.Timestamp, b.Text)
+						}
+					}
+				}
 			case "function_call_output", "custom_tool_call_output":
 				p := e.Payload
 				result(p.CallID, p.interrupted() || abortResultText(p.Output, codexToolAbort))
@@ -235,6 +299,7 @@ func ChatResumeRecord(name string, l Launch, id string, since time.Time) (record
 		var blocks []struct {
 			nativeToolStatus
 			Type, ID, Name   string
+			Text             string
 			Input, Arguments json.RawMessage
 			Content          json.RawMessage
 			ToolUseID        string `json:"tool_use_id"`
@@ -243,22 +308,44 @@ func ChatResumeRecord(name string, l Launch, id string, since time.Time) (record
 		_ = json.Unmarshal(e.Message.Content, &blocks)
 		for _, b := range blocks {
 			switch b.Type {
+			case "text":
+				if e.Message.Role == "assistant" {
+					text(e.Timestamp, b.Text)
+				}
 			case "toolCall", "tool_use":
 				input := b.Arguments
 				if len(input) == 0 {
 					input = b.Input
 				}
 				apply(toolRecord{ID: b.ID, Name: b.Name, Args: toolArgs(input), At: e.Timestamp})
+				request(b.ID, b.Name, e.Timestamp, input)
 			case "tool_result":
 				result(b.ToolUseID, b.interrupted() || b.IsError && abortResultText(b.Content, claudeToolAbort))
 			}
 		}
 	}) && hasHistory {
-		record = path
+		out.Path = path
 	}
+	for id, name := range names {
+		if results[id] {
+			if !slices.Contains(out.Done, name) {
+				out.Done = append(out.Done, name)
+			}
+			out.Progress = out.Progress || recent[id]
+		} else if r := requests[id]; r != "" {
+			out.Requests = append(out.Requests, r)
+		}
+	}
+	slices.Sort(out.Done)
+	slices.Sort(out.Requests)
 	maps.DeleteFunc(calls, func(id, _ string) bool { return results[id] })
-	actions = slices.Sorted(maps.Values(calls))
-	return record, actions
+	out.InDoubt = slices.Sorted(maps.Values(calls))
+	excerpt := []rune(strings.Join(texts, "\n\n"))
+	if len(excerpt) > excerptMax {
+		excerpt = append([]rune("…"), excerpt[len(excerpt)-excerptMax+1:]...)
+	}
+	out.Excerpt = string(excerpt)
+	return out
 }
 
 // A trailing partial JSON row after a kill is rejected by the decoder.

@@ -18,7 +18,7 @@ func TestEmployeeCannotUse(t *testing.T) {
 		e.send(employee, "c1", cmd)
 		out := e.reply()
 		want(t, out, "Only the owner can change this conversation's harness.")
-		if strings.Contains(out.Text, "now uses") || strings.Contains(out.Text, "back to the default") {
+		if strings.Contains(out.Text, "now starts with") || strings.Contains(out.Text, "back to the default") {
 			t.Fatalf("employee %s applied: %q", cmd, out.Text)
 		}
 	}
@@ -29,5 +29,5 @@ func TestEmployeeCannotUse(t *testing.T) {
 	want(t, e.reply(), "omp#2 resumed=true")
 	// The owner still can.
 	e.send(owner, "c1", "!use codex")
-	want(t, e.reply(), "now uses codex")
+	want(t, e.reply(), "now starts with codex")
 }

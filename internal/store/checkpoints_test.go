@@ -47,7 +47,7 @@ func TestCheckpointOutboxPrecommitFailureRollsBackAndReopenKeepsReceipt(t *testi
 	if _, err := s.db.Exec(`CREATE TRIGGER stop_checkpoint BEFORE INSERT ON job_checkpoints BEGIN SELECT RAISE(ABORT,'synthetic precommit interruption'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.EndTurn(turn, k, p.Key(), e); err == nil {
+	if _, err := s.EndTurn(turn, 1, k, p.Key(), e); err == nil {
 		t.Fatal("injected transaction failure ignored")
 	}
 	if err := s.Close(); err != nil {
@@ -68,7 +68,7 @@ func TestCheckpointOutboxPrecommitFailureRollsBackAndReopenKeepsReceipt(t *testi
 	if _, err := s.db.Exec(`DROP TRIGGER stop_checkpoint`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.EndTurn(turn, k, p.Key(), e); err != nil {
+	if _, err := s.EndTurn(turn, 1, k, p.Key(), e); err != nil {
 		t.Fatal(err)
 	}
 	cp, _ = s.Checkpoint(j.ID, p.Key())

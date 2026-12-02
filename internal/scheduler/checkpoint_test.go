@@ -176,7 +176,7 @@ func TestStopFencesLateCheckpointCommit(t *testing.T) {
 	}
 	e := r.s.End(Outcome{Turn: task, Harness: "codex", Result: harness.Result{Answer: checkpointAnswer(0, true, r.now.Format(time.RFC3339Nano), []store.Alert{{Key: "item", Revision: "v1", Text: "synthetic"}})}})
 	r.cmd(asBoss, "job stop "+id) // commit stop while native outcome waits to settle
-	if _, err := r.st.EndTurn(turn, row.Conv, boss.Key(), e); err != nil {
+	if _, err := r.st.EndTurn(turn, 1, row.Conv, boss.Key(), e); err != nil {
 		t.Fatal(err)
 	}
 	cp, err := r.st.Checkpoint(id, boss.Key())

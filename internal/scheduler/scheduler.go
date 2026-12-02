@@ -484,8 +484,8 @@ func (s *Scheduler) refusal(j store.Job, d Def, r store.Run, why string) (store.
 // retry is a run's next attempt after a failure before its turn was ready,
 // or its failure when no attempt or grace is left.
 func (s *Scheduler) retry(j store.Job, d Def, sched *schedule.Schedule, r store.Run, now time.Time, cause string) store.RunEnd {
-	if r.Replayed && (d.RerunOnTimeout || strings.Contains(causeLabel(r.Cause), "timeout retry")) {
-		return s.failed(j, r, cause)
+	if r.Replayed && strings.Contains(causeLabel(r.Cause), "timeout retry") {
+		return s.failed(j, r, cause) // a retired rerun_on_timeout rerun
 	}
 	if r.Attempt < len(backoff) {
 		wait := backoff[r.Attempt]
@@ -621,10 +621,11 @@ func (s *Scheduler) setState(j store.Job, state, reason string, outs ...core.Out
 
 // Recover settles runs a restart cut off, before the router replays pending
 // messages; it also clears a drain's hold. A run whose message never
-// started is left to the router (Begin applies grace). A turn interrupted
-// before its harness was ready is queued again, as is an idempotent job's
-// run, once, within grace; any other is interrupted, with a notice, and
-// never re-run.
+// started is left to the router (Begin applies grace), as is a run the
+// router claimed to continue (an owner's agent run: its message is still
+// running). A turn interrupted before its harness was ready is queued
+// again, as is an idempotent job's run, once, within grace; any other is
+// interrupted, with a notice, and never re-run.
 func (s *Scheduler) Recover() error {
 	if err := s.st.SetMeta(MetaHold, 0); err != nil {
 		return err
@@ -634,8 +635,7 @@ func (s *Scheduler) Recover() error {
 		return err
 	}
 	now := s.now()
-	// Timeout retries never cross a router restart: old effect/process state
-	// cannot be reconciled here. Existing ordinary idempotent recovery stays.
+	// Retired rerun_on_timeout reruns never cross a router restart.
 	runs, err := s.st.Runs(store.RunFilter{States: []string{store.RunPending, store.RunRunning}})
 	if err != nil {
 		return err
@@ -644,7 +644,7 @@ func (s *Scheduler) Recover() error {
 	for _, r := range runs {
 		j, _, _ := s.st.Job(r.Job)
 		d, _, _ := parse(j)
-		if r.Replayed && (d.RerunOnTimeout || strings.Contains(causeLabel(r.Cause), "timeout retry")) {
+		if r.Replayed && strings.Contains(causeLabel(r.Cause), "timeout retry") {
 			discarded[r.ID] = true
 			s.endRun(j, d, store.RunEnd{ID: r.ID, Job: r.Job, State: store.RunInterrupted, Inbound: r.Inbound, Cause: "timeout retry discarded on restart"}, s.notices(j, d, true, s.text(j, d, "was interrupted by a restart and was not re-run", r.Due, "restart", r.Attempt+1))...)
 		}
@@ -661,15 +661,15 @@ func (s *Scheduler) Recover() error {
 				s.notices(j, d, true, s.text(j, d, "was interrupted by a restart and was not re-run", h.Due, "restart", h.Attempt+1))...)
 			continue
 		}
-		if d.RerunOnTimeout && (h.Replayed || h.Ready && h.InState == store.InInterrupted) {
-			if h.Replayed {
-				continue
-			} // settled with notice above
-			s.endRun(j, d, store.RunEnd{ID: h.ID, Job: h.Job, State: store.RunInterrupted, Inbound: h.Inbound, Cause: "timeout retry disabled after restart"}, s.notices(j, d, true, s.text(j, d, "was interrupted by a restart and was not re-run", h.Due, "restart", h.Attempt+1))...)
-			continue
-		}
 		switch h.InState {
 		case store.InPending:
+		case store.InRunning:
+			// Claimed by the router: the same run continues (Resume).
+		case store.InCancelled:
+			// A pause fenced it (a job stop cancels the run itself): never
+			// continued, and its creator is told as before.
+			s.endRun(j, d, store.RunEnd{ID: h.ID, Job: h.Job, State: store.RunInterrupted, Cause: "Heimdall restarted during the run"},
+				s.notices(j, d, true, s.text(j, d, "was interrupted by a restart and was not re-run", h.Due, "restart", h.Attempt+1))...)
 		case store.InInterrupted:
 			if !h.Ready || d.Idempotent && !h.Replayed && now.Sub(h.Due) <= s.grace(d, sched) {
 				why := "queued again: interrupted before the harness was ready"
@@ -735,24 +735,62 @@ func (s *Scheduler) Begin(row store.InboundRow) (*Turn, bool) {
 		t.Target, _ = s.resolve(d.To, Caller{Principal: j.Creator, Conv: j.CreatedIn, Private: j.CreatedPrivate})
 		t.Target.Conv = ref.Target
 		t.Timeout, _ = span(d.Timeout)
-		if d.RerunOnTimeout && r.Replayed {
-			remaining := r.Due.Add(2 * t.Timeout).Sub(now)
-			if remaining <= 0 {
-				failed := s.failed(j, r, "timeout retry budget exhausted")
-				failed.Inbound = row.ID
-				s.endRun(j, d, failed, s.endNotices(j, d, failed)...)
-				return nil, false
-			}
-			t.Timeout = min(t.Timeout, remaining)
+		s.notes(t, j, d, now)
+		return t, true
+	}
+	var outs []core.Outbound
+	if end.State == store.RunMissed {
+		outs = s.notices(j, d, true, s.text(j, d, "missed a run", r.Due, end.Cause, r.Attempt))
+	}
+	s.endRun(j, d, end, outs...)
+	return nil, false
+}
+
+// Resume is Begin for a run the router claimed after a restart: it
+// continues as the same turn unless its job may no longer run (removed,
+// done, paused unless a manual run, edited past it, or the run is no longer
+// current). Grace, the delivery window and a drain's hold do not apply: the
+// run already started. A refused run's end is the turn's, settled with it.
+func (s *Scheduler) Resume(row store.InboundRow) (*Turn, *store.TurnEnd) {
+	ref := row.Run
+	r, rerr := s.st.Run(ref.Run)
+	j, ok, _ := s.st.Job(ref.Job)
+	d, _, err := parse(j)
+	refuse := func(why string) (*Turn, *store.TurnEnd) {
+		e := &store.TurnEnd{State: store.TurnCancelled, ItemState: store.InCancelled, Detail: "continuation refused: " + why}
+		if rerr == nil && r.State == store.RunRunning {
+			e.Run = &store.RunEnd{ID: r.ID, Job: ref.Job, State: store.RunCancelled, Cause: why}
 		}
+		return nil, e
+	}
+	switch {
+	case rerr != nil || r.State != store.RunRunning || r.Inbound != row.ID:
+		return refuse("run no longer current")
+	case !ok || err != nil:
+		return refuse("job missing or unreadable")
+	case j.State == store.JobDeleted || j.State == store.JobDone || j.State == store.JobPaused && r.Trigger != "manual":
+		return refuse("job " + j.State)
+	}
+	t := &Turn{Source: j.CreatedIn, Job: j.ID, Name: j.Name, Run: r.ID, Attempt: r.Attempt, Replayed: r.Replayed, Due: r.Due, Def: d}
+	t.Target, _ = s.resolve(d.To, Caller{Principal: j.Creator, Conv: j.CreatedIn, Private: j.CreatedPrivate})
+	t.Target.Conv = ref.Target
+	t.Timeout, _ = span(d.Timeout)
+	s.notes(t, j, d, s.now())
+	return t, nil
+}
+
+// notes are Heimdall's instructions for a run: quiet, checkpoint, AgentNet.
+func (s *Scheduler) notes(t *Turn, j store.Job, d Def, now time.Time) {
+	{
 		if d.Quiet && !d.Checkpoint {
 			t.Notes = append(t.Notes, "[Scheduled job: if there is nothing new to report, answer exactly "+QuietToken+" and nothing else.]")
 		}
 		if d.Checkpoint {
 			cp, err := s.st.Checkpoint(j.ID, j.Creator.Key())
 			if err != nil {
-				s.endRun(j, d, s.failed(j, r, "checkpoint unavailable"))
-				return nil, false
+				// The scan cannot commit without it; End fails the run.
+				t.Notes = append(t.Notes, "[Workflow checkpoint unavailable.]")
+				return
 			}
 			t.Checkpoint, t.ScanThrough = cp, now.UTC().Format(time.RFC3339Nano)
 			if cp.Partial && cp.ScanThrough != "" {
@@ -765,14 +803,7 @@ func (s *Scheduler) Begin(row store.InboundRow) (*Turn, bool) {
 		if t.Target.AgentNet != "" {
 			t.Notes = append(t.Notes, fmt.Sprintf("[Scheduled job: deliver the result with the `agentnet` CLI to `%s`. End your answer with `AGENTNET_SENT <message-id>`.]", t.Target.AgentNet))
 		}
-		return t, true
 	}
-	var outs []core.Outbound
-	if end.State == store.RunMissed {
-		outs = s.notices(j, d, true, s.text(j, d, "missed a run", r.Due, end.Cause, r.Attempt))
-	}
-	s.endRun(j, d, end, outs...)
-	return nil, false
 }
 
 // Outcome is how a scheduled turn ended, as the router saw it.
@@ -789,6 +820,7 @@ type Outcome struct {
 	Tools      []string // native tool names seen
 	ToolErrors []string // completed native failures invalidate checkpoint scans
 	SignIn     []string // services a tool result said need a sign-in (harness.Progress.SignIn)
+	GaveUp     string   // an owner's agent run stopped continuing: why (no retry)
 }
 
 var (
@@ -806,7 +838,7 @@ const NeedsHumanCause = "needs_human: the harness asked for interactive input (a
 func (s *Scheduler) End(o Outcome) store.TurnEnd {
 	t, res := o.Turn, o.Result
 	j, _, _ := s.st.Job(t.Job)
-	current, sched, _ := parse(j)
+	_, sched, _ := parse(j)
 	r := store.Run{ID: t.Run, Job: t.Job, Due: t.Due, Attempt: t.Attempt, Replayed: t.Replayed}
 	e := store.TurnEnd{State: store.TurnDone, ItemState: store.InDone}
 	run := store.RunEnd{ID: t.Run, Job: t.Job}
@@ -830,6 +862,8 @@ func (s *Scheduler) End(o Outcome) store.TurnEnd {
 	case o.Stopped:
 		e.State, e.ItemState, e.Detail = store.TurnCancelled, store.InCancelled, "stopped by command"
 		run.State, run.Cause = store.RunCancelled, "stopped by command"
+	case o.GaveUp != "":
+		fail(o.GaveUp)
 	case errors.Is(o.Identity, ErrTemporary):
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, "creator not verified"
 		run = s.retry(j, t.Def, sched, r, s.now(), o.Identity.Error())
@@ -841,17 +875,6 @@ func (s *Scheduler) End(o Outcome) store.TurnEnd {
 		run, e.Notices = s.refusal(j, t.Def, r, "admission or role changed")
 	case res.Cancelled && res.Cause.Limited():
 		fail(string(res.Cause))
-		role, admitted := s.access.Role(j.Creator)
-		persisted, _ := s.st.Run(t.Run)
-		retryDisabled := strings.HasPrefix(persisted.Cause, "timeout retry disabled")
-		limit, _ := span(t.Def.Timeout)
-		// Repeat-safe is an explicit owner assertion. One rerun, same durable
-		// slot, fresh session, bounded by two configured turn limits from due.
-		if res.Cause == harness.CauseTimeout && t.Def.RerunOnTimeout && current.RerunOnTimeout && t.Def.Idempotent && !t.Replayed && t.Attempt == 0 &&
-			!retryDisabled && admitted && role == core.RoleOwner && j.State == store.JobActive && len(o.SignIn) == 0 && res.NeedsHuman == "" && res.Failure == "" &&
-			s.now().Before(t.Due.Add(2*limit)) && s.now().Sub(t.Due) <= s.grace(t.Def, sched) {
-			run = store.RunEnd{ID: t.Run, Job: t.Job, Retry: s.now(), Replay: true, Cause: "repeat-safe timeout retry"}
-		}
 	case o.Harness == "":
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, "no harness could start"
 		cause := "harness did not start"

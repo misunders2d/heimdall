@@ -12,10 +12,10 @@ func TestStartContinuationIsAtomicAndRecoverable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.BindTurn(id, conv, who, "claude", "native"); err != nil {
+	if err = s.BindTurn(id, 1, conv, who, "claude", "native"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.EndTurn(id, conv, who, TurnEnd{State: TurnDone, ItemState: InDone, Harness: "claude", Session: "native", Clean: true}); err != nil {
+	if _, err = s.EndTurn(id, 1, conv, who, TurnEnd{State: TurnDone, ItemState: InDone, Harness: "claude", Session: "native", Clean: true}); err != nil {
 		t.Fatal(err)
 	}
 	_, err = s.db.Exec(`CREATE TRIGGER refuse_dirty BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT,'synthetic dirty-bind failure'); END`)

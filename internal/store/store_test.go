@@ -58,7 +58,7 @@ func TestRecoverInterruptsRunningTurnsOnce(t *testing.T) {
 	c, _, _ := s.AddInbound(msg("3"))
 	d, _, _ := s.AddInbound(msg("4"))
 	turn, _ := s.StartTurn(conv, core.RoleOwner, "x:u", "1", []int64{a.ID})
-	if err := s.BindTurn(turn, conv, "x:u", "omp", "sess"); err != nil {
+	if err := s.BindTurn(turn, 1, conv, "x:u", "omp", "sess"); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []int64{b.ID, c.ID, d.ID} {
@@ -443,7 +443,7 @@ func TestTurnReplyAndJobActivationAtomic(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_, err = s.EndTurn(turn, conv, "x:u", TurnEnd{State: TurnDone, ItemState: InDone, Draft: &draft, Job: &JobChange{Confirm: &draft, Set: set}, Reply: &core.Outbound{Conv: conv, Text: "active"}})
+			_, err = s.EndTurn(turn, 1, conv, "x:u", TurnEnd{State: TurnDone, ItemState: InDone, Draft: &draft, Job: &JobChange{Confirm: &draft, Set: set}, Reply: &core.Outbound{Conv: conv, Text: "active"}})
 			if (err != nil) != (fail != "none") {
 				t.Fatalf("error: %v", err)
 			}

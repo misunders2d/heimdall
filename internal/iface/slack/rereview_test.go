@@ -181,7 +181,7 @@ func TestRereviewRecoveredDoneStatusDelivery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = st.EndTurn(turn, k, "slack:uowner@example.test", store.TurnEnd{State: "done", Reply: &core.Outbound{Conv: k, TurnID: turn, Text: "answer"}})
+			_, err = st.EndTurn(turn, 1, k, "slack:uowner@example.test", store.TurnEnd{State: "done", Reply: &core.Outbound{Conv: k, TurnID: turn, Text: "answer"}})
 			if err != nil {
 				t.Fatal(err)
 			}

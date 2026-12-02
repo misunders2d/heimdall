@@ -159,12 +159,7 @@ func (s *Scheduler) overview(c Caller, j store.Job, d Def, before *Def) string {
 	}
 	return bold(c.Conv, "🕒 When:") + " " + literal(when) + "\n" + bold(c.Conv, "📬 Delivery:") + " " + literal(to)
 }
-func repeatWarning(c Caller, d Def) string {
-	if !d.RerunOnTimeout {
-		return ""
-	}
-	return "\n\n" + bold(c.Conv, "⚠️ Repeat-safe rerun:") + " Approving asserts all work and effects are safe to repeat. One full rerun after timeout (" + literal(d.Timeout) + "), fresh session, within twice the timeout."
-}
+
 func (s *Scheduler) request(c Caller, j store.Job) string {
 	if id := removalID(j); id != "" {
 		orig, _, _ := s.st.Job(id)
@@ -199,7 +194,7 @@ func (s *Scheduler) request(c Caller, j store.Job) string {
 	if state != "" {
 		body += "\n\n" + state
 	}
-	return s.taskTitle(c, title, d) + "\n\n" + body + repeatWarning(c, d) + s.confirmAction(c)
+	return s.taskTitle(c, title, d) + "\n\n" + body + s.confirmAction(c)
 }
 func (s *Scheduler) confirmAction(c Caller) string {
 	return "\n\n👉 Reply " + bold(c.Conv, "Yes") + " to apply or " + bold(c.Conv, "No") + " to cancel. " + bold(c.Conv, "Details") + " shows full settings."
@@ -253,9 +248,7 @@ func (s *Scheduler) material(c Caller, a, b Def) string {
 		}
 		rows = append(rows, label+" Details shows the full text.")
 	}
-	if a.RerunOnTimeout != b.RerunOnTimeout {
-		rows = append(rows, fmt.Sprintf("Repeat-safe timeout rerun: %t → %t", a.RerunOnTimeout, b.RerunOnTimeout))
-	}
+
 	if checker(a) != checker(b) {
 		add("Checker", or(checker(a), "none"), or(checker(b), "none"))
 	}
@@ -263,7 +256,7 @@ func (s *Scheduler) material(c Caller, a, b Def) string {
 	aa, bb := a, b
 	aa.Name, bb.Name, aa.Summary, bb.Summary, aa.Prompt, bb.Prompt, aa.Text, bb.Text, aa.To, bb.To, aa.TZ, bb.TZ = "", "", "", "", "", "", "", "", "", "", "", ""
 	aa.Schedule, bb.Schedule = b.Schedule, b.Schedule
-	aa.RerunOnTimeout, bb.RerunOnTimeout = false, false
+
 	aa.Until, bb.Until, aa.Timeout, bb.Timeout = "", "", "", ""
 	aa.Quiet, bb.Quiet = false, false
 	aa.Check, bb.Check = nil, nil

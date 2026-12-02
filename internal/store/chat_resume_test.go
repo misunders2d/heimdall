@@ -1,51 +1,136 @@
 package store
 
 import (
+	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
 )
 
-func TestChatRecoveryClaimSurvivesCrashBeforeLaunchAndStopsAtCap(t *testing.T) {
+func TestRunClaimSurvivesCrashBeforeLaunchAndCountsCutoffs(t *testing.T) {
 	db := filepath.Join(t.TempDir(), "recovery.db")
 	s, err := Open(db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	turn := recordChatCutoff(t, s, core.RoleOwner, core.OriginLive, false, false)
-	for count := 1; count <= ChatRestartLimit+1; count++ {
-		rec, err := s.Recover(chatTestNotice, nil, func(r *ChatResume) (core.Outbound, bool) {
-			return chatTestNotice(r.Interrupted), true
-		})
+	attempt := 1
+	for count := 1; ; count++ {
+		// A crash before the claimed run could continue: claimed again.
+		for crash := 0; crash < 2; crash++ {
+			rec, err := s.RecoverRuns(chatTestNotice, nil)
+			if err != nil || len(rec.Chat) != 1 || len(rec.Turns) != 0 || rec.Chat[0].Turn != turn || rec.Chat[0].Attempt != attempt {
+				t.Fatalf("cutoff %d: %+v %v", count, rec, err)
+			}
+			if count == 1 && rec.Chat[0].Session != "aa11" {
+				t.Fatalf("session: %+v", rec.Chat[0])
+			}
+			s.Close()
+			if s, err = Open(db); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := s.ContinueTurn(turn, attempt, Continue{Next: "codex", Failed: []string{"claude"}, InDoubt: []string{"bash"}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		switch {
-		case count < ChatRestartLimit:
-			if len(rec.Chat) != 1 || rec.Chat[0].Turn != turn || rec.Chat[0].Session != "aa11" || rec.Chat[0].Cutoffs != count {
-				t.Fatalf("cutoff %d: %+v", count, rec)
-			}
-		case count == ChatRestartLimit:
-			if len(rec.Chat) != 0 || len(rec.Turns) != 1 || rec.Turns[0].Turn != turn || rec.Turns[0].Cutoffs != count {
-				t.Fatalf("cap cutoff: %+v", rec)
-			}
-		default:
-			if len(rec.Chat)+len(rec.Turns) != 0 {
-				t.Fatalf("terminal turn recovered again: %+v", rec)
-			}
+		if got.Cutoffs != count || got.GiveUp != (count == RestartLimit) {
+			t.Fatalf("cutoff %d: %+v", count, got)
 		}
-		var rows, got int
-		if err := s.db.QueryRow("SELECT count(*), max(restart_count) FROM turns").Scan(&rows, &got); err != nil || rows != 1 || got != min(count, ChatRestartLimit) {
-			t.Fatalf("persisted claim: rows=%d cutoff=%d err=%v", rows, got, err)
+		if got.GiveUp {
+			if got.Attempt != attempt {
+				t.Fatalf("give-up bumped the attempt: %+v", got)
+			}
+			break
 		}
-		s.Close() // New router after a crash before any call can be made.
-		s, err = Open(db)
-		if err != nil {
-			t.Fatal(err)
+		if got.Attempt != attempt+1 || !slices.Equal(got.InDoubt, []string{"bash"}) {
+			t.Fatalf("next attempt: %+v", got)
+		}
+		// The old attempt is fenced: none of its writes land.
+		if _, err := s.EndTurn(turn, attempt, conv, "x:u", TurnEnd{State: TurnDone, ItemState: InDone}); !errors.Is(err, ErrStaleAttempt) {
+			t.Fatalf("stale end: %v", err)
+		}
+		if err := s.BindTurn(turn, attempt, conv, "x:u", "omp", "zz"); !errors.Is(err, ErrStaleAttempt) {
+			t.Fatalf("stale bind: %v", err)
+		}
+		attempt = got.Attempt
+		rec, err := s.RecoverRuns(chatTestNotice, nil)
+		if err != nil || len(rec.Chat) != 1 || rec.Chat[0].Next != "codex" || !slices.Equal(rec.Chat[0].Failed, []string{"claude"}) {
+			t.Fatalf("engine choice lost: %+v %v", rec, err)
 		}
 	}
+	if _, err := s.EndTurn(turn, attempt, conv, "x:u", TurnEnd{State: TurnFailed, ItemState: InFailed}); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := s.RecoverRuns(chatTestNotice, nil); err != nil || len(rec.Chat)+len(rec.Turns) != 0 {
+		t.Fatalf("ended run recovered again: %+v %v", rec, err)
+	}
 	s.Close()
+}
+
+func TestContinueTurnProgressAndCleanShutdown(t *testing.T) {
+	s := open(t)
+	turn := recordChatCutoff(t, s, core.RoleOwner, core.OriginLive, false, false)
+	step := func(attempt int, c Continue) Continued {
+		t.Helper()
+		got, err := s.ContinueTurn(turn, attempt, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	got := step(1, Continue{})
+	got = step(got.Attempt, Continue{})
+	if got.Cutoffs != 2 {
+		t.Fatalf("%+v", got)
+	}
+	got = step(got.Attempt, Continue{Progress: true})
+	if got.Cutoffs != 0 {
+		t.Fatalf("progress did not reset: %+v", got)
+	}
+	// A clean shutdown counts neither way; its mark is cleared.
+	if err := s.MarkShutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := s.RecoverRuns(chatTestNotice, nil); err != nil || len(rec.Chat) != 1 || !rec.Chat[0].Shutdown {
+		t.Fatalf("shutdown mark: %+v %v", rec, err)
+	}
+	got = step(got.Attempt, Continue{})
+	if got.Cutoffs != 0 || got.GiveUp {
+		t.Fatalf("shutdown counted: %+v", got)
+	}
+	for i := 1; i < RestartLimit; i++ {
+		got = step(got.Attempt, Continue{})
+	}
+	if got.Cutoffs != RestartLimit-1 || got.GiveUp {
+		t.Fatalf("%+v", got)
+	}
+	if got = step(got.Attempt, Continue{}); !got.GiveUp {
+		t.Fatalf("no give-up at the cap: %+v", got)
+	}
+}
+
+func TestStopResetAndJobFencesEndContinuation(t *testing.T) {
+	s := open(t)
+	turn := recordChatCutoff(t, s, core.RoleOwner, core.OriginLive, false, false)
+	if err := s.FenceChatResume(turn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ContinueTurn(turn, 1, Continue{}); !errors.Is(err, ErrStaleAttempt) {
+		t.Fatalf("stopped run continued: %v", err)
+	}
+	if rec, err := s.RecoverRuns(chatTestNotice, nil); err != nil || len(rec.Chat) != 0 || len(rec.Turns) != 1 || !rec.Turns[0].Stopped {
+		t.Fatalf("stopped run claimed: %+v %v", rec, err)
+	}
+	// The stop was answered: the restart only ends the turn, with no notice.
+	var state string
+	var notices int
+	if err := s.db.QueryRow(`SELECT state,(SELECT count(*) FROM outbound) FROM turns WHERE id=?`, turn).Scan(&state, &notices); err != nil || state != TurnCancelled || notices != 0 {
+		t.Fatalf("stopped turn %q, %d notices: %v", state, notices, err)
+	}
 }
 
 func TestChatRecoveryExcludesWakeScheduledEmployeeAndStoppedTurns(t *testing.T) {
@@ -64,10 +149,7 @@ func TestChatRecoveryExcludesWakeScheduledEmployeeAndStoppedTurns(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			s := open(t)
 			turn := recordChatCutoff(t, s, tc.role, tc.origin, tc.control, tc.stopped)
-			rec, err := s.Recover(chatTestNotice, nil, func(*ChatResume) (core.Outbound, bool) {
-				t.Fatal("excluded turn reached engine preflight")
-				return core.Outbound{}, false
-			})
+			rec, err := s.RecoverRuns(chatTestNotice, nil)
 			if err != nil || len(rec.Chat) != 0 || len(rec.Turns) != 1 || rec.Turns[0].Turn != turn || rec.Turns[0].Cutoffs != 0 {
 				t.Fatalf("excluded recovery: %+v %v", rec, err)
 			}
@@ -96,7 +178,7 @@ func recordChatCutoff(t *testing.T, s *Store, role core.Role, origin string, con
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.BindTurn(id, in.Conv, "x:u", "claude", "aa11"); err != nil {
+	if err := s.BindTurn(id, 1, in.Conv, "x:u", "claude", "aa11"); err != nil {
 		t.Fatal(err)
 	}
 	if stop {
@@ -120,4 +202,57 @@ func chatCutoffConv(origin string) core.ConvKey {
 
 func chatTestNotice(t Interrupted) core.Outbound {
 	return core.Outbound{Conv: t.Conv, ReplyTo: t.ReplyTo, Text: "interrupted"}
+}
+
+// An owner's scheduled agent run cut off by a restart is claimed to
+// continue as the same run; a pause or stop committed first fences it.
+func TestJobRunClaimAndPauseStopFences(t *testing.T) {
+	for _, fence := range []string{"", "pause", "stop"} {
+		t.Run("fence="+fence, func(t *testing.T) {
+			s := open(t)
+			p := core.Principal{Platform: "telegram", ID: "1"}
+			k := core.ConvKey{Interface: "telegram", Chat: "1"}
+			j := Job{ID: "jtest", Creator: p, CreatedIn: k, CreatedPrivate: true, State: JobActive, Def: `{}`}
+			if err := s.AnswerCommand(0, k, CommandEnd{Job: &JobChange{Add: &j}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.CreateRun(Run{Job: j.ID, Version: 1, Slot: "slot", Due: time.Now(), State: RunPending}, "", time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			runs, err := s.Runs(RunFilter{Job: j.ID})
+			if err != nil || len(runs) != 1 {
+				t.Fatal(runs, err)
+			}
+			sched := core.ConvKey{Interface: "telegram", Chat: core.SchedChat(j.ID)}
+			row, err := s.StartRun(runs[0], core.Inbound{Conv: sched, From: p, MsgID: "run", Origin: core.OriginScheduled, Run: &core.ScheduledRun{Job: j.ID, Run: runs[0].ID, Target: k}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			turn, err := s.StartTurn(sched, core.RoleOwner, p.Key(), "run", []int64{row.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch fence {
+			case "pause":
+				err = s.AnswerCommand(0, k, CommandEnd{Job: &JobChange{FenceJob: j.ID}})
+			case "stop":
+				err = s.AnswerCommand(0, k, CommandEnd{Job: &JobChange{CancelRuns: j.ID}})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := s.RecoverRuns(chatTestNotice, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if claimed := len(rec.Chat) == 1 && rec.Chat[0].Turn == turn && rec.Chat[0].Inputs[0].Run.Run == runs[0].ID; claimed != (fence == "") {
+				t.Fatalf("claimed=%v: %+v", claimed, rec)
+			}
+			if fence != "" {
+				if _, err := s.ContinueTurn(turn, 1, Continue{}); !errors.Is(err, ErrStaleAttempt) {
+					t.Fatalf("fenced run continued: %v", err)
+				}
+			}
+		})
+	}
 }

@@ -59,11 +59,14 @@ type Def struct {
 	Expect         Expect               `json:"expect,omitzero"`
 	Overlap        string               `json:"overlap"`
 	Session        string               `json:"session"`
-	RerunOnTimeout bool                 `json:"rerun_on_timeout,omitempty"`
-	Idempotent     bool                 `json:"idempotent,omitempty"`
-	Requires       []string             `json:"requires,omitempty"`
-	Timeout        string               `json:"timeout,omitempty"`
-	Paused         bool                 `json:"paused,omitempty"` // creation only: the job starts paused (§7.5); never stored
+	// ObsoleteRerunOnTimeout is the retired rerun_on_timeout option: still
+	// read, so stored jobs keep parsing, and cleared by decode. Owner agent
+	// runs now continue after a time limit by themselves.
+	ObsoleteRerunOnTimeout bool     `json:"rerun_on_timeout,omitempty"`
+	Idempotent             bool     `json:"idempotent,omitempty"`
+	Requires               []string `json:"requires,omitempty"`
+	Timeout                string   `json:"timeout,omitempty"`
+	Paused                 bool     `json:"paused,omitempty"` // creation only: the job starts paused (§7.5); never stored
 }
 
 // Check is a watch job's checker: only its name, a file in
@@ -126,6 +129,7 @@ func decode(raw []byte, d *Def) error {
 	if dec.Decode(new(any)) != io.EOF {
 		return errors.New("job definition: one JSON object only")
 	}
+	d.ObsoleteRerunOnTimeout = false
 	return nil
 }
 
@@ -231,8 +235,8 @@ func (s *Scheduler) check(d *Def, c Caller, anchor, now time.Time) (Target, *sch
 		if d.Prompt != "" || d.Text != "" {
 			return fail("a watch job takes no prompt or text: its checker's output is the message")
 		}
-		if d.Harness != "" || d.Quiet || d.Checkpoint || d.Idempotent || d.RerunOnTimeout || d.Session == "job" || len(d.Expect.Tools) > 0 || d.Expect.Files > 0 || d.Expect.Prefix != "" {
-			return fail("a watch job runs no agent: harness, quiet, checkpoint, idempotent, rerun_on_timeout, session job and expect do not apply")
+		if d.Harness != "" || d.Quiet || d.Checkpoint || d.Idempotent || d.Session == "job" || len(d.Expect.Tools) > 0 || d.Expect.Files > 0 || d.Expect.Prefix != "" {
+			return fail("a watch job runs no agent: harness, quiet, checkpoint, idempotent, session job and expect do not apply")
 		}
 	default:
 		return fail("kind: agent, notify or watch")
@@ -310,9 +314,7 @@ func (s *Scheduler) check(d *Def, c Caller, anchor, now time.Time) (Target, *sch
 	default:
 		return fail("session: fresh or job")
 	}
-	if d.RerunOnTimeout && (!owner || !d.Idempotent || d.Kind != KindAgent || d.Timeout == "" || d.Session != "fresh" || t.AgentNet != "") {
-		return fail("rerun_on_timeout: owner agent jobs only; requires idempotent, explicit timeout, fresh session and a platform target")
-	}
+
 	if d.Idempotent && !owner {
 		return fail("idempotent: owner jobs only")
 	}
@@ -331,8 +333,6 @@ func (s *Scheduler) check(d *Def, c Caller, anchor, now time.Time) (Target, *sch
 	} else if d.Timeout != "" {
 		if to, err := span(d.Timeout); !owner || err != nil || to < time.Minute || to > 2*time.Hour {
 			return fail("timeout: 1m to 2h, owner jobs only")
-		} else if d.RerunOnTimeout && s.grace(*d, sched) < to {
-			return fail("rerun_on_timeout: grace must be at least timeout")
 		}
 	}
 	return t, sched, nil

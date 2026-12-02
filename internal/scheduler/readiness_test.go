@@ -107,7 +107,7 @@ func TestCheckpointOverflowParaphraseAndCrashBoundary(t *testing.T) {
 	if cp, _ := r.st.Checkpoint(id, boss.Key()); cp.Version != 0 || len(cp.Receipts) != 0 {
 		t.Fatal(cp)
 	}
-	if _, err = r.st.EndTurn(turn, row.Conv, boss.Key(), e); err != nil {
+	if _, err = r.st.EndTurn(turn, 1, row.Conv, boss.Key(), e); err != nil {
 		t.Fatal(err)
 	}
 	cp, _ := r.st.Checkpoint(id, boss.Key())
@@ -318,7 +318,7 @@ func TestCheckpointJobVersionAndCreatorFences(t *testing.T) {
 			} else {
 				who = worker.Key()
 			}
-			_, err = r.st.EndTurn(turn, row.Conv, who, e)
+			_, err = r.st.EndTurn(turn, 1, row.Conv, who, e)
 			if kind == "creator" && err == nil {
 				t.Fatal("foreign creator committed")
 			}

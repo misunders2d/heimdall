@@ -40,18 +40,24 @@ func TestOwnerChatGracefulShutdownLeavesTurnRunning(t *testing.T) {
 }
 
 func TestOwnerChatRecoveryMidToolAndOriginalTarget(t *testing.T) {
-	testOwnerChatRecovery(t, true, false)
+	testOwnerChatRecovery(t, true, false, true)
 }
 
 func TestOwnerChatRecoveryMidGeneration(t *testing.T) {
-	testOwnerChatRecovery(t, false, false)
+	testOwnerChatRecovery(t, false, false, true)
 }
 
-func TestOwnerChatRecoverySecondCrashKeepsTurnAndCapStops(t *testing.T) {
-	testOwnerChatRecovery(t, false, true)
+// Without a reopenable record the engine starts fresh, with the recovery
+// note and the original request.
+func TestOwnerChatRecoveryFreshWithoutRecord(t *testing.T) {
+	testOwnerChatRecovery(t, false, false, false)
 }
 
-func testOwnerChatRecovery(t *testing.T, tool, crashAgain bool) {
+func TestOwnerChatRecoveryGivesUpAtNoProgressCap(t *testing.T) {
+	testOwnerChatRecovery(t, false, true, true)
+}
+
+func testOwnerChatRecovery(t *testing.T, tool, atCap, record bool) {
 	t.Helper()
 	e := setup(t, core.ModeCorporate, []string{"omp"}, "omp")
 	e.stop()
@@ -61,9 +67,6 @@ func testOwnerChatRecovery(t *testing.T, tool, crashAgain bool) {
 	}
 	conv := core.ConvKey{Interface: "fake", Chat: "room", Thread: "thread"}
 	in := core.Inbound{Conv: conv, MsgID: "original", From: core.Principal{Platform: "fake", ID: "owner"}, Origin: core.OriginLive, Text: "Continue the investigation."}
-	if crashAgain {
-		in.Text = "SLEEP"
-	}
 	row, _, err := st.AddInbound(in)
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +76,7 @@ func testOwnerChatRecovery(t *testing.T, tool, crashAgain bool) {
 		t.Fatal(err)
 	}
 	const id = "fa112233"
-	if err := st.BindTurn(turn, conv, owner, "omp", id); err != nil {
+	if err := st.BindTurn(turn, 1, conv, owner, "omp", id); err != nil {
 		t.Fatal(err)
 	}
 	in.MsgID, in.Text = "steer", "Use the corrected source."
@@ -85,8 +88,22 @@ func testOwnerChatRecovery(t *testing.T, tool, crashAgain bool) {
 		t.Fatal(err)
 	}
 	st.Close()
+	if atCap {
+		// Four cutoffs in a row without progress already: the next one gives up.
+		db, err := sql.Open("sqlite", e.dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("UPDATE turns SET restart_count=? WHERE id=?", store.RestartLimit-1, turn); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+	}
 
 	dir := filepath.Join(os.Getenv("HOME"), ".local", "state", "heimdall", "sessions", "omp", id)
+	if !record {
+		dir = t.TempDir() // nothing at the session's own place
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -112,47 +129,34 @@ func testOwnerChatRecovery(t *testing.T, tool, crashAgain bool) {
 	}
 
 	e.start()
-	out := e.reply()
-	if out.Conv != conv || out.ReplyTo != "original" {
-		t.Fatalf("notice target: %+v", out)
-	}
-	if tool {
-		want(t, out, "partly run: write", "Verify before continuing")
-		if strings.Contains(out.Text, "notes.txt") {
-			t.Fatalf("private locator in shared notice: %q", out.Text)
-		}
-	} else {
-		want(t, out, "No tool calls in doubt")
-	}
+	// The run continues silently: only the cut steer's own notice.
 	want(t, e.reply(), "may or may not have received", "includes this message as context")
-	if crashAgain {
-		for attempt := 1; attempt < store.ChatRestartLimit; attempt++ {
-			e.waitInputs(attempt)
-			outcome, _, err := e.st.InboundOutcome(conv, "original")
-			if err != nil || outcome.Turn != turn || outcome.TurnState != store.TurnRunning {
-				t.Fatalf("after restart %d: %+v %v", attempt, outcome, err)
-			}
-			e.waitRecorded()
-			e.stop()
-			e.start()
-			out = e.reply()
-			if attempt+1 < store.ChatRestartLimit {
-				want(t, out, "Heimdall restarted")
-			}
+	if atCap {
+		out := e.reply()
+		want(t, out, "Stopped after 5 tries without progress", "nothing more will run")
+		if out.Conv != conv || out.ReplyTo != "original" {
+			t.Fatalf("give-up target: %+v", out)
 		}
-		want(t, out, "stopped recovery after 3 interruptions")
 		e.noReply(100 * time.Millisecond)
 		outcome, _, err := e.st.InboundOutcome(conv, "original")
-		if err != nil || outcome.Turn != turn || outcome.TurnState != store.TurnInterrupted {
+		if err != nil || outcome.Turn != turn || outcome.TurnState != store.TurnFailed {
 			t.Fatalf("after cap: %+v %v", outcome, err)
 		}
-		if in := fakeharness.Inputs(e.state); len(in) != store.ChatRestartLimit-1 {
+		if in := fakeharness.Inputs(e.state); len(in) != 0 {
 			t.Fatalf("native inputs after cap: %+v", in)
 		}
 		return
 	}
-	out = e.reply()
-	want(t, out, "omp#2 resumed=true", "Heimdall recovered this interrupted turn", "unconfirmed delivery, for context only", "Use the corrected source.")
+	out := e.reply()
+	if !record {
+		want(t, out, "omp#1 resumed=false", "Heimdall continues this request after an interruption")
+		in := fakeharness.Inputs(e.state)
+		if len(in) != 1 || !strings.Contains(in[0].Text, "The original request follows.") || !strings.Contains(in[0].Text, "Continue the investigation.") || !strings.Contains(in[0].Text, "unconfirmed delivery, for context only") {
+			t.Fatalf("fresh continuation input: %+v", in)
+		}
+		return
+	}
+	want(t, out, "omp#2 resumed=true", "Heimdall continues this request after an interruption", "unconfirmed delivery, for context only", "Use the corrected source.")
 	if out.Conv != conv || out.ReplyTo != "original" || out.TurnID != turn {
 		t.Fatalf("answer target or turn: %+v", out)
 	}

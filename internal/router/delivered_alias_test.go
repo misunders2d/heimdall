@@ -82,7 +82,7 @@ func TestAliasedCheckpointResultReachesWarmRecipient(t *testing.T) {
 			}
 			const body = "Synthetic review delivered. No action needed."
 			update := &store.CheckpointUpdate{Complete: true, Through: time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano), State: json.RawMessage(`{}`), Target: live.Conv, Senders: []string{recipient.Key(), source.Key()}, Alerts: []store.Alert{{Key: "review", Revision: "v1", Text: body, To: "tg:101", Conv: target}}}
-			if _, err := e.st.EndTurn(turn, in.Conv, source.Key(), store.TurnEnd{State: store.TurnDone, ItemState: store.InDone, Run: &store.RunEnd{ID: runs[0].ID, Job: job.ID, State: store.RunOK}, Checkpoint: update}); err != nil {
+			if _, err := e.st.EndTurn(turn, 1, in.Conv, source.Key(), store.TurnEnd{State: store.TurnDone, ItemState: store.InDone, Run: &store.RunEnd{ID: runs[0].ID, Job: job.ID, State: store.RunOK}, Checkpoint: update}); err != nil {
 				t.Fatal(err)
 			}
 			e.r.wake(target.Interface)

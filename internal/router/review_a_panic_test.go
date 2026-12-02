@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
+	"github.com/misunders2d/heimdall/internal/fakeharness"
 	"github.com/misunders2d/heimdall/internal/store"
 )
 
@@ -98,8 +99,8 @@ func (e *env) conv(chat string) *conv {
 // conversation's work. Its running turn is stopped and failed, the chat is
 // told once, its slot is free again, and it and every other chat go on.
 func TestConversationPanicFailsOnlyThatChat(t *testing.T) {
-	e, _ := boomEnv(t, 1) // one slot: the next turn needs the one given back
-	e.send(owner, "a", "long WAIT_STEER")
+	e, _ := boomEnv(t, 1)                    // one slot: the next turn needs the one given back
+	e.send(employee, "a", "long WAIT_STEER") // an owner's run continues instead (below)
 	e.waitReadyOn("a", "omp")
 	// An event the loop cannot handle panics on the conversation loop.
 	e.conv("a").events <- doneEvent{}
@@ -112,10 +113,27 @@ func TestConversationPanicFailsOnlyThatChat(t *testing.T) {
 	}
 	e.noReply(500 * time.Millisecond) // the stopped turn sends nothing more
 	// The slot was given back: another chat's turn can take it.
-	e.send(employee, "b", "elsewhere")
+	e.send(owner, "b", "elsewhere")
 	want(t, e.reply(), `last="elsewhere"`)
-	e.send(owner, "a", "again")
+	e.send(employee, "a", "again")
 	want(t, e.reply(), `last="again"`)
+}
+
+// After a panic on its conversation loop, an owner's run continues as the
+// same turn, silently, once its process exited.
+func TestConversationPanicContinuesOwnerRun(t *testing.T) {
+	e, _ := boomEnv(t, 1)
+	e.send(owner, "a", "long WAIT_STEER")
+	e.waitReadyOn("a", "omp")
+	e.conv("a").events <- doneEvent{}
+	// The next attempt gets the request again (a fresh session here).
+	eventuallyTrue(t, "next attempt", func() bool { return len(fakeharness.Inputs(e.state)) == 2 })
+	e.send(owner, "a", "FINISH now")
+	out := e.reply()
+	if out.Text == panicNotice || !strings.Contains(out.Text, "Heimdall continues this request") {
+		t.Fatalf("reply = %+v", out)
+	}
+	e.noReply(300 * time.Millisecond)
 }
 
 // A panic in the turn runner (here interface code it calls) fails that
@@ -123,11 +141,14 @@ func TestConversationPanicFailsOnlyThatChat(t *testing.T) {
 func TestTurnRunnerPanicFailsThatTurn(t *testing.T) {
 	e, b := boomEnv(t, 4)
 	b.note.Store(true)
-	e.send(owner, "a", "hello")
+	e.send(employee, "a", "hello")
 	out := e.reply()
 	want(t, out, "Something went wrong in Heimdall during this turn", "— heimdall")
+	// An owner's run counts each panic as a cutoff without progress.
+	e.send(owner, "o", "hello")
+	want(t, e.reply(), "Stopped after 5 tries without progress")
 	b.note.Store(false)
-	e.send(owner, "a", "again")
+	e.send(employee, "a", "again")
 	want(t, e.reply(), `last="again"`)
 }
 

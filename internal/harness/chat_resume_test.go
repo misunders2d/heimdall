@@ -46,7 +46,7 @@ func TestChatResumeRecordPairsNativeToolCallsAndResults(t *testing.T) {
 			if tc.name == "claude" {
 				arg = "file_path"
 			}
-			if got, tools := ChatResumeRecord(tc.name, l, session, since); got != path || !slices.Equal(tools, []string{"write (" + arg + "=notes.txt)"}) {
+			if got, tools := chatResumeRecord(tc.name, l, session, since); got != path || !slices.Equal(tools, []string{"write (" + arg + "=notes.txt)"}) {
 				t.Fatalf("record %q tools %v", got, tools)
 			}
 		})
@@ -67,7 +67,7 @@ func TestClaudeJournalRecordsToolsWithoutAResumableSession(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if record, tools := ChatResumeRecord("claude", l, id, since); record != "" || !slices.Equal(tools, []string{"Bash (workdir=/scratch/repo, cmd=git)"}) {
+	if record, tools := chatResumeRecord("claude", l, id, since); record != "" || !slices.Equal(tools, []string{"Bash (workdir=/scratch/repo, cmd=git)"}) {
 		t.Fatalf("record %q tools %v", record, tools)
 	}
 	if data, err := os.ReadFile(path); err != nil || strings.Contains(string(data), "private-argument") {
@@ -114,9 +114,55 @@ func TestChatResumeRecordKeepsAbortedToolResultsInDoubt(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if record, actions := ChatResumeRecord(tc.name, l, id, time.Time{}); record != path || !slices.Equal(actions, []string{"bash", "write"}) {
+			if record, actions := chatResumeRecord(tc.name, l, id, time.Time{}); record != path || !slices.Equal(actions, []string{"bash", "write"}) {
 				t.Fatalf("record %q, calls in doubt %v", record, actions)
 			}
 		})
+	}
+}
+
+func chatResumeRecord(name string, l Launch, id string, since time.Time) (string, []string) {
+	r := ReadRunRecord(name, l, id, since, since)
+	return r.Path, r.InDoubt
+}
+
+// A heimdall_scheduler call whose result never arrived is kept as its exact
+// compact request JSON, request_id included, so the next engine can repeat
+// it exactly (the scheduler then answers with the saved result).
+func TestRunRecordKeepsExactSchedulerRequestInDoubt(t *testing.T) {
+	const id = "12345678-aaaa-1234-aaaa-123456789abc"
+	l := Launch{Home: t.TempDir()}
+	path := filepath.Join(l.Home, ".codex/sessions/2026/01/02/rollout-"+id+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	record := `{"type":"response_item","timestamp":"2026-01-02T00:00:00Z","payload":{"type":"function_call","call_id":"done","name":"mcp__heimdall__heimdall_scheduler","arguments":"{\"action\": \"list\"}"}}
+{"type":"response_item","timestamp":"2026-01-02T00:00:00Z","payload":{"type":"function_call_output","call_id":"done","output":"ok"}}
+{"type":"response_item","timestamp":"2026-01-02T00:00:01Z","payload":{"type":"function_call","call_id":"lost","name":"mcp__heimdall__heimdall_scheduler","arguments":"{\"action\": \"pause\", \"id\": \"j1\", \"request_id\": \"pause-7\"}"}}
+`
+	if err := os.WriteFile(path, []byte(record), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := ReadRunRecord("codex", l, id, time.Time{}, time.Time{})
+	if want := []string{`{"action":"pause","id":"j1","request_id":"pause-7"}`}; !slices.Equal(r.Requests, want) {
+		t.Fatalf("requests %q, want %q", r.Requests, want)
+	}
+}
+
+func TestClaudeRunRecordKeepsExactSchedulerRequestInDoubt(t *testing.T) {
+	const id = "12345678-aaaa-1234-aaaa-123456789abc"
+	l := Launch{Home: t.TempDir()}
+	path := filepath.Join(l.Home, ".claude/projects/work/"+id+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	record := `{"type":"assistant","timestamp":"2026-01-02T00:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"lost","name":"mcp__heimdall__heimdall_scheduler","input":{"action":"pause","id":"j1","request_id":"pause-7"}}]}}
+`
+	if err := os.WriteFile(path, []byte(record), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := ReadRunRecord("claude", l, id, time.Time{}, time.Time{})
+	if want := []string{`{"action":"pause","id":"j1","request_id":"pause-7"}`}; !slices.Equal(r.Requests, want) {
+		t.Fatalf("requests %q, want %q", r.Requests, want)
 	}
 }
