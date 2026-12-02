@@ -105,8 +105,8 @@ Rollback: stop the service and reinstall the old binary. If the new release
 added schema steps, the old binary refuses to start ("database schema N is
 newer than this Heimdall"). In that case restore `heimdall.db` and
 `durable.db` from the same backup, together, before starting. Messages and
-replies stored after the backup are lost with it. Turns that a stop cut off
-are reported, never re-run.
+replies stored after the backup are lost with it. Owner runs that a stop cut
+off continue after the start; other turns are reported, never re-run.
 
 ## Watch checkers (recurring checks without an AI turn)
 

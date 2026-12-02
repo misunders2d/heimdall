@@ -20,7 +20,7 @@ Principles:
   - The scheduler adds a store, a due loop, commands and notices.
 - **Runs as its creator.** The creator's role, capabilities and mode are evaluated at every fire, never only at creation.
 - **Never twice.** Enqueue is exactly-once per scheduled slot. Delivery is at-least-once: one duplicate message is possible after a crash, and Heimdall never claims exactly-once.
-- **The model proposes only when asked.** Direct owner person turns in a private chat (a live owner message) apply new jobs and edits with the reply in one transaction; in a group the owner confirms. Non-owners, removals and jobs with `rerun_on_timeout` enabled still require confirmation. With several of the caller's drafts waiting in a conversation, a plain yes (or no) answers every one, one line each; Details lists them (owner, 2026-11-11: no typing ids). Scheduled turns never apply blocks; MCP controls from Heimdall turns never auto-apply. Verified external owner origins and trusted T3 with `manage` (owner, 2026-11-11: "T3 is a trusted source of scheduling") apply create and edit at once, as a direct owner request, since they have no chat to confirm in ([external-origin.md](external-origin.md)).
+- **The model proposes only when asked.** Direct owner person turns in a private chat (a live owner message) apply new jobs and edits with the reply in one transaction; in a group the owner confirms. Non-owners and removals still require confirmation. With several of the caller's drafts waiting in a conversation, a plain yes (or no) answers every one, one line each; Details lists them (owner, 2026-11-11: no typing ids). Scheduled turns never apply blocks; MCP controls from Heimdall turns never auto-apply. Verified external owner origins and trusted T3 with `manage` (owner, 2026-11-11: "T3 is a trusted source of scheduling") apply create and edit at once, as a direct owner request, since they have no chat to confirm in ([external-origin.md](external-origin.md)).
 - **No new service.** One new dependency, `adhocore/gronx`, for cron parsing; the IANA zone data is stdlib `time/tzdata`.
 - **Deterministic detection.** Watches use scripts and cursors; the LLM runs only on a match.
 - **Long work goes elsewhere.** Multi-hour work is delegated to laptops through T3. A job only starts it, and a watch tracks it.
@@ -65,7 +65,7 @@ One JSON object, used by `!job add`, `!job edit` and model drafts (§5). The sam
 | `schedule` | `{"cron": [...]}`: one or more 5-field specs, unioned. `{"every": "15m"}`: fixed duration from creation, UTC arithmetic; minimum 1 min owner, 1 h employee. `{"every": "2w", "at": "12:15", "from": "2026-11-14"}`: N days or weeks, wall-clock stable in `tz`. `{"at": "2026-12-05T08:00"}`: one-off, local time in `tz`. |
 | `tz` | IANA zone name. Default `scheduler.default_tz`. |
 | `to` | Delivery target (§2.3). Default `here`. |
-| `harness` | Empty: the creator-bound source conversation's current `!use` selection at turn start, or the default order when unset; fallback only before the ready signal. A name: that harness only, no fallback (AGENTS.md "Harness choice"). |
+| `harness` | Empty: the creator-bound source conversation's current `!use` selection at turn start, or the default order when unset; fallback only before the ready signal. A name: that harness only, no fallback (AGENTS.md "Harness choice"); an owner's run that is cut off continues on the live order (AGENTS.md "Durable owner runs"). |
 | `quiet` | If the answer is exactly `NO_UPDATE`, nothing is sent and the run is `quiet`. |
 | `grace` | How late a slot may start. Defaults: 2 h recurring, 24 h one-off. |
 | `until` | Expiry date or duration. Optional. (Planned as required for watches; checker watch jobs as built do not require it, §6.0.) |
@@ -188,10 +188,8 @@ Scheduled runs never capture memory (`MEMENTO_PROCESSING=1`). There is no per-jo
 
 - **Retries.** Only failures before the turn's ready signal are retried. That is the same no-side-effects boundary as harness fallback.
   - Backoff 1 min, 5 min, 15 min (±20%), at most 3 retries after the first attempt, all within `grace`.
-  - Timeout and worker lifetime limits fail without retry, even before ready, unless the explicit repeat-safe timeout option below applies. A turn may have produced effects without acknowledging readiness.
-  - Owner agent jobs may set `"rerun_on_timeout":true` together with `"idempotent":true`, explicit `timeout`, `session:"fresh"`, and a platform target (never AgentNet). This asserts that repeating the entire prompt and its effects is safe. It is a rerun, not checkpoint continuation or exactly-once execution.
-  - At most one timeout rerun uses the existing run/slot and durable replay flag. The first execution keeps its configured timeout within ordinary grace, even if queued. A rerun must finish within twice `timeout` from the slot due time, also constrained by grace; native interruption/termination can add shutdown grace. The old native process exits before retry is persisted. No native interrupted session is resumed.
-  - Explicit stop, pause and deletion fence pending retries transactionally. Confirmed removal of the opt-in cancels pending timeout retries. Restart discards timeout retries with a notice; ordinary pre-ready recovery of a first execution stays unchanged. Creator admission and role are checked again at dispatch and turn start. Auth/approval failures and lifetime expiry never trigger a timeout rerun. A repeated hang exhausts the single retry; no semantic progress is inferred.
+  - Timeout and worker lifetime limits fail without a scheduler retry, even before ready: a turn may have produced effects without acknowledging readiness. An owner's agent run is not retried either; it continues as the same run (AGENTS.md, Durable owner runs): the same engine reopens its session when it can, or the next engine starts fresh with a recovery note, until 5 cutoffs in a row without progress.
+  - `rerun_on_timeout` is retired. Old definitions still parse; the field is dropped and ignored. Job stop, removal and pause fence the run's turn in the same transaction, so it is never continued after them.
   - After the ready signal, nothing is replayed except that explicit repeat-safe timeout option.
 - **Always checked:** the answer is not empty (unless it is the quiet token), and the turn ended at the harness's native result event.
 - **Optional `expect` checks:**
@@ -259,9 +257,9 @@ People ask in plain language ("remind me every Monday at 9 to …"). The harness
    ```` ```heimdall-job ```` then a job definition (§2.2), or `{"edit": "<job id>", …changed fields}`, or `{"remove":"<job id>"}`, then ```` ``` ````.
    At most one block per answer. This is a directive with no file path, like the `[react: …]` lines, so the outbox rule that Heimdall never sends a path the model names still holds.
 2. **Strip and validate.** Heimdall removes the block from the delivered answer and validates it with the same validator as `!job add`, under the caller's role rules. Removal checks the same job authority as `!job rm`; unknown or unauthorized IDs produce an error and change nothing.
-3. **Apply or ask.** On direct owner person turns (not scheduled, MCP control or ambient), valid new jobs and edits without `rerun_on_timeout` apply through the same confirmation checks and `confirmDraft`, atomically with the reply. No draft remains. A signed formatted notice shows purpose, human schedule and timezone, destination, and resulting active/paused state. Edits show concise material before/after values; saved instructions are only marked changed. No IDs, raw prompt, cron, engine selection, or operator commands appear in normal notices. The scheduler wakes immediately. Existing cap rules remain: owners uncapped, employees at most ten active/paused jobs.
+3. **Apply or ask.** On direct owner person turns (not scheduled, MCP control or ambient), valid new jobs and edits apply through the same confirmation checks and `confirmDraft`, atomically with the reply. No draft remains. A signed formatted notice shows purpose, human schedule and timezone, destination, and resulting active/paused state. Edits show concise material before/after values; saved instructions are only marked changed. No IDs, raw prompt, cron, engine selection, or operator commands appear in normal notices. The scheduler wakes immediately. Existing cap rules remain: owners uncapped, employees at most ten active/paused jobs.
 
-   For non-owners, removal, or any resulting definition with `rerun_on_timeout` enabled, Heimdall stores a request that expires after 24 h. Its fixed formatted card shows the action, purpose, exact human schedule, timezone, human destination category, and effects. It asks for **Yes** or **No**, with **Details** for full settings. Optional `summary` supplies only bounded private presentation; legacy jobs use an honest fixed fallback. Shared cards omit names, summaries, and saved content. Destination categories derive from the resolved platform target; they never invent a chat name.
+   For non-owners or removal, Heimdall stores a request that expires after 24 h. Its fixed formatted card shows the action, purpose, exact human schedule, timezone, human destination category, and effects. It asks for **Yes** or **No**, with **Details** for full settings. Optional `summary` supplies only bounded private presentation; legacy jobs use an honest fixed fallback. Shared cards omit names, summaries, and saved content. Destination categories derive from the resolved platform target; they never invent a chat name.
 
    Simple cron forms with the same weekday set are expanded into exact daily check times. For example, weekday half-hours from 12:00 through 20:30 plus 20:45 render exactly that union, not an approximation ending at 21:00. Unsupported cron forms say **Custom schedule**; active tasks still show their actual next scheduled check. Exact cron stays in operator Details. Intervals and one-off dates render in words.
 
@@ -280,7 +278,7 @@ This replaces Pi's model-called `schedule_*` tools. With those tools, a prompt-i
 
 Owner, 2026-11-10: "no compromises, heimdall is supposed to handle all the reminders, recurring tasks etc. make sure we're not overcomplicating things. or would you rather suggest thousands of systemd timers that pile up?" Recurring checks are Heimdall jobs, not system timers. This build is the checker part of 3b, simplified; where it differs from §6.1–6.3 below, this section describes the code. Event watches, cursors, `params`, the stdin/stdout JSON contract, debounce, rate caps and prompt mode (output handed to an AI turn) are not built.
 
-- **Job.** `{"name":"Competitor deals","kind":"watch","check":{"checker":"competitor-deals"},"schedule":{"every":"15m"},"to":"slack:C…","overlap":"skip","summary":"…"}`. The job carries only the checker's name, never arguments or a path. Owner jobs only (an employee is refused, at creation and at every fire). Refused on a watch job: `prompt`, `text`, an `agentnet:` target, `checkpoint`, `harness`, `quiet`, `expect`, `idempotent`, `rerun_on_timeout`, `session: job`, an unknown or unusable checker. `timeout` is allowed: 10 s to 10 min, default 60 s. No `until` is required. A model's proposal from a direct owner turn in a private chat applies at once; in a group the confirmation card applies (§5).
+- **Job.** `{"name":"Competitor deals","kind":"watch","check":{"checker":"competitor-deals"},"schedule":{"every":"15m"},"to":"slack:C…","overlap":"skip","summary":"…"}`. The job carries only the checker's name, never arguments or a path. Owner jobs only (an employee is refused, at creation and at every fire). Refused on a watch job: `prompt`, `text`, an `agentnet:` target, `checkpoint`, `harness`, `quiet`, `expect`, `idempotent`, `session: job`, an unknown or unusable checker. `timeout` is allowed: 10 s to 10 min, default 60 s. No `until` is required. A model's proposal from a direct owner turn in a private chat applies at once; in a group the confirmation card applies (§5).
 - **Checkers.** One config key, `scheduler.checkers_dir` (a clean absolute path; unset: watch jobs are refused with that reason). A checker's name is a file name in it matching `^[a-z0-9][a-z0-9-]{0,62}$`, resolved at every run, so a new checker needs no restart. The directory must be a real directory owned by root and not group- or world-writable; the file a regular executable owned by root or the `run_as.owner` account, not group- or world-writable; a symlink only to a file directly in the directory. Anything else fails the run with a fixed cause (and refuses creation or an edit). A checker needing arguments or secrets is a small wrapper script in the directory (deploy/contabo/INSTALL.md).
 - **Run.** As `run_as.owner`, with no arguments and no stdin, in that account's working directory, with an environment rebuilt from the account: `HOME`, `USER`, `PATH`, `LANG` and `TZ` (when Heimdall has them), the identity variables of the creator for the target conversation (`docs/hub-parity.md`) and `MEMENTO_PROCESSING=1`; never `HEIMDALL_*`, `INFISICAL_*` or anything else of Heimdall's. Own process group with `Pdeathsig`; at the time limit the whole group is killed (descendants that left it too); output pipes are waited for at most 5 s after exit or kill, so a child holding stdout cannot hang the run. Stdout is read up to 256 KiB.
 - **Result.** Exit 0 and empty output (after trimming): run `quiet`, nothing sent. Exit 0 and text: the text is delivered to the target as plain text, like a notify job; over 3500 bytes, the first 3500 bytes cut at a UTF-8 boundary plus a last line `… (cut: output too long)`, and the run is `ok`. A non-zero exit, a signal, a timeout, output over 256 KiB, output that is not UTF-8, a process left holding the output, or an unusable checker: run `failed` with a fixed cause; the first stderr line, scrubbed, appears only in private notices and private `!job history`. Single failures send no notice; the `pause_after`-th failure in a row pauses the job with one notice (to the target and the notice chat, §2.3). A creator refusal (§4) keeps its identity notice.
@@ -357,7 +355,8 @@ Illustration only. Existing Pi jobs are recreated by hand after the scheduler sh
 ### 7.2 Restart and crash
 
 - **Interrupted mid-turn.** Startup `Recover` (`internal/store/store.go:674`) marks the turn `interrupted`.
-  - The run becomes `interrupted` and a notice goes out. It is never re-run.
+  - An owner's agent run is not interrupted: it continues as the same run, silently (AGENTS.md, Durable owner runs). A stopped, removed or paused job's run is not continued.
+  - Any other run becomes `interrupted` and a notice goes out. It is never re-run.
   - Exceptions:
     - Interrupted before the ready signal: queued again.
     - `idempotent: true`: one re-run within `grace`.
@@ -487,7 +486,7 @@ Logs carry metadata only: job, run, slot, state, lateness, harness, attempt, cau
 | D5 | AgentNet delivery | A job may carry `to: agentnet:<address>`. The agent delivers with the CLI; Heimdall posts nothing to chat on success and posts failure or missing-marker notices to the creator. Owner jobs only. No AgentNet interface. |
 | D6 | AgentNet peers creating jobs | No. Technical call. |
 | D8 | Memory for scheduled runs | Never captured (`MEMENTO_PROCESSING=1`); no opt-in. |
-| D9 | Interrupted runs | Never re-run, except before the ready signal or with `idempotent: true` (one re-run within grace). Technical call. |
+| D9 | Interrupted runs | An owner's agent run continues as the same run. Others are never re-run, except before the ready signal or with `idempotent: true` (one re-run within grace). Technical call. |
 
 Defaults:
 - `max_concurrent` 2, `per_creator` 1;
@@ -579,7 +578,7 @@ All run with `go vet ./...` and `go test -race ./...`, using fake clocks and fak
 
 **Recovery**
 - Crash after a run is created but before it starts: it runs if within grace, else is missed.
-- Crash mid-turn: interrupted, notice, no re-run.
+- Crash mid-turn: an owner's agent run continues as the same run; any other is interrupted, notice, no re-run.
 - `idempotent`: exactly one re-run.
 - Interrupted before the ready signal: queued again.
 - A persisted outbound row is delivered after restart.
@@ -675,7 +674,7 @@ Use a scratch config and data directory outside the repo, a separate test bot (n
 3. **Create, two ways.** With `!job add`, and with a natural-language owner request → immediate activation (employee or removal/repeat-safe request → draft card → `!job confirm`). `!job show` gives the right next-3 fires in the default zone.
 4. **Fire.** A one-minute owner job fires and delivers to its target; `!job history` shows `ok`. A quiet job sends nothing. A `notify` job sends its text.
 5. **Target separate from creation.** A job created in a private chat with a group target delivers to the group, and its notices go to the private chat.
-6. **Crash.** `kill -9` during a run, then restart: interrupted notice, no re-run. A run created but not started, still within grace, runs after the restart.
+6. **Crash.** `kill -9` during a run, then restart: an owner's agent run continues silently as the same run; any other gets the interrupted notice, no re-run. A run created but not started, still within grace, runs after the restart.
 7. **Drain and health.** `heimdall drain` exits 0 when idle. `heimdall sched health` is clean, then flags a deliberately overdue job.
 8. **Employee.** A test employee job runs on employee Pi as the employee account. Without sign-in: failed, sign-in notice, paused after 3.
 9. **D3.** With the scheduler enabled, an owner Pi turn lists no `schedule_*` tools. With it disabled, they are back.
@@ -703,8 +702,8 @@ For 3b, add:
   - `Private=false`; no `owner_slack`; `MEMENTO_PROCESSING=1`;
   - a fresh session by default;
   - no progress messages.
-- Retry only before the ready signal. Interrupted runs are never re-run, except `idempotent` jobs (once).
-- Models propose jobs only when asked, through the answer block. Direct owner new jobs and edits from a live private-chat message apply atomically with the reply (in a group the owner confirms); non-owners, removals and `rerun_on_timeout` jobs require confirmation in the same conversation within 24 h; a bare yes or no answers all of the caller's drafts there. Blocks from scheduled turns are ignored; MCP controls from Heimdall turns never auto-apply; external owner origins and trusted T3 with `manage` apply create/edit at once.
+- Retry only before the ready signal. An owner's agent run that is cut off continues as the same run; other interrupted runs are never re-run, except `idempotent` jobs (once).
+- Models propose jobs only when asked, through the answer block. Direct owner new jobs and edits from a live private-chat message apply atomically with the reply (in a group the owner confirms); non-owners and removals require confirmation in the same conversation within 24 h; a bare yes or no answers all of the caller's drafts there. Blocks from scheduled turns are ignored; MCP controls from Heimdall turns never auto-apply; external owner origins and trusted T3 with `manage` apply create/edit at once.
 - Notices are fixed templates ending `— heimdall`; no model text in shared channels.
 - AgentNet: owner jobs may name an address; the agent delivers; Heimdall never talks to AgentNet.
 - Watches: deterministic checkers from config only, running as the creator, with an expiry. One Slack consumer and one Telegram poller.
@@ -762,7 +761,7 @@ References are to `extensions/scheduler.ts` on `origin/hub` 956955e.
 | 30 s polling | `:31` | Sleep until due; wake on change. |
 | One job at a time globally | `:32` | `max_concurrent` 2 inside `max_parallel`. |
 | Grace 24 h / 2 h; skip beyond grace with a notice | `:33-34`, `:858-877` | Kept. |
-| Stale "running" at startup: notify, never re-run | `:333-393` | Kept, through `Recover`; plus `idempotent`. |
+| Stale "running" at startup: notify, never re-run | `:333-393` | Kept, through `Recover`, except owner agent runs, which continue; plus `idempotent`. |
 | Delivery receipt; never replay | `:186-199`, `:758` | `UNIQUE(job_id, slot)` plus outbound reconciliation. |
 | Fresh session per fire | `:559-562` | Kept (default). |
 | Retries with an LLM recovery prompt and read-only replay | `:499-530`, `:912-968` | Dropped; retry only before the ready signal. |
