@@ -295,18 +295,18 @@ the `heimdall-live` unit.
   owner's scheduled agent run (not watch checks, reviews or MCP controls)
   continue as the same turn when an attempt is cut off: a restart or crash,
   its time limit, an engine failure or a step its safety check refused, a
-  recovered panic. The same engine reopens its session when the native
-  record allows; otherwise the next engine in the live `harness_order`
-  (wrapping; the first engine, a pin included, is stored with the turn)
-  starts fresh with the recovery note, the calls in doubt ("interrupted,
-  outcome unknown: check the real effect before repeating"), the exact
-  request of an interrupted scheduler call (repeated with its `request_id`
-  it returns the saved result), replies already delivered and the run's
-  stored messages: the original input and accepted steers, with their
-  files. After a refusal or engine failure only an engine that has not
-  failed in this run continues it; with none left the run ends as that
-  attempt did, with its one line. The continuing engine decides; nothing is
-  held. Never continued: a stop or reset (committed before the stop; a stop
+  recovered panic. The next attempt runs on the same engine (the first, a
+  pin included, is stored with the turn) and reopens its session when the
+  native record allows. After a refusal or engine failure it runs on the
+  next engine in the live `harness_order` (wrapping) that has not failed in
+  this run; with none left the run ends as that attempt did, with its one
+  line. A fresh session gets the recovery note, the calls in doubt
+  ("interrupted, outcome unknown: check the real effect before
+  repeating"), the exact request of an interrupted scheduler call
+  (repeated with its `request_id` it returns the saved result), replies
+  already delivered and the run's stored messages: the original input and
+  accepted steers, with their files. The continuing engine decides;
+  nothing is held. Never continued: a stop or reset (committed before the stop; a stop
   that cannot be recorded is refused), job stop, removal or pause, an
   approval or sign-in only the person can give, a conversation too long to
   send again, an admission, identity or OS-account refusal. One fence: once
