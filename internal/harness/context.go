@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+
+	"github.com/misunders2d/heimdall/internal/core"
 )
 
 //go:embed native-context.ts
@@ -64,20 +66,37 @@ func stageContext(dir, prompt, context string) (string, error) {
 
 // ContextHook is a Claude UserPromptSubmit hook. It returns only additionalContext;
 // native prompt and native user transcript remain untouched.
-func ContextHook(in io.Reader, out io.Writer) error {
+//
+// A prompt without a staged handover passes through unchanged: Claude submits
+// its own prompts too (background task notifications, for example), and
+// blocking them loses the answer (owner, 2026-12-02: "it must not block
+// anything for me"). Only strict hooks, installed for non-owner launches, fail
+// closed on a missing match or an unreadable handover.
+func ContextHook(in io.Reader, out io.Writer, strict bool) error {
+	context, err := lookupContext(in)
+	if err != nil {
+		if strict {
+			return err
+		}
+		return nil
+	}
+	return json.NewEncoder(out).Encode(map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "UserPromptSubmit", "additionalContext": context}})
+}
+
+func lookupContext(in io.Reader) (string, error) {
 	var event struct {
 		Prompt string `json:"prompt"`
 	}
 	if err := json.NewDecoder(io.LimitReader(in, 16<<20)).Decode(&event); err != nil {
-		return err
+		return "", err
 	}
 	dir := os.Getenv("HD_CONTEXT_DIR")
 	if dir == "" {
-		return errors.New("native context directory missing")
+		return "", errors.New("native context directory missing")
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		return "", err
 	}
 	sum := sha256.Sum256([]byte(event.Prompt))
 	for _, entry := range entries {
@@ -87,21 +106,21 @@ func ContextHook(in io.Reader, out io.Writer) error {
 		path := filepath.Join(dir, entry.Name())
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return err
+			return "", err
 		}
 		var c inputContext
 		if err := json.Unmarshal(data, &c); err != nil {
-			return err
+			return "", err
 		}
 		if c.Prompt != event.Prompt {
 			continue
 		}
 		if err := os.Remove(path); err != nil {
-			return err
+			return "", err
 		}
-		return json.NewEncoder(out).Encode(map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "UserPromptSubmit", "additionalContext": c.Context}})
+		return c.Context, nil
 	}
-	return errors.New("native input context unavailable")
+	return "", errors.New("native input context unavailable")
 }
 
 func prepareContext(s Spec, args []string) (string, []string, error) {
@@ -143,6 +162,13 @@ func prepareContext(s Spec, args []string) (string, []string, error) {
 			return "", nil, err
 		}
 		command := "'" + strings.ReplaceAll(exe, "'", "'\\''") + "' hook input-context"
+		// Owner prompts never block on this hook, not even when it cannot run.
+		// Every other launch (employees) keeps the fail-closed handover.
+		contextHook := map[string]any{"type": "command", "command": command}
+		if s.Caller.Role != core.RoleOwner {
+			contextHook["command"] = command + " --strict"
+			contextHook["onFailure"] = "block"
+		}
 		// Merge all CLI settings so employee and owner Slack guards stay installed.
 		settings := map[string]any{}
 		filtered := []string{}
@@ -177,7 +203,7 @@ func prepareContext(s Spec, args []string) (string, []string, error) {
 			hooks = map[string]any{}
 		}
 		old, _ := hooks["UserPromptSubmit"].([]any)
-		hooks["UserPromptSubmit"] = append(old, map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command, "onFailure": "block"}}})
+		hooks["UserPromptSubmit"] = append(old, map[string]any{"hooks": []any{contextHook}})
 		if s.RecordClaudeTools {
 			path := claudeToolPath(s.Launch, s.Session.ID)
 			recorder := "'" + strings.ReplaceAll(exe, "'", "'\\''") + "' hook chat-tool '" + strings.ReplaceAll(path, "'", "'\\''") + "'"
