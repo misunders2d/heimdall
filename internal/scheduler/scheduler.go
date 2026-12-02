@@ -225,6 +225,17 @@ func (s *Scheduler) held(now time.Time) bool {
 	return hold > now.UnixMilli()
 }
 
+// MayContinue reports whether a run its time limit stopped may go on in its
+// own native session: it is still the job's current running run (same
+// version; the job active, or paused with this a manual run) and no drain
+// holds new work. Read-only.
+func (s *Scheduler) MayContinue(t *Turn) bool {
+	r, rerr := s.st.Run(t.Run)
+	j, ok, jerr := s.st.Job(t.Job)
+	return rerr == nil && jerr == nil && ok && r.State == store.RunRunning && r.Version == j.Version &&
+		(j.State == store.JobActive || j.State == store.JobPaused && r.Trigger == "manual") && !s.held(s.now())
+}
+
 func parse(j store.Job) (Def, *schedule.Schedule, error) {
 	var d Def
 	if err := json.Unmarshal([]byte(j.Def), &d); err != nil {
@@ -789,6 +800,7 @@ type Outcome struct {
 	Tools      []string // native tool names seen
 	ToolErrors []string // completed native failures invalidate checkpoint scans
 	SignIn     []string // services a tool result said need a sign-in (harness.Progress.SignIn)
+	Overtime   int      // times the run was continued in its session after its time limit
 }
 
 var (
@@ -840,7 +852,15 @@ func (s *Scheduler) End(o Outcome) store.TurnEnd {
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, "creator refused"
 		run, e.Notices = s.refusal(j, t.Def, r, "admission or role changed")
 	case res.Cancelled && res.Cause.Limited():
-		fail(string(res.Cause))
+		cause := string(res.Cause)
+		if o.Overtime > 0 {
+			n := "1 time"
+			if o.Overtime != 1 {
+				n = fmt.Sprintf("%d times", o.Overtime)
+			}
+			cause = fmt.Sprintf("%s again after it was continued %s from where it stopped", res.Cause, n)
+		}
+		fail(cause)
 		role, admitted := s.access.Role(j.Creator)
 		persisted, _ := s.st.Run(t.Run)
 		retryDisabled := strings.HasPrefix(persisted.Cause, "timeout retry disabled")

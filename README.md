@@ -360,7 +360,8 @@ counts running turns; above 1, one slot is reserved for the owner's live
 turns. A caller who must wait for a slot is told once ("Queued — starting
 when a slot frees. — heimdall"). Optional `harness` limits: `idle_timeout_seconds` (900),
 `max_lifetime_seconds` (14400), `max_warm` (8 idle workers, LRU),
-`run_timeout_seconds` (1200). Changed launch identity/settings, reset or
+`run_timeout_seconds` (1200; a turn that hits it after starting is continued
+in its own session, at most twice). Changed launch identity/settings, reset or
 harness selection discards workers. `!status` shows warm harnesses and idle ages.
 Stop uses native interrupt, discards the unclean session and sends one reply.
 At shutdown all processes receive SIGTERM, then SIGKILL after 5 s if needed;

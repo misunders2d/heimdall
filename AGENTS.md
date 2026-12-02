@@ -269,6 +269,20 @@ the `heimdall-live` unit.
   only (owner, 2026-11-10: no engine/session notes in chat). Outbound delivery is at-least-once: a crash
   between a successful platform send and its local acknowledgement can repeat
   that one message. Say so; never claim exactly-once.
+  Time-limit continuation (owner, 2026-12-02: "so you prefer to just drop
+  the work mid-turn?"): a chat turn or job run its time limit
+  (`run_timeout_seconds`, a job's `timeout`, worker lifetime) stops after
+  it started is continued, not dropped: the same engine resumes the same
+  native session (the one exception to the clean-resume rule) with one
+  fixed input telling it to check what it already did and finish, and a
+  fresh limit; at most 2 times (`harness.OvertimeResumes`), then the usual
+  failure says it was continued N times. Nothing is re-sent: the reply goes
+  out once, when the turn ends. Live chats get one line ("Took longer than
+  its limit; continuing where it stopped. — heimdall"); jobs none. Never for
+  a stop, reset, shutdown, a turn that never started or whose engine
+  reported no session, recoveries, reviews and durable wakes (durable
+  continues cut-off wakes itself), `rerun_on_timeout` jobs, or a job run no
+  longer current or held by a drain.
   A failed turn-end write is retried 5 times (backoff from 250 ms); if it
   never succeeds the answer text is sent once directly (no files) and the
   turn is left for restart recovery; its "sent" record is retried until it
@@ -303,7 +317,8 @@ the `heimdall-live` unit.
     Shared native policy hooks remain enabled; `owner_slack` stays live-only.
     A fresh session by
     default; no progress messages; never a warm worker.
-  - Retry only before the ready signal, except explicit owner-only
+  - Retry only before the ready signal (a run its time limit stopped after
+    it started is continued in its session, see Reliability), except explicit owner-only
     `rerun_on_timeout` jobs: declared idempotent, fresh session, explicit
     timeout, platform target; one repeat-safe rerun within twice the timeout
     from due time, after old process exit. Stop/pause/delete fence retries;

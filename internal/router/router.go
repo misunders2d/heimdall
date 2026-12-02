@@ -685,6 +685,12 @@ type turn struct {
 	// fallbackNote tells that engine why (read by runTurn).
 	fellBack     bool
 	fallbackNote string
+	// overtime counts the times this turn was continued in its own native
+	// session (overtimeSession) after its time limit; overtimeEnd is the
+	// limit's end, kept for when a continuation cannot start (loop-owned).
+	overtime        int
+	overtimeSession string
+	overtimeEnd     *doneEvent
 	// The first prompt, kept for a handover: building it again would react
 	// twice and find the attachments already handed over (runner-owned).
 	firstPrompt string
@@ -1796,6 +1802,11 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 		case err != nil:
 			notes = append(notes, h+": session lookup failed: "+err.Error())
 			continue
+		case t.overtime > 0:
+			// Continued after its time limit: the same native session, even
+			// though its last turn did not finish cleanly, and never a
+			// retained process (the limit stopped it).
+			sess, liveWorker = harness.Session{ID: t.overtimeSession, Resume: true}, nil
 		case t.resume != nil:
 			if t.resume.Session != prev {
 				continue
@@ -1813,7 +1824,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 			}
 		}
 		var sessionNote, ownerInputs string
-		if t.resume == nil {
+		if t.resume == nil && t.overtime == 0 {
 			sessionNote = c.sessionPointer(t, h, sess, launch, batch[0].row.MCPControl)
 			ownerInputs = c.ownerRequestContext(t, h, sess, prev, clean, batch[0].row.Inbound)
 		}
@@ -1927,6 +1938,15 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item) {
 		}
 		if ownerInputs != "" {
 			turnContext = strings.TrimSpace(ownerInputs + "\n\n" + turnContext)
+		}
+		if t.overtime > 0 {
+			// The session already holds the request, its notes and pictures:
+			// it gets only the continuation, with the outbox note and the
+			// verified identity frame as context.
+			nativePrompt, turnContext, images = overtimeInput, c.overtimeContext(t, batch), nil
+			if h != "codex" && h != "claude" && h != "pi" && turnContext != "" {
+				nativePrompt, turnContext = nativePrompt+"\n\n"+turnContext, ""
+			}
 		}
 		var notify func(string)
 		if t.job == nil && t.review == nil {
@@ -2297,6 +2317,17 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		c.fallBack(ctx, t, d, next, line, note)
 		return
 	}
+	if c.overtimeResume(ctx, t, d) {
+		return
+	}
+	if e := t.overtimeEnd; e != nil && d.harness == "" && !d.refused && d.identity == nil && !d.panicked && !t.stopped.Load() {
+		// The continuation could not start: the turn ends as its time limit
+		// ended it, with the reason as a note. Never a from-scratch retry.
+		end := *e
+		end.notes = append(slices.Clone(end.notes), d.notes...)
+		t.done, d = &end, &end
+		t.overtime-- // count only the continuations that ran
+	}
 	c.stopTyping(t)
 	t.mu.Lock()
 	run := t.run
@@ -2411,6 +2442,9 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 	case res.Cancelled && res.Cause.Limited():
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, string(res.Cause)
 		text = "⏱ This took too long, so it was stopped. Some of it may already be done and nothing was repeated; check before asking again. Your next message starts fresh.\n— heimdall"
+		if t.overtime > 0 {
+			text = fmt.Sprintf("⏱ This hit its time limit again after it was continued %s, so it was stopped. Some of it may already be done and nothing was repeated; check before asking again. Your next message starts fresh.\n— heimdall", overtimes(t.overtime))
+		}
 	case d.panicked:
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, "internal error"
 		text = "⚠ Something went wrong in Heimdall during this turn. It was stopped and not re-run; resend if still needed."
@@ -2587,7 +2621,7 @@ func (c *conv) jobEnd(t *turn, d *doneEvent, res harness.Result) store.TurnEnd {
 	// Structured checkpoint state is persisted too; apply the same existing
 	// secret/callback redaction before the scheduler parses any result fields.
 	res.Answer = c.r.scrub(stripHarnessTag(res.Answer, d.harness))
-	e := c.r.opt.Jobs.End(scheduler.Outcome{Turn: t.job, TurnID: t.id, Harness: d.harness, Result: res, Stopped: t.stopped.Load(), Refused: d.refused, Identity: d.identity, Notes: d.notes, Files: files, Tools: tools, ToolErrors: toolErrors, SignIn: signIn})
+	e := c.r.opt.Jobs.End(scheduler.Outcome{Turn: t.job, TurnID: t.id, Harness: d.harness, Result: res, Stopped: t.stopped.Load(), Refused: d.refused, Identity: d.identity, Notes: d.notes, Files: files, Tools: tools, ToolErrors: toolErrors, SignIn: signIn, Overtime: t.overtime})
 	e.Harness, e.Session, e.Clean = d.harness, res.SessionID, e.State == store.TurnDone && !res.Unclean
 	if e.Reply != nil {
 		e.Reply.Text = c.r.scrub(e.Reply.Text)

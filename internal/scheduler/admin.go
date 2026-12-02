@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
+	"github.com/misunders2d/heimdall/internal/harness"
 	"github.com/misunders2d/heimdall/internal/store"
 )
 
@@ -91,6 +92,11 @@ func (s *Scheduler) Health(runTimeout time.Duration) Health {
 			limit := runTimeout
 			if t, err := span(d.Timeout); err == nil && d.Timeout != "" {
 				limit = t
+			}
+			if !d.RerunOnTimeout {
+				// A run may be continued after its limit (harness.OvertimeResumes),
+				// each time with a fresh limit.
+				limit *= 1 + harness.OvertimeResumes
 			}
 			if r.State == store.RunRunning && !r.Started.IsZero() && now.Sub(r.Started) > limit+time.Minute {
 				issue("job %s: run %d is past its timeout", j.ID, r.ID)

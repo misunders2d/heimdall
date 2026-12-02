@@ -192,8 +192,13 @@ func inlineImages(images []Image) []map[string]any {
 }
 
 // EndCause distinguishes a user cancellation from a resource limit. It is
-// metadata, never permission to replay a turn or resume an interrupted session.
+// metadata, never permission to replay a turn. Only the router's bounded
+// time-limit continuation (OvertimeResumes) resumes a limited session.
 type EndCause string
+
+// OvertimeResumes is how many times a turn that hit its time limit after it
+// started is continued in its own native session before it fails.
+const OvertimeResumes = 2
 
 const (
 	CauseStop     EndCause = "stop"

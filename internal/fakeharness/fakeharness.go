@@ -22,7 +22,8 @@
 //	WAIT_STEER     wait for steering input until one contains FINISH (10s cap)
 //	NOACK          (in a pi/omp steer) take the steer, create STATE/steer-held
 //	               and never acknowledge it
-//	SLEEP          stay busy for 30 seconds
+//	SLEEP          stay busy for 30 seconds; while STATE/sleep-always
+//	               exists, every turn does
 //	ASK_HUMAN      request native approval/input
 //	SIGNIN_NEEDED  (pi/omp) run a google_gmail_search tool whose result is
 //	               the employee Google runtime's auth_needed (an ordinary
@@ -571,6 +572,9 @@ func (f *fake) session(path string, mustExist bool) error {
 
 func (f *fake) busy(steer func() bool) {
 	if f.has("SLEEP") {
+		time.Sleep(30 * time.Second)
+	}
+	if _, err := os.Stat(filepath.Join(f.state, "sleep-always")); err == nil {
 		time.Sleep(30 * time.Second)
 	}
 	if f.has("WAIT_STEER") {
