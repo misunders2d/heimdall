@@ -141,7 +141,11 @@ func (f *fake) warm() {
 				if strings.Contains(text, "BG_TERMINAL_ONLY") {
 					return
 				}
-				f.emit(map[string]any{"type": "system", "subtype": "task_notification", "session_id": session, "task_id": task, "run_id": runID, "summary": "Synthetic background task completed"})
+				notification := map[string]any{"type": "system", "subtype": "task_notification", "session_id": session, "task_id": task, "run_id": runID, "summary": "Synthetic background task completed"}
+				lateNotification := strings.Contains(text, "BG_LATE_NOTIFICATION")
+				if !lateNotification {
+					f.emit(notification)
+				}
 				answer := "BACKGROUND_DELIVERED"
 				if strings.Contains(text, "BG_JOB") {
 					answer += "\n```heimdall-job\n{\"name\":\"unsolicited\",\"schedule\":{\"every\":\"1h\"},\"kind\":\"notify\",\"text\":\"no\",\"tz\":\"UTC\",\"to\":\"here\"}\n```"
@@ -157,6 +161,9 @@ func (f *fake) warm() {
 					}
 				}
 				f.emit(map[string]any{"type": "assistant", "session_id": session, "parent_tool_use_id": nil, "message": map[string]any{"role": "assistant", "id": "background-" + task, "content": []any{map[string]any{"type": "text", "text": answer}}}})
+				if lateNotification {
+					f.emit(notification)
+				}
 				if strings.Contains(text, "BG_NORESULT") {
 					return
 				}

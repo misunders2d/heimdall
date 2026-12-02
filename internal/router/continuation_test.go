@@ -46,6 +46,27 @@ func TestNativeBetweenTurnDelivery(t *testing.T) {
 	}
 }
 
+func TestNativeLateNotificationStopsTyping(t *testing.T) {
+	e := continuationEnv(t, "telegram")
+	e.stop()
+	stopOnce.Delete(e.st)
+	e.opt.TypingEvery = 20 * time.Millisecond
+	e.start()
+	conv := core.ConvKey{Interface: "telegram", Chat: "42"}
+	e.sendIn(core.Principal{Platform: "fake", ID: "owner"}, conv, "BACKGROUND BG_LATE_NOTIFICATION")
+	want(t, e.reply(), "turn=1")
+	eventuallyTrue(t, "typing while the task runs", func() bool { return e.f.typed.Load() > 0 })
+	want(t, e.reply(), "BACKGROUND_DELIVERED")
+	// Let in-flight typing calls drain, then check across several ticks.
+	time.Sleep(3 * e.opt.TypingEvery)
+	before := e.f.typed.Load()
+	time.Sleep(5 * e.opt.TypingEvery)
+	if after := e.f.typed.Load(); after != before {
+		t.Errorf("typing continued after the background result: %d → %d", before, after)
+	}
+	assertNoRunningNative(t, e)
+}
+
 func TestNativeCompletionBeforeNewInputReplay(t *testing.T) {
 	e := continuationEnv(t, "telegram")
 	conv := core.ConvKey{Interface: "telegram", Chat: "42"}

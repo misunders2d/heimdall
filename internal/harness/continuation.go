@@ -433,12 +433,10 @@ func (w *worker) claudeLineLocked(raw []byte) {
 			b.readyOnce.Do(func() { close(b.ready) })
 			b.mu.Unlock()
 		}
-		if bridgeDone(w.current.bridge) && len(w.continuing) == 0 && w.background == nil {
-			w.background = w.passiveLocked(w.current)
-		}
 		w.telemetry.event("claude", raw, w.current.progress)
 		// Results carry the native origin. Delay assistant blocks until that
 		// boundary so an autonomous answer cannot contaminate a pending user run.
+		// Task lifecycle events or the result itself open the detached turn.
 		if w.frameBytes+len(raw) > lineMax {
 			w.lossLocked("native answer buffering exceeded the size bound")
 			w.current.bridge.(*claudeStreamBridge).fail("Claude answer buffering exceeded the size bound")
@@ -495,10 +493,6 @@ func (w *worker) claudeLineLocked(raw []byte) {
 			p = w.continuing[nativeKey]
 			if p != nil {
 				delete(w.continuing, nativeKey)
-			}
-			if p == nil {
-				p = w.background
-				w.background = nil
 			}
 			if p == nil {
 				p = w.passiveLocked(source)
