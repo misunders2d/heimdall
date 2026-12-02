@@ -448,10 +448,11 @@ whoever types, so list `local:...` owners only in test configs.
 - Conversation key = interface + chat + thread; one turn at a time per key.
 - Inbound and outbound queues are persisted in SQLite before acknowledging.
 - An owner's live chat turn or scheduled agent run continues as the same
-  turn after a restart, crash, time limit, engine failure or refusal: the
-  same engine's session when it can be reopened, otherwise the next engine
-  in the harness order with a recovery note (never one that already failed
-  or refused in this run). Stop and reset are final; 5
+  turn after a restart, crash, time limit, engine failure or refusal: on
+  the same engine (its session reopened when it can be, else fresh with a
+  recovery note), or after a failure or refusal on the next engine in the
+  harness order that has not failed in this run; with none left the run
+  ends with that attempt's line. Stop and reset are final; 5
   cutoffs in a row without progress end it with one line.
 - Any other turn interrupted by a restart is reported to its chat, never
   re-run.
