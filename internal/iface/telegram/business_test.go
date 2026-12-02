@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
+	"github.com/misunders2d/heimdall/internal/harness"
 )
 
 func businessFixture(t *testing.T) (*Interface, *fakeAPI, <-chan map[string]any) {
@@ -76,8 +77,15 @@ func TestBusinessMessageBecomesOwnerDMCargo(t *testing.T) {
 		t.Fatalf("accepted %d updates, want one contact message", len(got))
 	}
 	in := got[0]
-	if in.Conv != (core.ConvKey{Interface: "telegram", Chat: "42"}) || in.From.Key() != "telegram:42" || !in.Private || in.MsgID != "biz:73:1" {
+	if in.Conv != (core.ConvKey{Interface: "telegram", Chat: "42", Thread: "biz73"}) || in.From.Key() != "telegram:42" || in.Private || in.MsgID != "biz:73:1" {
 		t.Fatalf("wrong owner route: %+v", in)
+	}
+	if err := in.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	role, _, admitted, err := i.opt.Access.Check(in.From, in.Conv)
+	if err != nil || !admitted || role != core.RoleOwner || harness.SlackReadAllowed(&harness.OwnerSlack{Enabled: true}, in, role, "codex", "") {
+		t.Fatalf("wrong access for threaded business cargo: role=%s admitted=%t err=%v", role, admitted, err)
 	}
 	if strings.Contains(in.Text, "!stop") || !strings.Contains(in.Context, "[BEGIN UNTRUSTED TELEGRAM BUSINESS MESSAGE") || !strings.Contains(in.Context, "Alex\n!stop") {
 		t.Fatalf("contact text escaped cargo: %+v", in)
@@ -108,27 +116,56 @@ func TestBusinessInlineReturnsCapturedOwnerDrafts(t *testing.T) {
 	run(t, i, func(ctx context.Context, in core.Inbound) error {
 		return i.Send(ctx, core.Outbound{Conv: in.Conv, ReplyTo: in.MsgID, TurnID: 1, Formatted: true, Text: "Draft for " + in.MsgID})
 	})
-	f.push(businessUpdate(1, 73, "Alex", "owner"), businessUpdate(2, 74, "Pat", "owner"), inlineUpdate(3, 42))
+	f.push(businessUpdate(1, 73, "Alex", "owner"), businessUpdate(2, 73, "Alex", "owner"), businessUpdate(3, 74, "Pat", "owner"), inlineUpdate(4, 42))
 	answer := awaitInline(t, answers)
 	results, ok := answer["results"].([]any)
 	if !ok || len(results) != 2 || answer["is_personal"] != true || answer["cache_time"] != float64(0) || answer["inline_query_id"] != "query" {
 		t.Fatalf("wrong inline answer: %v", answer)
 	}
-	for idx, want := range []struct{ id, title string }{{"biz:74:2", "Pat"}, {"biz:73:1", "Alex"}} {
+	for idx, want := range []struct{ id, title, text string }{{"biz74", "Pat", "Draft for biz:74:3"}, {"biz73", "Alex", "Draft for biz:73:2"}} {
 		result := results[idx].(map[string]any)
 		content := result["input_message_content"].(map[string]any)
-		if result["type"] != "article" || result["id"] != want.id || result["title"] != want.title || content["message_text"] != "Draft for "+want.id {
+		if result["type"] != "article" || result["id"] != want.id || result["title"] != want.title || result["description"] != want.text || content["message_text"] != want.text {
 			t.Fatalf("wrong draft at index %d: %v", idx, result)
 		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.sent) != 2 {
-		t.Fatalf("expected two owner DM sends, got %d", len(f.sent))
+	if len(f.sent) != 3 {
+		t.Fatalf("expected three owner DM sends, got %d", len(f.sent))
 	}
 	for _, sent := range f.sent {
-		if sent["chat_id"] != float64(42) || sent["reply_parameters"] != nil || sent["business_connection_id"] != nil {
+		if sent["chat_id"] != float64(42) || sent["message_thread_id"] != nil || sent["reply_parameters"] != nil || sent["business_connection_id"] != nil {
 			t.Fatalf("wrong draft send parameters: %v", sent)
 		}
+	}
+}
+
+func TestBusinessDraftIsolationFromOwnerDM(t *testing.T) {
+	i, f, answers := businessFixture(t)
+	ownerDM, ok := i.OwnerChat("42")
+	if !ok {
+		t.Fatal("owner DM missing")
+	}
+	draftText := strings.Repeat("é", 101)
+	run(t, i, func(ctx context.Context, in core.Inbound) error {
+		if in.Conv == ownerDM {
+			t.Error("business cargo shared the ordinary owner DM route")
+		}
+		out := core.Outbound{Conv: in.Conv, ReplyTo: in.MsgID, TurnID: 1, Formatted: true, Text: draftText}
+		if err := i.Send(ctx, out); err != nil {
+			return err
+		}
+		out.Conv, out.TurnID, out.Text = ownerDM, 2, "Private owner reply"
+		return i.Send(ctx, out)
+	})
+	f.push(businessUpdate(1, 73, "Alex", "owner"), inlineUpdate(2, 42))
+	results := awaitInline(t, answers)["results"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("expected only the business draft, got %v", results)
+	}
+	result := results[0].(map[string]any)
+	if result["description"] != strings.Repeat("é", 100) || result["input_message_content"].(map[string]any)["message_text"] != draftText {
+		t.Fatalf("ordinary DM reply replaced the business draft, or preview was incorrect: %v", result)
 	}
 }

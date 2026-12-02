@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -91,7 +92,10 @@ type Interface struct {
 	// the same moment; they belong to the comment's turn.
 	addressedAt map[string]int64
 	draftMu     sync.Mutex
-	drafts      []struct{ ID, Owner, Title, Text string }
+	drafts      map[core.ConvKey]struct {
+		Title, Text string
+		At          time.Time
+	}
 }
 
 // albumMemory is how long an addressed album's later parts are taken.
@@ -524,23 +528,49 @@ func (t *Interface) businessInbound(ctx context.Context, m *message) (core.Inbou
 	if err != nil || !admitted || !connection.Enabled || m.From.ID == connection.User.ID {
 		return core.Inbound{}, err
 	}
+	conv.Thread = "biz" + strconv.FormatInt(m.Chat.ID, 10)
+	// The store deduplicates message IDs across all threads in the owner DM.
 	id := fmt.Sprintf("biz:%d:%d", m.Chat.ID, m.MessageID)
 	title := or(strings.TrimSpace(m.From.FirstName+" "+m.From.LastName), "Telegram contact")
 	t.draftMu.Lock()
-	t.drafts = append(t.drafts[max(0, len(t.drafts)-49):], struct{ ID, Owner, Title, Text string }{ID: id, Owner: owner.ID, Title: title})
+	if t.drafts == nil {
+		t.drafts = make(map[core.ConvKey]struct {
+			Title, Text string
+			At          time.Time
+		})
+	}
+	draft := t.drafts[conv]
+	draft.Title = title
+	if draft.At.IsZero() {
+		draft.At = time.Now()
+	}
+	t.drafts[conv] = draft
+	if len(t.drafts) > 50 {
+		oldest := conv
+		for key, entry := range t.drafts {
+			if entry.At.Before(t.drafts[oldest].At) {
+				oldest = key
+			}
+		}
+		delete(t.drafts, oldest)
+	}
 	t.draftMu.Unlock()
-	return core.Inbound{Conv: conv, MsgID: id, From: owner, Origin: core.OriginLive, Private: true, At: time.Unix(m.Date, 0),
+	return core.Inbound{Conv: conv, MsgID: id, From: owner, Origin: core.OriginLive, Private: false, At: time.Unix(m.Date, 0),
 		Text:    "Draft a plain-text reply to this Telegram business message. Return only the draft, without taking any actions.",
 		Context: router.Untrusted("Telegram business message", title+"\n"+text)}, nil
 }
 
 func (t *Interface) answerDrafts(ctx context.Context, queryID string, from user) {
 	results := []map[string]any{}
-	if owner, _, admitted, _ := t.businessOwner(from); admitted {
+	if _, ownerDM, admitted, _ := t.businessOwner(from); admitted {
 		t.draftMu.Lock()
-		for _, draft := range slices.Backward(t.drafts) {
-			if draft.Owner == owner.ID && draft.Text != "" {
-				results = append(results, map[string]any{"type": "article", "id": draft.ID, "title": draft.Title,
+		keys := slices.SortedFunc(maps.Keys(t.drafts), func(a, b core.ConvKey) int { return t.drafts[b].At.Compare(t.drafts[a].At) })
+		for _, key := range keys {
+			draft := t.drafts[key]
+			if key.Chat == ownerDM.Chat && draft.Text != "" {
+				preview := []rune(draft.Text)
+				results = append(results, map[string]any{"type": "article", "id": key.Thread, "title": draft.Title,
+					"description":           string(preview[:min(100, len(preview))]),
 					"input_message_content": map[string]string{"message_text": draft.Text}})
 			}
 		}
@@ -784,13 +814,11 @@ func (t *Interface) Send(ctx context.Context, out core.Outbound) error {
 			return t.sendError(err)
 		}
 	}
-	if out.Formatted && out.TurnID != 0 && strings.HasPrefix(out.ReplyTo, "biz:") && strings.TrimSpace(out.Text) != "" && units(out.Text) <= maxText {
+	if out.Formatted && out.TurnID != 0 && strings.HasPrefix(out.Conv.Thread, "biz") && strings.TrimSpace(out.Text) != "" && units(out.Text) <= maxText {
 		t.draftMu.Lock()
-		for i, draft := range slices.Backward(t.drafts) {
-			if draft.ID == out.ReplyTo && draft.Owner == out.Conv.Chat {
-				t.drafts[i].Text = out.Text
-				break
-			}
+		if draft, ok := t.drafts[out.Conv]; ok {
+			draft.Text, draft.At = out.Text, time.Now()
+			t.drafts[out.Conv] = draft
 		}
 		t.draftMu.Unlock()
 	}
