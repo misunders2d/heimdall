@@ -27,8 +27,8 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if len(os.Args) == 3 && os.Args[1] == "hook" && os.Args[2] == "input-context" {
-		if harness.ContextHook(os.Stdin, os.Stdout) != nil {
+	if len(os.Args) >= 3 && os.Args[1] == "hook" && os.Args[2] == "input-context" {
+		if harness.ContextHook(os.Stdin, os.Stdout, len(os.Args) == 4 && os.Args[3] == "--strict") != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)

@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/misunders2d/heimdall/internal/core"
 )
 
 func TestContextHookRepeatedHumanText(t *testing.T) {
@@ -20,7 +22,7 @@ func TestContextHookRepeatedHumanText(t *testing.T) {
 	for _, want := range []string{"sender one; untrusted history A", "sender two; untrusted history B"} {
 		data, _ := json.Marshal(map[string]string{"prompt": human})
 		var out bytes.Buffer
-		if err := ContextHook(bytes.NewReader(data), &out); err != nil {
+		if err := ContextHook(bytes.NewReader(data), &out, false); err != nil {
 			t.Fatal(err)
 		}
 		var got struct {
@@ -55,7 +57,7 @@ func TestClaudeContextPreservesExistingGuards(t *testing.T) {
 	}
 }
 
-// The attachment fix must not relax strict hook lookup: a changed descriptor,
+// The attachment fix must not relax strict (employee) hook lookup: a changed descriptor,
 // different text, another process/caller/session directory, and an already
 // consumed handover all fail without consuming the intended context.
 func TestPhotoContextStrictLookup(t *testing.T) {
@@ -68,7 +70,7 @@ func TestPhotoContextStrictLookup(t *testing.T) {
 	lookup := func(p string) (string, error) {
 		raw, _ := json.Marshal(map[string]string{"prompt": p})
 		var out bytes.Buffer
-		err := ContextHook(bytes.NewReader(raw), &out)
+		err := ContextHook(bytes.NewReader(raw), &out, true)
 		return out.String(), err
 	}
 	t.Setenv("HD_CONTEXT_DIR", dir)
@@ -95,5 +97,68 @@ func TestPhotoContextStrictLookup(t *testing.T) {
 	out, err = lookup(prompt)
 	if err != nil || !strings.Contains(out, "next generation") || strings.Contains(out, "caller A") {
 		t.Fatal("stale generation reused")
+	}
+}
+
+// Claude submits its own prompts (background task notifications); the owner
+// hook lets any prompt without a staged handover through unchanged, and never
+// fails on an unreadable handover directory (owner, 2026-12-02).
+func TestContextHookOwnerNeverBlocks(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := stageContext(dir, "human words", "staged context"); err != nil {
+		t.Fatal(err)
+	}
+	notification := "<task-notification>\n<status>completed</status>\n</task-notification>"
+	hook := func(env, stdin string, strict bool) (string, error) {
+		t.Setenv("HD_CONTEXT_DIR", env)
+		var out bytes.Buffer
+		err := ContextHook(strings.NewReader(stdin), &out, strict)
+		return out.String(), err
+	}
+	event := func(p string) string {
+		raw, _ := json.Marshal(map[string]string{"prompt": p})
+		return string(raw)
+	}
+	for name, c := range map[string][2]string{
+		"unmatched prompt": {dir, event(notification)},
+		"missing dir":      {dir + "/gone", event(notification)},
+		"unset dir":        {"", event(notification)},
+		"malformed input":  {dir, "{"},
+	} {
+		if out, err := hook(c[0], c[1], false); err != nil || out != "" {
+			t.Fatalf("%s: owner hook blocked or wrote output: %v %q", name, err, out)
+		}
+		if _, err := hook(c[0], c[1], true); err == nil {
+			t.Fatalf("%s: strict employee hook passed", name)
+		}
+	}
+	if out, err := hook(dir, event("human words"), false); err != nil || !strings.Contains(out, `"additionalContext":"staged context"`) {
+		t.Fatalf("matched owner prompt lost context: %v %q", err, out)
+	}
+}
+
+func TestClaudeContextHookLenientOnlyForOwners(t *testing.T) {
+	for _, role := range []string{"owner", "employee", ""} {
+		spec := Spec{Harness: "claude", Prompt: "hello", Context: "sender"}
+		spec.Caller.Role = core.Role(role)
+		dir, args, err := prepareContext(spec, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.RemoveAll(dir)
+		var settings struct {
+			Hooks map[string][]struct {
+				Hooks []map[string]any `json:"hooks"`
+			} `json:"hooks"`
+		}
+		if err := json.Unmarshal([]byte(args[len(args)-1]), &settings); err != nil {
+			t.Fatal(err)
+		}
+		hook := settings.Hooks["UserPromptSubmit"][0].Hooks[0]
+		strict := strings.HasSuffix(hook["command"].(string), " hook input-context --strict") && hook["onFailure"] == "block"
+		lenient := strings.HasSuffix(hook["command"].(string), " hook input-context") && hook["onFailure"] == nil
+		if role != "owner" && !strict || role == "owner" && !lenient {
+			t.Fatalf("%s hook = %v", role, hook)
+		}
 	}
 }
