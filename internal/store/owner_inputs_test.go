@@ -14,7 +14,7 @@ func failedInput(t *testing.T, s *Store, in core.Inbound, role core.Role, state 
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := s.StartTurn(in.Conv, role, in.From.Key(), in.MsgID, []int64{row.ID})
+	id, err := s.StartTurn(in.Conv, role, in.From.Key(), in.MsgID, []int64{row.ID}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

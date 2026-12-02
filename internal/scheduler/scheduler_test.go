@@ -140,7 +140,7 @@ func (r *rig) finish(answer string, o Outcome) store.TurnEnd {
 		r.t.Fatal("run may not begin")
 	}
 	o.Turn, o.Result.Answer = t, answer
-	turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID})
+	turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID}, "")
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestRecoverAfterRestart(t *testing.T) {
 		t.Fatalf("dispatched %d", len(r.rows))
 	}
 	for _, row := range r.rows {
-		turn, _ := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID})
+		turn, _ := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID}, "")
 		if row.Run.Job != early { // early's harness never signalled ready
 			_ = r.st.TurnReady(turn, 1)
 		}
@@ -279,7 +279,7 @@ func TestRecoverAfterRestart(t *testing.T) {
 	r.rows = nil
 	r.tick()
 	r.rows = slices.DeleteFunc(r.rows, func(row store.InboundRow) bool { return row.Run.Job != idem })
-	turn, _ := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), "", []int64{r.rows[0].ID})
+	turn, _ := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), "", []int64{r.rows[0].ID}, "")
 	_ = r.st.TurnReady(turn, 1)
 	_, _ = r.st.RecoverRuns(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} })
 	_ = r.s.Recover()
@@ -608,7 +608,7 @@ func TestDrainHealthExport(t *testing.T) {
 		t.Fatalf("idle drain: %v %v", idle, err)
 	}
 	row, _, _ := r.st.AddInbound(core.Inbound{Conv: bossDM, MsgID: "m", From: boss, Origin: core.OriginLive, Text: "hi", At: r.now})
-	if _, err := r.st.StartTurn(bossDM, core.RoleOwner, boss.Key(), "m", []int64{row.ID}); err != nil {
+	if _, err := r.st.StartTurn(bossDM, core.RoleOwner, boss.Key(), "m", []int64{row.ID}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if idle, err := Drain(ctx, r.st, 50*time.Millisecond, 10*time.Millisecond); idle || err != nil {
@@ -647,7 +647,7 @@ func TestIdempotentReplayOnce(t *testing.T) {
 		if len(r.rows) != 1 {
 			t.Fatalf("dispatched %d, runs %+v", len(r.rows), r.runs(id))
 		}
-		turn, err := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), "", []int64{r.rows[0].ID})
+		turn, err := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), "", []int64{r.rows[0].ID}, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1115,7 +1115,7 @@ func TestPrepareOwnerAndConfirmationExceptions(t *testing.T) {
 				if !Formatted(notice) || strings.Contains(notice, "Reply *Yes*") {
 					t.Fatal(notice)
 				}
-				turn, err := r.st.StartTurn(tc.caller.Conv, tc.caller.Role, tc.caller.Principal.Key(), "m", nil)
+				turn, err := r.st.StartTurn(tc.caller.Conv, tc.caller.Role, tc.caller.Principal.Key(), "m", nil, "")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1224,7 +1224,7 @@ func TestQueuedFirstTimeoutJobGetsFullLimit(t *testing.T) {
 func TestStopFenceSuppressesLateSuccessfulDelivery(t *testing.T) {
 	r, id := timeoutJob(t)
 	row := r.rows[0]
-	turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID})
+	turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1277,7 +1277,7 @@ func TestPausedRunCutByRestartEndsFenced(t *testing.T) {
 	if len(r.rows) != 1 {
 		t.Fatalf("dispatched %d", len(r.rows))
 	}
-	turn, _ := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), r.rows[0].MsgID, []int64{r.rows[0].ID})
+	turn, _ := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), r.rows[0].MsgID, []int64{r.rows[0].ID}, "")
 	_ = r.st.TurnReady(turn, 1)
 	if out := r.cmd(asBoss, "job pause "+id); !strings.Contains(out, "Paused") {
 		t.Fatal(out)
@@ -1319,7 +1319,7 @@ func TestRetiredTimeoutScanSparesClaimedRerun(t *testing.T) {
 		}
 		db.Close()
 		if claimed {
-			turn, _ := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), r.rows[0].MsgID, []int64{r.rows[0].ID})
+			turn, _ := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), r.rows[0].MsgID, []int64{r.rows[0].ID}, "")
 			_ = r.st.TurnReady(turn, 1)
 			rec, err := r.st.RecoverRuns(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} })
 			if err != nil || len(rec.Chat) != 1 {

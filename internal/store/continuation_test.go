@@ -8,7 +8,7 @@ import (
 func TestStartContinuationIsAtomicAndRecoverable(t *testing.T) {
 	s := open(t)
 	who := "x:u"
-	id, err := s.StartTurn(conv, core.RoleOwner, who, "1", nil)
+	id, err := s.StartTurn(conv, core.RoleOwner, who, "1", nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -43,7 +43,7 @@ func newRetentionFixture(t *testing.T, s *Store) *retentionFixture {
 	in := live("old-done", "old secret text")
 	in.Context, in.OAuthActor = "old thread context", "U1"
 	row := add(in)
-	turn, err := s.StartTurn(f.k, core.RoleOwner, f.p.Key(), "old-done", []int64{row.ID})
+	turn, err := s.StartTurn(f.k, core.RoleOwner, f.p.Key(), "old-done", []int64{row.ID}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func newRetentionFixture(t *testing.T, s *Store) *retentionFixture {
 	rin := core.Inbound{Conv: f.review, From: f.p, MsgID: "MEL-1/1/read/1", Origin: core.OriginCommitment, Text: "old review prompt",
 		Review: &core.Review{Issue: "MEL-1", Attempt: 1, Key: "MEL-1/1/read/1", Target: f.k, Message: "old dispatch brief"}}
 	rrow := add(rin)
-	if f.reviewTurn, err = s.StartTurn(f.review, core.RoleOwner, f.p.Key(), "", []int64{rrow.ID}); err != nil {
+	if f.reviewTurn, err = s.StartTurn(f.review, core.RoleOwner, f.p.Key(), "", []int64{rrow.ID}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.EndTurn(f.reviewTurn, 1, f.review, f.p.Key(), TurnEnd{State: TurnDone, ItemState: InDone, Detail: "read result: old worker report"}); err != nil {

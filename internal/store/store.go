@@ -183,6 +183,13 @@ ALTER TABLE turns ADD COLUMN shutdown INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE turns ADD COLUMN in_doubt TEXT NOT NULL DEFAULT '';
 ALTER TABLE turns ADD COLUMN next_harness TEXT NOT NULL DEFAULT '';
 ALTER TABLE turns ADD COLUMN failed_harnesses TEXT NOT NULL DEFAULT '';`,
+	// Durable owner runs, engine passes: refused_harnesses are excluded for
+	// the whole run (failed_harnesses only for the current pass); retry_at
+	// is when a run whose every engine failed may launch again; background
+	// names engines whose background work of the run a restart interrupted.
+	`ALTER TABLE turns ADD COLUMN refused_harnesses TEXT NOT NULL DEFAULT '';
+ALTER TABLE turns ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE turns ADD COLUMN background TEXT NOT NULL DEFAULT '';`,
 }
 
 // inExtra is the inbound extra column: what the interface added beyond the
@@ -382,14 +389,10 @@ func (s *Store) SetInbound(id int64, state, detail string) error {
 }
 
 // StartTurn records a running turn for conv and moves its initial messages
-// from pending to running in one transaction.
-func (s *Store) StartTurn(conv core.ConvKey, role core.Role, who, replyTo string, items []int64) (int64, error) {
-	return s.StartTurnOn(conv, role, who, replyTo, items, "")
-}
-
-// StartTurnOn is StartTurn with the engine chosen for the first attempt
-// (a one-message pin included), kept across a restart before it binds.
-func (s *Store) StartTurnOn(conv core.ConvKey, role core.Role, who, replyTo string, items []int64, next string) (int64, error) {
+// from pending to running in one transaction. next is the engine chosen for
+// the first attempt (a one-message pin included), kept across a restart
+// before it binds.
+func (s *Store) StartTurn(conv core.ConvKey, role core.Role, who, replyTo string, items []int64, next string) (int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
@@ -425,8 +428,9 @@ func (s *Store) BindTurn(turn int64, attempt int, conv core.ConvKey, who, harnes
 }
 
 // LaunchTurn is BindTurn at the launch boundary, before the harness gets
-// any input: ErrFenced when a stop, reset or job change fenced the turn
-// (a pause lets a launched attempt finish, never start).
+// any input: ErrFenced when a stop, reset or job change fenced the turn, or
+// a scheduled run's job may no longer start it (a pause lets a launched
+// attempt finish, never start). It ends a wait to retry (retry_at).
 func (s *Store) LaunchTurn(turn int64, attempt int, conv core.ConvKey, who, harness, session string) error {
 	return s.bind(turn, attempt, conv, who, harness, session, true)
 }
@@ -437,17 +441,45 @@ func (s *Store) bind(turn int64, attempt int, conv core.ConvKey, who, harness, s
 		return err
 	}
 	defer tx.Rollback()
-	if err := one(tx.Exec(`UPDATE turns SET harness=?,next_harness=? WHERE id=? AND attempt=? AND state=? AND (no_resume=0 OR NOT ?)`, harness, harness, turn, attempt, TurnRunning, fence)); err != nil {
-		var fenced bool
-		if fence && tx.QueryRow(`SELECT no_resume FROM turns WHERE id=?`, turn).Scan(&fenced) == nil && fenced {
-			return ErrFenced
+	if fence {
+		if err := launchable(tx, turn); err != nil {
+			return err
 		}
+	}
+	if err := one(tx.Exec(`UPDATE turns SET harness=?,next_harness=?,retry_at=CASE WHEN ? THEN 0 ELSE retry_at END WHERE id=? AND attempt=? AND state=?`, harness, harness, fence, turn, attempt, TurnRunning)); err != nil {
 		return err
 	}
 	if err := saveSession(tx, conv, who, harness, session, false); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// launchable: no stop, reset or job change fenced the turn, and a scheduled
+// run's job may still start it as Scheduler.Begin decides (not removed or
+// done, not paused unless a manual run, the run still running), read in the
+// launch transaction: a pause committed before the turn existed counts too.
+func launchable(tx *sql.Tx, turn int64) error {
+	var fenced bool
+	if err := tx.QueryRow(`SELECT no_resume FROM turns WHERE id=?`, turn).Scan(&fenced); errors.Is(err, sql.ErrNoRows) {
+		return ErrStaleAttempt
+	} else if err != nil {
+		return err
+	}
+	if fenced {
+		return ErrFenced
+	}
+	var run, trigger, job string
+	err := tx.QueryRow(`SELECT r.state,r.trigger,coalesce(j.state,'') FROM inbound i JOIN job_runs r ON r.inbound_id=i.id LEFT JOIN jobs j ON j.id=r.job_id WHERE i.turn_id=? LIMIT 1`, turn).Scan(&run, &trigger, &job)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil // not a scheduled run
+	case err != nil:
+		return err
+	case run != RunRunning || job == "" || job == JobDeleted || job == JobDone || job == JobPaused && trigger != "manual":
+		return ErrFenced
+	}
+	return nil
 }
 
 // UnbindTurn undoes BindTurn for a harness that failed before its attempt
@@ -498,6 +530,10 @@ func (s *Store) Unsteer(item int64) error {
 // TurnEnd is how a turn ended.
 type TurnEnd struct {
 	PreserveSession bool // autonomous output must not overwrite a newer turn binding
+	// Fenced, if set, is settled instead when a stop, reset or job change
+	// fenced the turn before this end was written: a run that gave up loses
+	// to a pause committed meanwhile.
+	Fenced *TurnEnd
 
 	Checkpoint *CheckpointUpdate // scheduled workflow state and its alerts, committed with the run
 	State      string            // a Turn* state
@@ -526,11 +562,15 @@ func (s *Store) EndTurn(turn int64, attempt int, conv core.ConvKey, who string, 
 	defer tx.Rollback()
 	var current int
 	var state string
-	if err = tx.QueryRow(`SELECT state,attempt FROM turns WHERE id=?`, turn).Scan(&state, &current); err != nil {
+	var fenced bool
+	if err = tx.QueryRow(`SELECT state,attempt,no_resume FROM turns WHERE id=?`, turn).Scan(&state, &current, &fenced); err != nil {
 		return 0, err
 	}
 	if state != TurnRunning || current != attempt {
 		return 0, ErrStaleAttempt
+	}
+	if fenced && e.Fenced != nil {
+		e = *e.Fenced
 	}
 	if e.Run != nil {
 		var state string
@@ -937,8 +977,8 @@ type Recovered struct {
 // running was cut off by the restart. A running owner run (live chat turn or
 // scheduled agent run) is claimed to continue as the same turn
 // (Recovered.Chat) and stays running, silently, as does native background
-// work of that same request (its engine is named in ChatResume.Background
-// instead). Every other turn is interrupted with turnNotice. A message
+// work of that same request (its engine is recorded with the run instead).
+// Every other turn is interrupted with turnNotice. A message
 // caught mid-hand-over to a running turn is marked unconfirmed and
 // steerNotice tells its sender. All in one transaction; nothing is re-run.
 // Replies caught mid-send go back to the queue.
@@ -967,10 +1007,20 @@ func (s *Store) RecoverRuns(turnNotice func(Interrupted) core.Outbound, steerNot
 	}
 	for _, t := range rest {
 		silent := t.Stopped
-		for i, c := range rec.Chat {
+		for _, c := range rec.Chat {
 			if t.Messages == 0 && t.Harness != "" && t.Conv == c.Conv && t.Principal == c.Principal && t.ReplyTo == c.ReplyTo {
-				// The claimed run's engine is told of it instead.
-				rec.Chat[i].Background, silent = append(c.Background, t.Harness), true
+				// The claimed run's engine is told of it instead, from the
+				// run's own row: a second restart before that keeps it.
+				var bg string
+				if err := tx.QueryRow(`SELECT background FROM turns WHERE id=?`, c.Turn).Scan(&bg); err != nil {
+					return rec, err
+				}
+				if l := list(bg); !slices.Contains(l, t.Harness) {
+					if _, err := tx.Exec(`UPDATE turns SET background=? WHERE id=?`, listJSON(append(l, t.Harness)), c.Turn); err != nil {
+						return rec, err
+					}
+				}
+				silent = true
 				break
 			}
 		}

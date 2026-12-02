@@ -177,7 +177,7 @@ func TestRereviewRecoveredDoneStatusDelivery(t *testing.T) {
 			s, st := readySlack(t, f)
 			ctx := context.Background()
 			k := core.ConvKey{Interface: "slack", Chat: "C1", Thread: "1"}
-			turn, err := st.StartTurn(k, core.RoleOwner, "slack:uowner@example.test", "1", nil)
+			turn, err := st.StartTurn(k, core.RoleOwner, "slack:uowner@example.test", "1", nil, "")
 			if err != nil {
 				t.Fatal(err)
 			}

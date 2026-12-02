@@ -2239,7 +2239,7 @@ func TestSessionPointerScopesAndUncleanPrevious(t *testing.T) {
 	c := &conv{r: e.r, key: k}
 	tr := &turn{role: core.RoleOwner, who: owner}
 	// The newest binding is unclean and still available before BindTurn replaces it.
-	bound, err := e.st.StartTurn(k, core.RoleOwner, owner, "m", nil)
+	bound, err := e.st.StartTurn(k, core.RoleOwner, owner, "m", nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

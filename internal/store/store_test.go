@@ -39,14 +39,14 @@ func TestInboundDedupeAndPending(t *testing.T) {
 	if _, _, err = s.AddInbound(msg("2")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.StartTurn(conv, core.RoleOwner, "x:u", "1", []int64{a.ID}); err != nil {
+	if _, err := s.StartTurn(conv, core.RoleOwner, "x:u", "1", []int64{a.ID}, ""); err != nil {
 		t.Fatal(err)
 	}
 	p, err := s.Pending()
 	if err != nil || len(p) != 1 || p[0].MsgID != "2" {
 		t.Fatalf("pending = %+v, %v", p, err)
 	}
-	if _, err := s.StartTurn(conv, core.RoleOwner, "x:u", "1", []int64{a.ID}); err == nil {
+	if _, err := s.StartTurn(conv, core.RoleOwner, "x:u", "1", []int64{a.ID}, ""); err == nil {
 		t.Fatal("a running message joined a second turn")
 	}
 }
@@ -58,7 +58,7 @@ func TestRecoverInterruptsRunningTurnsOnce(t *testing.T) {
 	c, _, _ := s.AddInbound(msg("3"))
 	d, _, _ := s.AddInbound(msg("4"))
 	// An employee turn: an owner run would continue instead.
-	turn, _ := s.StartTurn(conv, core.RoleEmployee, "x:u", "1", []int64{a.ID})
+	turn, _ := s.StartTurn(conv, core.RoleEmployee, "x:u", "1", []int64{a.ID}, "")
 	if err := s.BindTurn(turn, 1, conv, "x:u", "omp", "sess"); err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +430,7 @@ func TestTurnReplyAndJobActivationAtomic(t *testing.T) {
 		t.Run(fail, func(t *testing.T) {
 			s := open(t)
 			in, _, _ := s.AddInbound(msg("atomic"))
-			turn, err := s.StartTurn(conv, core.RoleOwner, "x:u", "atomic", []int64{in.ID})
+			turn, err := s.StartTurn(conv, core.RoleOwner, "x:u", "atomic", []int64{in.ID}, "")
 			if err != nil {
 				t.Fatal(err)
 			}

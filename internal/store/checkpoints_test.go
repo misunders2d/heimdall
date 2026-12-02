@@ -35,7 +35,7 @@ func TestCheckpointOutboxPrecommitFailureRollsBackAndReopenKeepsReceipt(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	turn, err := s.StartTurn(k, core.RoleOwner, p.Key(), "", []int64{row.ID})
+	turn, err := s.StartTurn(k, core.RoleOwner, p.Key(), "", []int64{row.ID}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

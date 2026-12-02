@@ -71,7 +71,7 @@ func testOwnerChatRecovery(t *testing.T, tool, atCap, record bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	turn, err := st.StartTurn(conv, core.RoleOwner, owner, in.MsgID, []int64{row.ID})
+	turn, err := st.StartTurn(conv, core.RoleOwner, owner, in.MsgID, []int64{row.ID}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

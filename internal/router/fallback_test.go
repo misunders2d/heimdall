@@ -75,8 +75,7 @@ func TestOwnerPinnedRefusalStillContinues(t *testing.T) {
 }
 
 // An owner's run whose engine failed continues on the next engine, after a
-// tool ran too and when pinned; when every engine failed the run ends as the
-// last one did, never retrying an engine that failed.
+// tool ran too and when pinned.
 func TestOwnerEngineFailureContinues(t *testing.T) {
 	e := setup(t, core.ModeCorporate, []string{"omp", "pi", "codex"}, "omp", "pi", "codex")
 	e.send(owner, "c1", "x STREAMERR=omp")
@@ -90,11 +89,26 @@ func TestOwnerEngineFailureContinues(t *testing.T) {
 	want(t, e.reply(), "pi#")
 	e.send(owner, "c4", "!omp x STREAMERR=omp")
 	want(t, e.reply(), "pi#")
-	before := len(fakeharness.Inputs(e.state))
-	e.send(owner, "c5", "x FAILPOST=omp FAILPOST=pi FAILPOST=codex")
-	want(t, e.reply(), "codex could not finish this")
-	if n := len(fakeharness.Inputs(e.state)) - before; n != 3 {
-		t.Fatalf("attempts %d, want one per engine", n)
+	e.noReply(300 * time.Millisecond)
+}
+
+// Every engine failing, before or after it started, spends a pass: each
+// engine once per pass, a wait between passes, and after 5 passes without
+// progress the run's one give-up line.
+func TestOwnerEnginePassesGiveUp(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"omp", "pi", "codex"}, "omp", "pi", "codex")
+	e.stop()
+	stopOnce.Delete(e.st)
+	e.tune = func(r *Router) { r.contBackoff = 20 * time.Millisecond }
+	e.start()
+	e.send(owner, "c5", "x FAILPRE=omp FAILPOST=pi FAILPOST=codex")
+	want(t, e.reply(), "Stopped after 5 tries without progress")
+	per := map[string]int{}
+	for _, in := range fakeharness.Inputs(e.state) {
+		per[in.Harness]++
+	}
+	if per["omp"] != 5 || per["pi"] != 5 || per["codex"] != 5 {
+		t.Fatalf("launches per engine %v, want 5 each (once per pass)", per)
 	}
 	e.noReply(300 * time.Millisecond)
 }

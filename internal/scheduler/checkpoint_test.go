@@ -170,7 +170,7 @@ func TestStopFencesLateCheckpointCommit(t *testing.T) {
 	if !ok {
 		t.Fatal("begin")
 	}
-	turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, boss.Key(), "", []int64{row.ID})
+	turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, boss.Key(), "", []int64{row.ID}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

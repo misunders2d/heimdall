@@ -561,7 +561,7 @@ func TestMCPControlProposalNeverAutoApplies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := e.st.StartTurn(ownerDM, core.RoleOwner, tgOwner.Key(), "control", []int64{row.ID})
+	id, err := e.st.StartTurn(ownerDM, core.RoleOwner, tgOwner.Key(), "control", []int64{row.ID}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

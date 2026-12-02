@@ -76,7 +76,7 @@ func TestAliasedCheckpointResultReachesWarmRecipient(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			turn, err := e.st.StartTurn(in.Conv, core.RoleOwner, source.Key(), "", []int64{row.ID})
+			turn, err := e.st.StartTurn(in.Conv, core.RoleOwner, source.Key(), "", []int64{row.ID}, "")
 			if err != nil {
 				t.Fatal(err)
 			}

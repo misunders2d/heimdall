@@ -217,3 +217,52 @@ func TestOwnerStopDuringBackoffBeatsContinuation(t *testing.T) {
 		t.Fatalf("launches %d", n)
 	}
 }
+
+// With every engine down the run waits between passes at a stored time that
+// a restart keeps (not counted again), then finishes once an engine is back.
+func TestOwnerAllEnginesDownWaitSurvivesRestart(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"omp", "pi"}, "omp", "pi")
+	e.stop()
+	stopOnce.Delete(e.st)
+	e.tune = func(r *Router) { r.contBackoff = 3 * time.Second }
+	down := filepath.Join(e.state, "down")
+	if err := os.WriteFile(down, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.start()
+	e.send(owner, "c1", "x DOWN")
+	db, err := sql.Open("sqlite", "file:"+e.dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var retry int64
+	var attempt int
+	row := func() (int64, int, int, string) {
+		var r int64
+		var a, n int
+		var failed string
+		_ = db.QueryRow(`SELECT retry_at,attempt,restart_count,failed_harnesses FROM turns WHERE chat='c1'`).Scan(&r, &a, &n, &failed)
+		return r, a, n, failed
+	}
+	eventuallyTrue(t, "pass spent", func() bool {
+		r, a, n, failed := row()
+		retry, attempt = r, a
+		return r > 0 && n == 1 && failed == ""
+	})
+	e.stop()
+	stopOnce.Delete(e.st)
+	e.start()
+	eventuallyTrue(t, "claimed again", func() bool {
+		_, a, _, _ := row()
+		return a > attempt
+	})
+	if r, _, n, _ := row(); r != retry || n != 1 {
+		t.Fatalf("restart changed the wait: retry %d (was %d), count %d", r, retry, n)
+	}
+	if err := os.Remove(down); err != nil {
+		t.Fatal(err)
+	}
+	want(t, e.reply(), "omp#")
+	e.noReply(300 * time.Millisecond)
+}

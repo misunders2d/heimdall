@@ -29,14 +29,14 @@ var ErrFenced = errors.New("turn fenced: no further attempt")
 // and starts the next attempt.
 type ChatResume struct {
 	Interrupted
-	Attempt    int
-	Session    string // the cut-off attempt's native session on Harness, if bound
-	Started    time.Time
-	AttemptAt  time.Time    // when the cut-off attempt began
-	Inputs     []InboundRow // the run's messages: original, accepted steers, unconfirmed steers
-	Next       string       // engine chosen for the next attempt, if any
-	Failed     []string     // engines that failed in this run
-	Background []string     // engines whose native background work for this request the restart interrupted
+	Attempt   int
+	Session   string // the cut-off attempt's native session on Harness, if bound
+	Started   time.Time
+	AttemptAt time.Time    // when the cut-off attempt began
+	Inputs    []InboundRow // the run's messages: original, accepted steers, unconfirmed steers
+	Next      string       // engine chosen for the next attempt, if any
+	Refused   []string     // engines whose safety check refused a step in this run
+	Failed    []string     // engines that failed in the current pass
 }
 
 // claimRun claims a running owner run for continuation, or returns nil:
@@ -48,10 +48,10 @@ func claimRun(tx *sql.Tx, t *Interrupted) (*ChatResume, error) {
 	}
 	var started, attemptAt int64
 	var noResume, attempt int
-	var session, next, failed string
-	err := tx.QueryRow(`SELECT t.started_at,t.attempt_at,t.no_resume,t.attempt,t.next_harness,t.failed_harnesses,
+	var session, next, refused, failed string
+	err := tx.QueryRow(`SELECT t.started_at,t.attempt_at,t.no_resume,t.attempt,t.next_harness,t.refused_harnesses,t.failed_harnesses,
 	coalesce((SELECT s.native_id FROM sessions s WHERE s.iface=t.iface AND s.chat=t.chat AND s.thread=t.thread AND s.principal=t.principal AND s.harness=t.harness AND t.harness<>''),'')
-	FROM turns t WHERE t.id=?`, t.Turn).Scan(&started, &attemptAt, &noResume, &attempt, &next, &failed, &session)
+	FROM turns t WHERE t.id=?`, t.Turn).Scan(&started, &attemptAt, &noResume, &attempt, &next, &refused, &failed, &session)
 	if err != nil || noResume != 0 {
 		return nil, err
 	}
@@ -87,7 +87,7 @@ func claimRun(tx *sql.Tx, t *Interrupted) (*ChatResume, error) {
 	if attemptAt == 0 {
 		attemptAt = started
 	}
-	return &ChatResume{Interrupted: *t, Attempt: attempt, Session: session, Started: time.UnixMilli(started), AttemptAt: time.UnixMilli(attemptAt), Inputs: inputs, Next: next, Failed: list(failed)}, nil
+	return &ChatResume{Interrupted: *t, Attempt: attempt, Session: session, Started: time.UnixMilli(started), AttemptAt: time.UnixMilli(attemptAt), Inputs: inputs, Next: next, Refused: list(refused), Failed: list(failed)}, nil
 }
 
 // ClaimTurn claims one running owner run for continuation in this process
@@ -123,35 +123,47 @@ func listJSON(v []string) string {
 // Continue is one cutoff of a running owner run.
 type Continue struct {
 	Progress bool     // the cut-off attempt made durable progress
+	Hop      bool     // the run moves on to another engine in this pass: not counted
+	Restart  bool     // a restart cut it off: during a stored wait nothing is counted
 	InDoubt  []string // its tool calls in doubt, merged into the run's
 	Next     string   // the engine the next attempt starts on
-	Failed   []string // engines that failed in this run
+	Refused  []string // engines whose safety check refused in this run: never tried again
+	Failed   []string // engines that failed in the current pass
+	// Wait, if set, is how long the next attempt waits after the cutoffs so
+	// far (retry_at): a restart meanwhile keeps that time.
+	Wait func(cutoffs int) time.Duration
 }
 
 // Continued is what ContinueTurn decided.
 type Continued struct {
-	Attempt int      // the next attempt's number (unchanged on GiveUp)
-	Cutoffs int      // cutoffs in a row without progress, this one included
-	GiveUp  bool     // RestartLimit reached: settle the turn as failed
-	InDoubt []string // the run's merged tool calls in doubt
+	Attempt    int          // the next attempt's number (unchanged on GiveUp)
+	Cutoffs    int          // cutoffs in a row without progress, this one included
+	GiveUp     bool         // RestartLimit reached: settle the turn as failed
+	InDoubt    []string     // the run's merged tool calls in doubt
+	Background []string     // engines whose background work of the run a restart interrupted
+	Inputs     []InboundRow // the run's stored messages, for the next attempt
+	RetryAt    time.Time    // the next attempt launches no earlier; zero: at once
 }
 
 // maxInDoubt bounds the run's recorded tool calls in doubt.
 const maxInDoubt = 20
 
 // ContinueTurn records a cutoff of turn's attempt and starts its next
-// attempt, in one transaction: the no-progress count (a clean shutdown
-// counts neither way and its mark is cleared), the merged calls in doubt,
-// and the next engine with the failed set. ErrFenced: a stop, reset or job
-// change fenced it; ErrStaleAttempt: the turn ended or another attempt owns
-// it; nothing changed either way.
+// attempt, in one transaction: the no-progress count (a clean shutdown, a
+// hop to another engine and a restart during a wait count neither way; a
+// shutdown's mark is cleared), the merged calls in doubt, the next engine
+// with the refused and failed sets, the wait (a restart during it keeps its
+// time) and the run's stored messages (none: nothing is written).
+// ErrFenced: a stop, reset or job change fenced it; ErrStaleAttempt: the
+// turn ended or another attempt owns it; nothing changed either way.
 // GiveUp leaves the attempt as it is, for EndTurn.
 func (s *Store) ContinueTurn(turn int64, attempt int, c Continue) (Continued, error) {
 	var out Continued
 	err := s.tx(func(tx *sql.Tx) error {
-		var state, inDoubt string
+		var state, inDoubt, background string
 		var current, noResume, shutdown, cutoffs int
-		if err := tx.QueryRow(`SELECT state,attempt,no_resume,shutdown,restart_count,in_doubt FROM turns WHERE id=?`, turn).Scan(&state, &current, &noResume, &shutdown, &cutoffs, &inDoubt); err != nil {
+		var retryAt int64
+		if err := tx.QueryRow(`SELECT state,attempt,no_resume,shutdown,restart_count,in_doubt,background,retry_at FROM turns WHERE id=?`, turn).Scan(&state, &current, &noResume, &shutdown, &cutoffs, &inDoubt, &background, &retryAt); err != nil {
 			return err
 		}
 		if noResume != 0 {
@@ -160,11 +172,14 @@ func (s *Store) ContinueTurn(turn int64, attempt int, c Continue) (Continued, er
 		if state != TurnRunning || current != attempt {
 			return ErrStaleAttempt
 		}
+		// retry_at is cleared at launch: still set at a restart, the cut-off
+		// attempt only waited.
+		waiting := retryAt != 0 && c.Restart
 		switch {
-		case shutdown != 0:
+		case waiting, shutdown != 0:
 		case c.Progress:
 			cutoffs = 0
-		default:
+		case !c.Hop:
 			cutoffs++
 		}
 		merged := list(inDoubt)
@@ -176,14 +191,29 @@ func (s *Store) ContinueTurn(turn int64, attempt int, c Continue) (Continued, er
 		if len(merged) > maxInDoubt {
 			merged = merged[len(merged)-maxInDoubt:]
 		}
-		out = Continued{Attempt: attempt, Cutoffs: cutoffs, GiveUp: cutoffs >= RestartLimit, InDoubt: merged}
+		out = Continued{Attempt: attempt, Cutoffs: cutoffs, GiveUp: cutoffs >= RestartLimit, InDoubt: merged, Background: list(background)}
 		if out.GiveUp {
 			_, err := tx.Exec(`UPDATE turns SET restart_count=?,shutdown=0,in_doubt=? WHERE id=?`, cutoffs, listJSON(merged), turn)
 			return err
 		}
+		if !waiting {
+			retryAt = 0
+			if c.Wait != nil && c.Wait(cutoffs) > 0 {
+				retryAt = time.Now().Add(c.Wait(cutoffs)).UnixMilli()
+			}
+		}
+		if retryAt != 0 {
+			out.RetryAt = time.UnixMilli(retryAt)
+		}
 		out.Attempt = attempt + 1
-		_, err := tx.Exec(`UPDATE turns SET attempt=?,attempt_at=?,shutdown=0,restart_count=?,in_doubt=?,next_harness=?,failed_harnesses=? WHERE id=?`,
-			out.Attempt, now(), cutoffs, listJSON(merged), c.Next, listJSON(c.Failed), turn)
+		if _, err := tx.Exec(`UPDATE turns SET attempt=?,attempt_at=?,shutdown=0,restart_count=?,in_doubt=?,next_harness=?,refused_harnesses=?,failed_harnesses=?,retry_at=? WHERE id=?`,
+			out.Attempt, now(), cutoffs, listJSON(merged), c.Next, listJSON(c.Refused), listJSON(c.Failed), retryAt, turn); err != nil {
+			return err
+		}
+		var err error
+		if out.Inputs, err = runInputs(tx, turn); err == nil && len(out.Inputs) == 0 {
+			err = errors.New("the run has no stored messages")
+		}
 		return err
 	})
 	return out, err
@@ -217,13 +247,9 @@ func fenceJobTurns(tx *sql.Tx, job string) error {
 	return err
 }
 
-// RunInputs are a running turn's messages as every fresh-session
+// runInputs are a running turn's messages as every fresh-session
 // continuation is handed them: the original ones, accepted steers and
 // unconfirmed steers, in order.
-func (s *Store) RunInputs(turn int64) ([]InboundRow, error) {
-	return runInputs(s.db, turn)
-}
-
 func runInputs(q interface {
 	Query(string, ...any) (*sql.Rows, error)
 }, turn int64) ([]InboundRow, error) {

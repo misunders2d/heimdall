@@ -25,7 +25,7 @@ func TestWakeInterruptedIsCutOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.StartTurn(conv, core.RoleOwner, "fake:owner", in.MsgID, []int64{row.ID}); err != nil {
+	if _, err := st.StartTurn(conv, core.RoleOwner, "fake:owner", in.MsgID, []int64{row.ID}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.RecoverRuns(interruptedNotice, unconfirmedNotice); err != nil {

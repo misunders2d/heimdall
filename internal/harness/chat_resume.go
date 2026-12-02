@@ -142,7 +142,11 @@ func codexToolAbort(text string) bool {
 }
 
 // codexToolFailed matches Codex's completed-with-error results: a failed
-// script, or a command that exited non-zero.
+// script, or a command that exited non-zero. Text is the only per-call
+// signal: Codex's rollout output carries no success flag, and the
+// structured status of its item_completed events is keyed by item IDs that
+// do not match the call IDs (checked on 0.173.0). A failure this misses
+// counts as progress, which only resets the run's no-progress count.
 var codexToolFailed = regexp.MustCompile(`^Script failed\b|Process exited with code [1-9]|"exit_code":\s*[1-9]`).MatchString
 
 func ompToolAbort(text string) bool {
@@ -158,7 +162,7 @@ func claudeToolAbort(text string) bool {
 
 // RunRecord is what a continuation needs from an attempt's native session.
 type RunRecord struct {
-	Path     string   // the reopenable native record; "" when there is none
+	Path     string   // the reopenable native record, holding this run's input; "" otherwise
 	InDoubt  []string // tool calls since the run began with missing or interrupted results (labels, no bodies)
 	Progress bool     // a tool call made since the attempt began completed without error
 	Done     []string // tool names completed without error since the run began
@@ -242,7 +246,11 @@ func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) Run
 	result := func(id string, aborted, failed bool) {
 		apply(toolRecord{ID: id, Aborted: aborted, Done: !aborted, Failed: failed})
 	}
-	hasHistory := false
+	// The record holds this run's input only if a user input since the run
+	// began is in it: a reused session's older history is not enough. Codex
+	// writes its AGENTS.md as a user message before any input, so its own
+	// user-input event counts there; Claude's meta messages do not.
+	hasInput := false
 	if name == "claude" {
 		readRecord(claudeToolPath(l, id), func(data []byte) {
 			var t toolRecord
@@ -255,6 +263,7 @@ func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) Run
 		var e struct {
 			Type      string
 			Timestamp time.Time
+			IsMeta    bool
 			Message   struct {
 				nativeToolStatus
 				Role       string
@@ -266,6 +275,7 @@ func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) Run
 			Payload struct {
 				nativeToolStatus
 				Type, Name, Role string
+				Item             struct{ Type string }
 				Arguments        json.RawMessage
 				Input            json.RawMessage
 				Output           json.RawMessage
@@ -276,8 +286,10 @@ func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) Run
 		if json.Unmarshal(data, &e) != nil {
 			return
 		}
+		if name == "codex" && e.Type == "event_msg" && (e.Payload.Type == "user_message" || e.Payload.Type == "item_completed" && e.Payload.Item.Type == "UserMessage") {
+			hasInput = hasInput || !e.Timestamp.Before(since)
+		}
 		if name == "codex" && e.Type == "response_item" {
-			hasHistory = true
 			switch e.Payload.Type {
 			case "function_call", "custom_tool_call":
 				args := e.Payload.Arguments
@@ -301,9 +313,7 @@ func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) Run
 				result(p.CallID, p.interrupted() || abortResultText(p.Output, codexToolAbort), abortResultText(p.Output, codexToolFailed))
 			}
 		}
-		if e.Message.Role == "user" || e.Message.Role == "assistant" {
-			hasHistory = true
-		}
+		hasInput = hasInput || name != "codex" && e.Message.Role == "user" && !e.IsMeta && !e.Timestamp.Before(since)
 		if e.Message.Role == "toolResult" {
 			m := e.Message
 			var details nativeToolStatus
@@ -337,7 +347,7 @@ func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) Run
 				result(b.ToolUseID, b.interrupted() || b.IsError && abortResultText(b.Content, claudeToolAbort), b.IsError)
 			}
 		}
-	}) && hasHistory {
+	}) && hasInput {
 		out.Path = path
 	}
 	for id, name := range names {
@@ -348,6 +358,11 @@ func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) Run
 			}
 			out.Progress = out.Progress || recent[id]
 		case "failed":
+			// A scheduler call's error may come after its commit (a lost
+			// reply): it stays in doubt, its exact request replayable.
+			if r := requests[id]; r != "" {
+				out.Requests = append(out.Requests, r)
+			}
 		default:
 			if r := requests[id]; r != "" {
 				out.Requests = append(out.Requests, r)

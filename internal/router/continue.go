@@ -30,7 +30,7 @@ type continuation struct {
 	unsent     string   // its answer that was not delivered
 	refusal    string   // what its safety check refused
 	toolsDone  int      // tool results it completed, as observed live
-	background []string // engines whose background work for this request a restart interrupted
+	background []string // engines whose background work for this request a restart interrupted (stored with the run)
 
 	inputs  []store.InboundRow // the run's stored messages, loaded for this attempt
 	record  harness.RunRecord
@@ -40,11 +40,20 @@ type continuation struct {
 
 type continuedEvent struct {
 	t       *turn
-	attempt int // the new attempt
+	attempt int // the new attempt (with end: the run's current one)
 	cont    *continuation
-	cands   []string
-	failed  []string
+	step    step
 	end     *doneEvent // set: the run ends with it instead
+}
+
+// step is the next attempt's engines: cands in order, refused (a safety
+// check refused a step: excluded for the whole run) and failed (failed
+// before or after starting: excluded for the current pass). hop: on to an
+// engine left in this pass, not counted; spent: every engine not refused
+// failed, so a new pass starts after a wait, counted once.
+type step struct {
+	cands, refused, failed []string
+	hop, spent             bool
 }
 
 // durableRun reports an owner run that continues after a cutoff.
@@ -64,67 +73,97 @@ var contextTooLarge = regexp.MustCompile(`(?i)context window|context length|too 
 // next decides whether a durable run's attempt is continued, why, and the
 // next attempt's engines. Never: a stop, reset or fence, a refused or
 // changed caller, an approval or sign-in only the person can give, a
-// conversation too long to send again, or a finished answer. A refusal or
-// engine failure continues only on an engine that has not failed in this
-// run; with none left the run ends as that attempt did.
-func (c *conv) next(t *turn, d *doneEvent) (why string, cands, failed []string) {
+// conversation too long to send again, or a finished answer. A refusal
+// excludes its engine for the run, an engine failure (before or after it
+// started) for the current pass; with every engine refused the run ends
+// as that attempt did.
+func (c *conv) next(t *turn, d *doneEvent) (why string, s step) {
 	res := d.res
 	t.mu.Lock()
 	signIn := len(t.signIn) > 0
 	t.mu.Unlock()
 	switch {
 	case !t.durable || d.final || d.fenced || t.stopped.Load() || t.reset || d.refused || d.account:
-		return "", nil, nil
+		return "", s
 	case d.panicked:
 		why = "panic"
 	case d.identity != nil:
 		if !errors.Is(d.identity, scheduler.ErrTemporary) {
-			return "", nil, nil
+			return "", s
 		}
 		why = "nostart"
 	case res.Refusal != "":
 		// Over an approval request too: another engine finishes.
 		why = "refusal"
 	case res.NeedsHuman != "" || signIn:
-		return "", nil, nil
+		return "", s
 	case res.Cancelled && res.Cause.Limited():
 		why = "limit"
 	case res.Cancelled:
-		return "", nil, nil
+		return "", s
 	case d.harness == "":
 		why = "nostart"
 	case res.Failure != "" && !contextTooLarge.MatchString(res.Failure):
 		why = "failure"
 	default:
-		return "", nil, nil
+		return "", s
 	}
-	failed, first := slices.Clone(t.failed), d.harness
-	if (why == "refusal" || why == "failure") && !slices.Contains(failed, first) {
-		failed = append(failed, first)
+	s = step{refused: slices.Clone(t.refused), failed: slices.Clone(t.failed)}
+	for _, h := range d.startFailed {
+		s.failed = with(s.failed, h)
 	}
+	switch why {
+	case "refusal":
+		s.refused = with(s.refused, d.harness)
+	case "failure":
+		s.failed = with(s.failed, d.harness)
+	}
+	s.hop = why == "refusal" || why == "failure" || len(d.startFailed) > 0
+	first := d.harness
 	if first == "" && t.cont != nil {
 		first = t.cont.prev
 	}
 	if first == "" && len(t.candidates) > 0 {
 		first = t.candidates[0]
 	}
-	if cands = c.engines(t, first, failed); len(cands) == 0 {
-		return "", nil, nil
+	if !c.pick(t, first, &s) {
+		return "", s
 	}
-	return why, cands, failed
+	return why, s
 }
 
-// engines are the next attempt's candidates: first (unless it failed in
-// this run), then the live harness order after it, wrapping, without
-// engines that failed. A pin chose only the first attempt's engine.
-func (c *conv) engines(t *turn, first string, failed []string) []string {
+func with(list []string, h string) []string {
+	if h != "" && !slices.Contains(list, h) {
+		list = append(list, h)
+	}
+	return list
+}
+
+// pick sets s.cands from first: without refused and failed engines, or,
+// when every engine not refused failed in this pass, all of those again as
+// a new pass (spent). false: every engine refused.
+func (c *conv) pick(t *turn, first string, s *step) bool {
+	if s.cands = c.engines(t, first, append(slices.Clone(s.refused), s.failed...)); len(s.cands) > 0 {
+		return true
+	}
+	if s.cands = c.engines(t, first, s.refused); len(s.cands) == 0 {
+		return false
+	}
+	s.failed, s.hop, s.spent = nil, false, true
+	return true
+}
+
+// engines are the next attempt's candidates: first (unless excluded), then
+// the live harness order after it, wrapping, without excluded engines. A
+// pin chose only the first attempt's engine.
+func (c *conv) engines(t *turn, first string, excluded []string) []string {
 	order := c.r.opt.Order
 	if t.role == core.RoleOwner && t.job != nil && len(order) == 0 && first != "" {
 		order = []string{first}
 	}
 	var out []string
 	add := func(h string) {
-		if h != "" && harness.Known(h) && !slices.Contains(out, h) && !slices.Contains(failed, h) {
+		if h != "" && harness.Known(h) && !slices.Contains(out, h) && !slices.Contains(excluded, h) {
 			out = append(out, h)
 		}
 	}
@@ -139,7 +178,7 @@ func (c *conv) engines(t *turn, first string, failed []string) []string {
 // continueRun ends a durable run's cut-off attempt and prepares the next:
 // the cut-off attempt's files are not sent, its process must exit first,
 // and the next attempt starts on the engines next chose.
-func (c *conv) continueRun(ctx context.Context, t *turn, d *doneEvent, why string, cands, failed []string) {
+func (c *conv) continueRun(ctx context.Context, t *turn, d *doneEvent, why string, s step) {
 	t.mu.Lock()
 	run, dir, done := t.run, t.dir, t.toolsDone
 	t.toolStarted, t.toolsDone = false, 0
@@ -162,7 +201,6 @@ func (c *conv) continueRun(ctx context.Context, t *turn, d *doneEvent, why strin
 		cont.unsent = strings.TrimSpace(d.res.Answer)
 	}
 	if t.cont != nil {
-		cont.background = t.cont.background
 		if d.harness == "" {
 			// Nothing started this time: the record is still the last engine's.
 			cont.prev, cont.session = t.cont.prev, t.cont.session
@@ -170,18 +208,19 @@ func (c *conv) continueRun(ctx context.Context, t *turn, d *doneEvent, why strin
 	}
 	c.r.log.Printf("turn %d in %s: attempt %d on %q cut off (%s); continuing", t.id, c.key, t.attempt, d.harness, why)
 	t.done, t.ready, t.harness = nil, false, ""
-	go c.prepare(ctx, t, t.attempt, cont, run, cands, failed)
+	go c.prepare(ctx, t, t.attempt, cont, run, s)
 }
 
 // prepare runs off the conversation loop: the cut-off attempt's process
 // has exited, the caller is still admitted, then its native record is read,
-// the cutoff is counted (store.ContinueTurn) and the run's messages are
-// loaded. The loop then starts the next attempt (continued), or settles
-// the run.
-func (c *conv) prepare(ctx context.Context, t *turn, attempt int, cont *continuation, old *harness.Run, cands, failed []string) {
+// the cutoff is counted with the run's messages loaded (store.ContinueTurn)
+// and any wait it set is waited. The loop then starts the next attempt
+// (continued), or settles the run.
+func (c *conv) prepare(ctx context.Context, t *turn, attempt int, cont *continuation, old *harness.Run, s step) {
 	end := func(d doneEvent) {
+		// After ContinueTurn the run's attempt is the new one.
 		d.t, d.final = t, true
-		c.send(ctx, continuedEvent{t: t, end: &d})
+		c.send(ctx, continuedEvent{t: t, attempt: attempt, end: &d})
 	}
 	defer func() {
 		if p := recover(); p != nil {
@@ -239,20 +278,32 @@ func (c *conv) prepare(ctx context.Context, t *turn, attempt int, cont *continua
 		inDoubt = append(inDoubt, "heimdall_scheduler request "+r)
 	}
 	next := ""
-	if len(cands) > 0 {
-		next = cands[0]
+	if len(s.cands) > 0 {
+		next = s.cands[0]
+	}
+	in := store.Continue{Progress: cont.record.Progress || cont.toolsDone > 0, Hop: s.hop, Restart: cont.why == "restart", InDoubt: inDoubt, Next: next, Refused: s.refused, Failed: s.failed}
+	switch {
+	case s.spent:
+		// Every engine failed in this pass: the next pass waits.
+		in.Wait = func(n int) time.Duration { return c.r.backoff(max(n, 1)) }
+	case !s.hop && cont.why != "restart":
+		// The same engine again, without progress: not at once, so a short
+		// outage does not use up the run's tries.
+		in.Wait = func(n int) time.Duration {
+			if n == 0 {
+				return 0
+			}
+			return c.r.backoff(n)
+		}
 	}
 	var res store.Continued
 	var err error
 	for try := 0; try < 5; try++ {
-		res, err = c.r.store.ContinueTurn(t.id, attempt, store.Continue{Progress: cont.record.Progress || cont.toolsDone > 0, InDoubt: inDoubt, Next: next, Failed: failed})
+		res, err = c.r.store.ContinueTurn(t.id, attempt, in)
 		if err == nil || errors.Is(err, store.ErrStaleAttempt) || errors.Is(err, store.ErrFenced) || ctx.Err() != nil {
 			break
 		}
 		sleep(ctx, c.r.endRetry<<try)
-	}
-	if err == nil {
-		cont.inputs, err = c.r.store.RunInputs(t.id)
 	}
 	switch {
 	case ctx.Err() != nil:
@@ -261,7 +312,7 @@ func (c *conv) prepare(ctx context.Context, t *turn, attempt int, cont *continua
 		// A stop, reset or job stop, removal or pause fenced it.
 		end(doneEvent{harness: cont.prev, fenced: true, res: harness.Result{Cancelled: true, SessionID: cont.session}})
 		return
-	case err != nil || !res.GiveUp && len(cont.inputs) == 0:
+	case err != nil:
 		end(doneEvent{harness: cont.prev, res: harness.Result{Failure: fmt.Sprintf("continuation not recordable: %v", err), SessionID: cont.session}})
 		return
 	case res.GiveUp:
@@ -272,22 +323,24 @@ func (c *conv) prepare(ctx context.Context, t *turn, attempt int, cont *continua
 		end(doneEvent{harness: cont.prev, gaveUp: res.Cutoffs, res: harness.Result{Failure: fmt.Sprintf("gave up after %d tries without progress (last: %s)", res.Cutoffs, why), SessionID: cont.session}})
 		return
 	}
-	cont.inDoubt = res.InDoubt
+	attempt = res.Attempt
+	cont.inputs, cont.inDoubt, cont.background = res.Inputs, res.InDoubt, res.Background
 	cont.sent, _ = c.r.store.SentForTurn(t.id)
-	if res.Cutoffs > 0 && cont.why != "restart" && (cont.prev == "" || next == cont.prev) {
-		// The same engine again, without progress: not at once, so a short
-		// outage does not use up the run's tries. A stop wakes it; a fence
-		// committed meanwhile stops the launch (store.LaunchTurn).
-		sleep(t.startCtx, c.r.backoff(res.Cutoffs))
+	if !res.RetryAt.IsZero() {
+		// Stored with the attempt: a restart keeps it. A stop wakes it; a
+		// fence committed meanwhile stops the launch (store.LaunchTurn).
+		c.r.log.Printf("turn %d in %s: attempt %d waits until %s (cutoffs without progress %d)", t.id, c.key, res.Attempt, res.RetryAt.UTC().Format(time.RFC3339), res.Cutoffs)
+		sleep(t.startCtx, time.Until(res.RetryAt))
 	}
-	c.r.log.Printf("turn %d in %s: attempt %d starts (%s; candidates %s; cutoffs without progress %d)", t.id, c.key, res.Attempt, cont.why, strings.Join(cands, ","), res.Cutoffs)
-	c.send(ctx, continuedEvent{t: t, attempt: res.Attempt, cont: cont, cands: cands, failed: failed})
+	c.r.log.Printf("turn %d in %s: attempt %d starts (%s; candidates %s; refused %s; failed in pass %s; cutoffs without progress %d)", t.id, c.key, res.Attempt, cont.why, strings.Join(s.cands, ","), strings.Join(s.refused, ","), strings.Join(s.failed, ","), res.Cutoffs)
+	c.send(ctx, continuedEvent{t: t, attempt: res.Attempt, cont: cont, step: s})
 }
 
 // continued starts the next attempt on the loop, or settles the run.
 func (c *conv) continued(ctx context.Context, ev continuedEvent) {
 	t := ev.t
 	if ev.end != nil {
+		t.attempt = ev.attempt
 		ev.end.attempt = t.attempt
 		t.done = ev.end
 		if !t.steering {
@@ -295,7 +348,7 @@ func (c *conv) continued(ctx context.Context, ev continuedEvent) {
 		}
 		return
 	}
-	t.attempt, t.cont, t.candidates, t.failed = ev.attempt, ev.cont, ev.cands, ev.failed
+	t.attempt, t.cont, t.candidates, t.refused, t.failed = ev.attempt, ev.cont, ev.step.cands, ev.step.refused, ev.step.failed
 	t.done, t.ready, t.harness = nil, false, ""
 	t.attemptAt = time.Now()
 	// Accepted steers' uploads stay until the run settles, after a restart

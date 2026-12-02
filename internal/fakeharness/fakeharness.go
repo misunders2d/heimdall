@@ -8,6 +8,7 @@
 //
 //	FAILPRE=NAME   exit with an error before the turn is ready
 //	FAILPOST=NAME  exit with an error after the turn is ready
+//	DOWN           exit 127 before the turn is ready while STATE/down exists
 //	STREAMERR=NAME (pi/omp) after the turn is ready, end the answer with
 //	               stopReason "error": the socket connection closed;
 //	               TOOLFIRST runs a bash tool before that
@@ -298,6 +299,10 @@ func (f *fake) failPre() {
 		time.Sleep(time.Second)
 		_ = os.Remove(lingering)
 		os.Exit(3)
+	}
+	if _, err := os.Stat(filepath.Join(f.state, "down")); err == nil && f.has("DOWN") {
+		fmt.Fprintln(os.Stderr, "fake: not found")
+		os.Exit(127)
 	}
 	if f.has("FAILPRE=" + f.name) {
 		fmt.Fprintln(os.Stderr, "fake: not logged in")

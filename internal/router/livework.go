@@ -12,8 +12,8 @@ const liveWorkChars = 2000
 // liveWork is what an owner turn is told of other live work: every job run
 // running or waiting to start, by name in the owner's private chat and in
 // scheduled runs, as counts in shared chats; the private chat also gets the
-// owner's tasks, as !work list shows them. Never message text. "" when
-// nothing else runs or it cannot be read.
+// owner's tasks, as !work list shows them, cut at liveWorkChars. Never
+// message text. "" when nothing else runs or it cannot be read.
 func (c *conv) liveWork(t *turn) string {
 	jobs, err := c.r.store.LiveJobs()
 	if err != nil {

@@ -24,9 +24,10 @@ func TestOwnerRequestContextNativeRecovery(t *testing.T) {
 			e.reply()
 			e.send(owner, "recovery", "status now?")
 			e.reply()
-			// A failed request ends: no other engine has not failed in it.
+			// A request whose only engine keeps failing gives up after 5
+			// passes, one attempt each.
 			inputs := fakeharness.Inputs(e.state)
-			if len(inputs) != 3 {
+			if len(inputs) != 11 {
 				t.Fatalf("inputs=%+v", inputs)
 			}
 			last := inputs[len(inputs)-1]
@@ -61,7 +62,7 @@ func TestOwnerRequestContextGatesAndWholeMessages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		id, err := st.StartTurn(k, core.RoleOwner, owner, in.MsgID, []int64{row.ID})
+		id, err := st.StartTurn(k, core.RoleOwner, owner, in.MsgID, []int64{row.ID}, "")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -684,11 +684,12 @@ type turn struct {
 	// every write by it, and events of an older attempt are ignored. A
 	// durable turn is an owner run that continues after a restart, crash,
 	// time limit or engine failure as this same turn (continue.go); cont
-	// describes the cut-off attempt the current one continues, failed the
-	// engines that failed in this run.
+	// describes the cut-off attempt the current one continues, refused the
+	// engines refused in this run, failed those that failed in this pass.
 	attempt   int
 	durable   bool
 	cont      *continuation
+	refused   []string
 	failed    []string
 	attemptAt time.Time      // when the current attempt began (loop-owned)
 	toolsDone int            // tool results the current attempt completed, as observed live (t.mu)
@@ -774,6 +775,9 @@ type doneEvent struct {
 	gaveUp   int               // a durable run stopped after this many cutoffs without progress
 	final    bool              // a durable run ends with this, never continued
 	fenced   bool              // a stop, reset or job change fenced the run before this attempt launched
+	// startFailed are engines that failed before their turn started: a
+	// durable run does not try them again in this pass.
+	startFailed []string
 }
 
 func (c *conv) push(it item) {
@@ -1578,7 +1582,7 @@ func (c *conv) start(ctx context.Context) {
 		if len(cands) > 0 {
 			next = cands[0]
 		}
-		id, err = c.r.store.StartTurnOn(c.key, first.role, who, first.row.MsgID, ids, next)
+		id, err = c.r.store.StartTurn(c.key, first.role, who, first.row.MsgID, ids, next)
 	}
 	if err != nil {
 		c.r.log.Printf("turn in %s not started: %v", c.key, err)
@@ -1611,7 +1615,7 @@ func (c *conv) start(ctx context.Context) {
 	t := &turn{startCtx: startCtx, startCancel: startCancel, generation: c.generation[who], id: id, attempt: 1, resume: first.resume, role: first.role, from: first.row.From, who: who, private: first.row.Private, replyTo: first.row.MsgID, started: time.Now(), batch: batch, job: job, review: review}
 	t.durable = durableRun(first, job, review)
 	if first.resume != nil {
-		t.attempt, t.started, t.failed = first.resume.Attempt, first.resume.Started, first.resume.Failed
+		t.attempt, t.started, t.refused, t.failed = first.resume.Attempt, first.resume.Started, first.resume.Refused, first.resume.Failed
 	}
 	t.candidates, t.explicit = cands, explicit
 	if review != nil {
@@ -1638,8 +1642,12 @@ func (c *conv) start(ctx context.Context) {
 		if first == "" && len(t.candidates) > 0 {
 			first = t.candidates[0]
 		}
-		cont := &continuation{why: "restart", prev: r.Harness, session: r.Session, attemptAt: r.AttemptAt, background: r.Background}
-		go c.prepare(ctx, t, t.attempt, cont, nil, c.engines(t, first, r.Failed), r.Failed)
+		cont := &continuation{why: "restart", prev: r.Harness, session: r.Session, attemptAt: r.AttemptAt}
+		s := step{refused: r.Refused, failed: r.Failed}
+		if !c.pick(t, first, &s) {
+			s.cands = nil // every engine refused: runs nothing, ends as no engine could
+		}
+		go c.prepare(ctx, t, t.attempt, cont, nil, s)
 		return
 	}
 	go c.runTurn(ctx, t, batch, t.attempt)
@@ -1757,9 +1765,10 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		actor, installation = batch[0].row.OAuthActor, batch[0].row.OAuthInstallation
 	}
 	var identity error
-	accountRefused := false // the turn's OS account refused it: no engine can run it
-	fenced := false         // a stop, reset or job change fenced the run before launch
-	bound := ""             // the turn's engine before this attempt bound one
+	accountRefused := false  // the turn's OS account refused it: no engine can run it
+	fenced := false          // a stop, reset or job change fenced the run before launch
+	var startFailed []string // engines that failed before their turn started
+	bound := ""              // the turn's engine before this attempt bound one
 	if t.cont != nil {
 		bound = t.cont.prev
 	}
@@ -1843,7 +1852,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			break // every harness would fail the same way
 		}
 		if err != nil {
-			notes = append(notes, h+": "+err.Error())
+			notes, startFailed = append(notes, h+": "+err.Error()), append(startFailed, h)
 			continue
 		}
 		if c.r.opt.Jobs != nil && (h == "pi" || h == "omp") {
@@ -2150,7 +2159,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			if t.stopped.Load() || t.startCtx != nil && t.startCtx.Err() != nil {
 				break
 			}
-			notes = append(notes, err.Error())
+			notes, startFailed = append(notes, err.Error()), append(startFailed, h)
 			continue
 		}
 		t.mu.Lock()
@@ -2165,7 +2174,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		}
 		select {
 		case <-run.Ready():
-			c.commit(ctx, t, h, run, notes, attempt)
+			c.commit(ctx, t, h, run, notes, startFailed, attempt)
 			return
 		default:
 		}
@@ -2180,7 +2189,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			// It answered, or asked for an approval, without signalling
 			// ready first: it took the turn, so side effects were possible
 			// and no other harness may run it.
-			c.commit(ctx, t, h, run, notes, attempt)
+			c.commit(ctx, t, h, run, notes, startFailed, attempt)
 			return
 		}
 		<-run.Exited()
@@ -2200,15 +2209,15 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		if why == "" {
 			why = res.NeedsHuman
 		}
-		notes = append(notes, h+" failed before starting: "+why)
+		notes, startFailed = append(notes, h+" failed before starting: "+why), append(startFailed, h)
 	}
 	notes = append(gated, notes...)
-	c.sendDone(ctx, doneEvent{t: t, attempt: attempt, res: harness.Result{Cancelled: ctx.Err() != nil || t.stopped.Load() || fenced}, notes: notes, refused: refused, account: accountRefused, identity: identity, fenced: fenced})
+	c.sendDone(ctx, doneEvent{t: t, attempt: attempt, res: harness.Result{Cancelled: ctx.Err() != nil || t.stopped.Load() || fenced}, notes: notes, refused: refused, account: accountRefused, identity: identity, fenced: fenced, startFailed: startFailed})
 }
 
 // commit ends the turn's attempt with harness h's outcome: h took the
 // attempt, so no other harness runs it.
-func (c *conv) commit(ctx context.Context, t *turn, h string, run *harness.Run, notes []string, attempt int) {
+func (c *conv) commit(ctx context.Context, t *turn, h string, run *harness.Run, notes, startFailed []string, attempt int) {
 	if t.job != nil {
 		// Past the side-effect boundary.
 		if err := c.r.store.TurnReady(t.id, attempt); err != nil {
@@ -2221,7 +2230,7 @@ func (c *conv) commit(ctx context.Context, t *turn, h string, run *harness.Run, 
 		c.r.log.Printf("turn %d: native session ID not recorded: %v", t.id, err)
 	}
 	c.send(ctx, readyEvent{t: t, attempt: attempt, harness: h})
-	done := doneEvent{t: t, attempt: attempt, harness: h, res: run.Result(), notes: notes}
+	done := doneEvent{t: t, attempt: attempt, harness: h, res: run.Result(), notes: notes, startFailed: startFailed}
 	if r := done.res; r.Failure == "" && r.NeedsHuman == "" && !r.Cancelled {
 		done.files, done.skipped = c.collect(t)
 	}
@@ -2398,8 +2407,8 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		// A terminal event during shutdown leaves the turn running for recovery.
 		return
 	}
-	if why, cands, failed := c.next(t, d); why != "" {
-		c.continueRun(ctx, t, d, why, cands, failed)
+	if why, s := c.next(t, d); why != "" {
+		c.continueRun(ctx, t, d, why, s)
 		return
 	}
 	if next, line, note := c.fallback(t, d); next != "" {
@@ -2717,6 +2726,13 @@ func (c *conv) jobEnd(t *turn, d *doneEvent, res harness.Result) store.TurnEnd {
 	}
 	e := c.r.opt.Jobs.End(out)
 	e.Harness, e.Session, e.Clean = d.harness, res.SessionID, e.State == store.TurnDone && !res.Unclean
+	if d.gaveUp > 0 {
+		// A pause committed after the run gave up still wins (store.EndTurn).
+		out.GaveUp, out.Fenced = "", true
+		f := c.r.opt.Jobs.End(out)
+		f.Harness, f.Session = d.harness, res.SessionID
+		e.Fenced = &f
+	}
 	if e.Reply != nil {
 		e.Reply.Text = c.r.scrub(e.Reply.Text)
 	}

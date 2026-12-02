@@ -15,7 +15,7 @@ func scheduledReceipt(t *testing.T, s *Store, id string, source core.Principal, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	turn, err := s.StartTurn(in.Conv, core.RoleOwner, source.Key(), id, []int64{row.ID})
+	turn, err := s.StartTurn(in.Conv, core.RoleOwner, source.Key(), id, []int64{row.ID}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
