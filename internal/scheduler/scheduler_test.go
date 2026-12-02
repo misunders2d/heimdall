@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1295,5 +1296,45 @@ func TestPausedRunCutByRestartEndsFenced(t *testing.T) {
 	e := r.s.End(Outcome{Turn: &Turn{Job: id, Run: 1}, Fenced: true})
 	if e.State != store.TurnCancelled || e.Run == nil || e.Run.State != store.RunCancelled || e.Run.Cause != pausedCause || e.Run.Retry != (time.Time{}) || len(e.Notices) != 0 || e.Reply != nil {
 		t.Fatalf("fenced end: %+v", e)
+	}
+}
+
+// The retired timeout scan discards only a legacy rerun that never
+// started; one the router claimed after a restart continues, unsettled.
+func TestRetiredTimeoutScanSparesClaimedRerun(t *testing.T) {
+	for _, claimed := range []bool{false, true} {
+		r := newRig(t)
+		id := r.add(asBoss, `{"name":"legacy","schedule":{"every":"1h"},"prompt":"p"}`)
+		r.now = r.now.Add(time.Hour)
+		r.tick()
+		if len(r.rows) != 1 {
+			t.Fatalf("dispatched %d", len(r.rows))
+		}
+		db, err := sql.Open("sqlite", r.dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE job_runs SET replayed=1,cause='timeout retry' WHERE job_id=?`, id); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+		if claimed {
+			turn, _ := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), r.rows[0].MsgID, []int64{r.rows[0].ID})
+			_ = r.st.TurnReady(turn, 1)
+			rec, err := r.st.RecoverRuns(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} })
+			if err != nil || len(rec.Chat) != 1 {
+				t.Fatalf("not claimed: %+v %v", rec, err)
+			}
+		}
+		if err := r.s.Recover(); err != nil {
+			t.Fatal(err)
+		}
+		got := r.runs(id)[0]
+		if claimed && (got.State != store.RunRunning || strings.Contains(texts(r.sent()), "interrupted by a restart")) {
+			t.Fatalf("claimed rerun settled: %+v %q", got, texts(r.sent()))
+		}
+		if !claimed && (got.State != store.RunInterrupted || got.Cause != "timeout retry discarded on restart") {
+			t.Fatalf("never-started rerun kept: %+v", got)
+		}
 	}
 }

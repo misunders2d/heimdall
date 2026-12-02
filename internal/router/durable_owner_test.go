@@ -185,3 +185,35 @@ func TestOwnerJobPausedDuringBackoffLaunchesNothing(t *testing.T) {
 	}
 	e.noReply(500 * time.Millisecond)
 }
+
+// A stop recorded while the run waits to try again beats the queued
+// attempt and any give-up: the stop's one line, nothing more launches.
+func TestOwnerStopDuringBackoffBeatsContinuation(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"omp"}, "omp")
+	e.stop()
+	stopOnce.Delete(e.st)
+	e.opt.Harness.RunTimeoutSeconds = 1
+	e.tune = func(r *Router) { r.contBackoff = 3 * time.Second }
+	e.start()
+	e.send(owner, "c1", "SLEEP")
+	db, err := sql.Open("sqlite", "file:"+e.dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	eventuallyTrue(t, "second attempt waiting", func() bool {
+		var attempt int
+		return db.QueryRow(`SELECT attempt FROM turns WHERE chat='c1'`).Scan(&attempt) == nil && attempt == 2
+	})
+	e.send(owner, "c1", "!stop")
+	want(t, e.reply(), "Stopping current run")
+	e.noReply(4 * time.Second)
+	var state string
+	var noResume int
+	if err := db.QueryRow(`SELECT state,no_resume FROM turns WHERE chat='c1'`).Scan(&state, &noResume); err != nil || state != store.TurnCancelled || noResume != 1 {
+		t.Fatalf("turn %s fenced %d %v", state, noResume, err)
+	}
+	if n := len(fakeharness.Inputs(e.state)); n != 1 {
+		t.Fatalf("launches %d", n)
+	}
+}
