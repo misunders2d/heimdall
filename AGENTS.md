@@ -285,7 +285,7 @@ the `heimdall-live` unit.
   as a cutoff without progress. An interface failing within 30 s of its first start stops
   Heimdall; a later failure restarts only that interface, backoff 2 s to
   5 min (Telegram and Slack are restartable).
-- **Durable owner runs** (owner, Pi Durable plan: "ANY harness should be able
+- **Durable owner runs** (owner, durable PR1 brief: "ANY harness should be able
   to pick up and continue. and should be aware of all running jobs." and
   "it must not block anything for me"). An owner's live chat turn and an
   owner's scheduled agent run (not watch checks, reviews or MCP controls)
