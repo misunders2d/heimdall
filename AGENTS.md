@@ -268,12 +268,16 @@ the `heimdall-live` unit.
 - **Reliability.** Inbound and outbound queues are persisted (SQLite) before
   an interface acknowledges a message upstream. An employee's turn, a
   review or native background work interrupted by a restart is reported to
-  its chat and never re-run; an owner run continues (Durable owner runs).
-  A turn stopped or reset before the restart just ends, unreported (the
-  stop already answered). Messages that never started run after the restart. A native session is resumed only when its
+  its chat and never re-run; an owner run continues (Durable owner runs),
+  and background work of that same request is ended silently and named to
+  the continuing engine instead. A turn stopped or reset before the restart
+  just ends, unreported (the stop already answered). Messages that never
+  started run after the restart. A native session is resumed only when its
   last turn finished cleanly (AgentNet's rule), native tasks that settled
-  done included; otherwise a fresh session starts, noted in the service log
-  only (owner, 2026-11-10: no engine/session notes in chat). Outbound delivery is at-least-once: a crash
+  done included, except that a durable owner run's next attempt reopens the
+  cut-off attempt's own session when its native record allows; otherwise a
+  fresh session starts, noted in the service log only (owner, 2026-11-10:
+  no engine/session notes in chat). Outbound delivery is at-least-once: a crash
   between a successful platform send and its local acknowledgement can repeat
   that one message. Say so; never claim exactly-once.
   A failed turn-end write is retried 5 times (backoff from 250 ms); if it
@@ -290,25 +294,34 @@ the `heimdall-live` unit.
   "it must not block anything for me"). An owner's live chat turn and an
   owner's scheduled agent run (not watch checks, reviews or MCP controls)
   continue as the same turn when an attempt is cut off: a restart or crash,
-  its time limit, an engine failure or a step its safety check refused
-  (when another engine exists), a recovered panic. The same engine reopens
-  its session when the native record allows; otherwise the next engine in
-  the live `harness_order` (engines that failed in this run skipped,
-  wrapping) starts fresh with the recovery note, the calls in doubt
-  ("interrupted, outcome unknown: check the real effect before
-  repeating"), the exact `request_id` of an interrupted scheduler request,
-  replies already delivered and the original input with accepted steers.
-  The continuing engine decides; nothing is held. Never continued: a stop
-  or reset (committed before the stop; a stop that cannot be recorded is
-  refused), job stop, removal or pause, an approval or sign-in only the
-  person can give, a conversation too long to send again, an admission,
-  identity or OS-account refusal. Every write is fenced by the turn's
-  attempt. Cutoffs without durable progress (no tool result completed) are
+  its time limit, an engine failure or a step its safety check refused, a
+  recovered panic. The same engine reopens its session when the native
+  record allows; otherwise the next engine in the live `harness_order`
+  (wrapping; the first engine, a pin included, is stored with the turn)
+  starts fresh with the recovery note, the calls in doubt ("interrupted,
+  outcome unknown: check the real effect before repeating"), the exact
+  request of an interrupted scheduler call (repeated with its `request_id`
+  it returns the saved result), replies already delivered and the run's
+  stored messages: the original input and accepted steers, with their
+  files. After a refusal or engine failure only an engine that has not
+  failed in this run continues it; with none left the run ends as that
+  attempt did, with its one line. The continuing engine decides; nothing is
+  held. Never continued: a stop or reset (committed before the stop; a stop
+  that cannot be recorded is refused), job stop, removal or pause, an
+  approval or sign-in only the person can give, a conversation too long to
+  send again, an admission, identity or OS-account refusal. One fence: once
+  any of those is committed on the turn no attempt launches (checked where
+  an attempt binds its engine, before any input); a pause lets a launched
+  attempt finish. A fenced job run ends cancelled, without a notice, in
+  process and after a restart. Heimdall's turn, message, session and reply
+  writes carry the attempt; native background events do not. Cutoffs
+  without durable progress (no tool call completed without an error) are
   counted, a clean shutdown not; at 5 in a row the run gives up with its
   one line ("⚠ Stopped after N tries without progress; nothing more will
   run for this request."). There is no other ceiling. Every owner turn is
-  told what else runs: in detail in the owner's private chat, as counts in
-  shared chats, without task lines in scheduled runs.
+  told of every job run running or waiting to start: by name in the
+  owner's private chat and in scheduled runs, as counts in shared chats;
+  the private chat also gets the owner's tasks as `!work list` shows them.
 - **Commands** use the `!` prefix on every interface (Slack forbids `/` in
   threads): `!help`, `!status`, `!which`, `!stop`, `!cancel`, `!reset`, `!chatid`,
   `!use <harness>` (owner only; sticky per conversation: chat + thread), `!use default`,
