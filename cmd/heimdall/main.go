@@ -81,10 +81,16 @@ func main() {
 			err = harness.ClaudeToolRecord(os.Stdin, os.Args[3])
 			break
 		}
-		if len(os.Args) != 3 || os.Args[2] != "slack-guard" && os.Args[2] != "employee-guard" && os.Args[2] != "input-context" {
+		if len(os.Args) >= 3 && os.Args[2] == "input-context" {
+			if strict := len(os.Args) == 4 && os.Args[3] == "--strict"; strict || len(os.Args) == 3 {
+				err = harness.ContextHook(os.Stdin, os.Stdout, strict)
+			} else {
+				err = errors.New("unknown hook")
+			}
+			break
+		}
+		if len(os.Args) != 3 || os.Args[2] != "slack-guard" && os.Args[2] != "employee-guard" {
 			err = errors.New("unknown hook")
-		} else if os.Args[2] == "input-context" {
-			err = harness.ContextHook(os.Stdin, os.Stdout)
 		} else if os.Args[2] == "employee-guard" {
 			err = harness.EmployeeGuard(os.Stdin, os.Stdout)
 		} else {
@@ -112,7 +118,8 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "heimdall:", err)
-		if len(os.Args) == 3 && os.Args[1] == "hook" && os.Args[2] == "input-context" {
+		// Exit 2 blocks the prompt; only the employee (--strict) hook may.
+		if len(os.Args) == 4 && os.Args[1] == "hook" && os.Args[2] == "input-context" && os.Args[3] == "--strict" {
 			os.Exit(2)
 		}
 		os.Exit(1)
