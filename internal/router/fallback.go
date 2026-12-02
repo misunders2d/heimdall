@@ -20,16 +20,17 @@ var connectionLost = regexp.MustCompile(`(?i)socket|econnreset|econnrefused|conn
 // started" is evidence (AGY reports none).
 var telemetry = map[string]bool{"pi": true, "omp": true, "claude": true, "codex": true}
 
-// fallback picks the engine that finishes a live turn its engine could not:
-// Claude's native safety check refused a step, or the provider connection
-// dropped before any native tool started. Once per turn, in harness order,
-// only engines after the one that ran, and for employees only their
-// enabled engines. Never for a chosen engine (!use, !<harness>), a turn that
-// took follow-up messages, a stopped turn, or scheduled, review and
-// recovered turns. "" means the turn ends as usual.
+// fallback picks the engine that finishes an employee's live turn its
+// engine could not: Claude's native safety check refused a step, or the
+// provider connection dropped before any native tool started. Once per
+// turn, in harness order, only engines after the one that ran and enabled
+// for employees. Never for a chosen engine (!use, !<harness>), a turn that
+// took follow-up messages, a stopped turn, or scheduled and review turns.
+// Owner runs continue instead (continue.go). "" means the turn ends as
+// usual.
 func (c *conv) fallback(t *turn, d *doneEvent) (next, line, note string) {
 	res := d.res
-	if t.job != nil || t.review != nil || t.resume != nil || t.detached || t.explicit || t.fellBack || t.reset ||
+	if t.role != core.RoleEmployee || t.job != nil || t.review != nil || t.detached || t.explicit || t.fellBack || t.reset ||
 		t.stopped.Load() || d.panicked || d.harness == "" || res.Cancelled || t.steered > 0 {
 		return "", "", ""
 	}
@@ -47,7 +48,7 @@ func (c *conv) fallback(t *turn, d *doneEvent) (next, line, note string) {
 		return "", "", ""
 	}
 	for _, h := range t.candidates[i+1:] {
-		if h == d.harness || t.role == core.RoleEmployee && !slices.Contains(c.r.opt.EmployeeHarnesses, h) {
+		if h == d.harness || !slices.Contains(c.r.opt.EmployeeHarnesses, h) {
 			continue
 		}
 		next = h
@@ -93,7 +94,7 @@ func (c *conv) fallBack(ctx context.Context, t *turn, d *doneEvent, next, line, 
 	t.candidates = t.candidates[slices.Index(t.candidates, next):]
 	t.fellBack, t.fallbackNote = true, note
 	t.done, t.ready, t.harness = nil, false, ""
-	t.doneSent.Store(false)
+	t.doneSent.Store(int64(t.attempt - 1)) // the same attempt runs again
 	c.reply(t.batch[0].row, line)
 	go func() {
 		if run != nil && !run.Warm() {
@@ -103,13 +104,13 @@ func (c *conv) fallBack(ctx context.Context, t *turn, d *doneEvent, next, line, 
 				return
 			}
 		}
-		c.runTurn(ctx, t, t.batch)
+		c.runTurn(ctx, t, t.batch, t.attempt)
 	}()
 }
 
 // refusalNote is the one plain line for a refusal the turn could not leave
-// Claude for.
-func refusalNote(t *turn, res harness.Result) string {
+// its engine for.
+func refusalNote(t *turn, engine string, res harness.Result) string {
 	why := "no other engine was available to finish it"
 	switch {
 	case t.explicit:
@@ -119,7 +120,7 @@ func refusalNote(t *turn, res harness.Result) string {
 	case t.fellBack:
 		why = "it was already the second engine for this request"
 	}
-	return "Claude's safety check blocked " + res.Refusal + "; " + why
+	return engineName(engine) + "'s safety check blocked " + res.Refusal + "; " + why
 }
 
 func engineName(h string) string {

@@ -64,7 +64,7 @@ An `agent` origin may only submit `task_add` under the verified owner.
 The following controls apply to `human` origins.
 
 - `create` and `edit`: applied at once (as direct owner chat requests are since
-  f967daa). A job with `rerun_on_timeout` still becomes a draft that asks.
+  f967daa).
 - `remove`: a draft; the card goes to the owner's private Heimdall chat and
   only a real human reply there confirms (unchanged removal rule).
 - Reads, `run`, `pause`, `resume`, `stop`, `acknowledge`: as for a live owner
@@ -180,8 +180,7 @@ a trusted source of scheduling". Create and edit apply at once, as for an
 external owner origin (no chat to confirm in), through the same validation
 and activation checks; the conversation and `"to":"here"` are the owner's
 registered private chat, and an explicit target such as `slack:C…` works as
-for chat-created jobs. A `rerun_on_timeout` job still waits as a draft with a
-card in that chat. It never removes, checkpoints, acknowledges, confirms or
+for chat-created jobs. It never removes, checkpoints, acknowledges, confirms or
 reroutes, and is still a trusted agent source, not human attestation.
 
 The same trusted T3 caller may also send the intake hooks' `task_intake`

@@ -177,11 +177,11 @@ func TestRereviewRecoveredDoneStatusDelivery(t *testing.T) {
 			s, st := readySlack(t, f)
 			ctx := context.Background()
 			k := core.ConvKey{Interface: "slack", Chat: "C1", Thread: "1"}
-			turn, err := st.StartTurn(k, core.RoleOwner, "slack:uowner@example.test", "1", nil)
+			turn, err := st.StartTurn(k, core.RoleOwner, "slack:uowner@example.test", "1", nil, "")
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = st.EndTurn(turn, k, "slack:uowner@example.test", store.TurnEnd{State: "done", Reply: &core.Outbound{Conv: k, TurnID: turn, Text: "answer"}})
+			_, err = st.EndTurn(turn, 1, k, "slack:uowner@example.test", store.TurnEnd{State: "done", Reply: &core.Outbound{Conv: k, TurnID: turn, Text: "answer"}})
 			if err != nil {
 				t.Fatal(err)
 			}

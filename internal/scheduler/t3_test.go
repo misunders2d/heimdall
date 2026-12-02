@@ -618,13 +618,6 @@ func TestTrustedT3Management(t *testing.T) {
 	refused(ControlRequest{Action: "edit", ID: theirs, RequestID: "e2", Definition: json.RawMessage(`{"prompt":"changed"}`)}, "no job of the bound creator")
 	// Validation stays: a schedule without a future run is refused.
 	refused(ControlRequest{Action: "create", RequestID: "past", Definition: json.RawMessage(`{"name":"past","schedule":{"at":"2020-01-01T09:00"},"prompt":"p"}`)}, "no future run")
-	// rerun_on_timeout keeps its human confirmation: a draft and a card in
-	// the owner's private chat, where a plain yes confirms it.
-	rerun := ok(ControlRequest{Action: "create", RequestID: "rr", Definition: json.RawMessage(`{"name":"repeat-safe","schedule":{"every":"1h"},"prompt":"p","idempotent":true,"rerun_on_timeout":true,"timeout":"1m"}`)})
-	if rerun.DraftID == "" || r.job(rerun.DraftID).State != store.JobDraft {
-		t.Fatal("rerun_on_timeout applied without confirmation", rerun)
-	}
-	r.cmd(asBoss, "job discard "+rerun.DraftID)
 	// Never remove, checkpoint, acknowledge, confirm or discover.
 	for _, req := range []ControlRequest{
 		{Action: "remove", ID: mine, RequestID: "x1"},

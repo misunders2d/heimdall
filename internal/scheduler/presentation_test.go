@@ -112,8 +112,8 @@ func TestReadableEditKeepsMaterialChangesAndPausedState(t *testing.T) {
 func TestReadableMaterialChangesKeepSeparateLinesAndPrivacy(t *testing.T) {
 	r := newRig(t)
 	a := Def{Name: "Old name", Summary: "Old purpose", Prompt: "PRIVATE OLD"}
-	b := Def{Name: "New name", Summary: "New purpose", Prompt: "PRIVATE NEW", Until: "2027-01-01", Quiet: true, Timeout: "2m", RerunOnTimeout: true, Harness: "codex"}
-	want := "*Name:* Old name → New name\n*Purpose:* Old purpose → New purpose\n*Ends:* No expiry → 2027-01-01\nSilent when no update: false → true\n*Timeout:* Configured limit → 2m\nInstructions updated. Details shows the full text.\nRepeat-safe timeout rerun: false → true\nExecution or delivery settings: changed (see Details)."
+	b := Def{Name: "New name", Summary: "New purpose", Prompt: "PRIVATE NEW", Until: "2027-01-01", Quiet: true, Timeout: "2m", Harness: "codex"}
+	want := "*Name:* Old name → New name\n*Purpose:* Old purpose → New purpose\n*Ends:* No expiry → 2027-01-01\nSilent when no update: false → true\n*Timeout:* Configured limit → 2m\nInstructions updated. Details shows the full text.\nExecution or delivery settings: changed (see Details)."
 	if got := r.s.material(asBoss, a, b); got != want {
 		t.Fatalf("material changes\nwant:\n%s\ngot:\n%s", want, got)
 	}

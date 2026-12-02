@@ -24,17 +24,20 @@ func TestOwnerRequestContextNativeRecovery(t *testing.T) {
 			e.reply()
 			e.send(owner, "recovery", "status now?")
 			e.reply()
+			// A request whose only engine keeps failing gives up after 5
+			// passes, one attempt each.
 			inputs := fakeharness.Inputs(e.state)
-			if len(inputs) != 3 {
+			if len(inputs) != 11 {
 				t.Fatalf("inputs=%+v", inputs)
 			}
-			if inputs[2].Text != "status now?" || !strings.Contains(inputs[2].Context, first) || !strings.Contains(inputs[2].Context, "what? FAILPOST="+name) {
-				t.Fatalf("native input=%+v", inputs[2])
+			last := inputs[len(inputs)-1]
+			if last.Text != "status now?" || !strings.Contains(last.Context, first) || !strings.Contains(last.Context, "what? FAILPOST="+name) {
+				t.Fatalf("native input=%+v", last)
 			}
 			e.send(owner, "recovery", "clean resume")
 			e.reply()
 			inputs = fakeharness.Inputs(e.state)
-			if strings.Contains(inputs[3].Context, "Earlier direct messages") {
+			if strings.Contains(inputs[len(inputs)-1].Context, "Earlier direct messages") {
 				t.Fatal("recovery on clean resume")
 			}
 		})
@@ -59,11 +62,11 @@ func TestOwnerRequestContextGatesAndWholeMessages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		id, err := st.StartTurn(k, core.RoleOwner, owner, in.MsgID, []int64{row.ID})
+		id, err := st.StartTurn(k, core.RoleOwner, owner, in.MsgID, []int64{row.ID}, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = st.EndTurn(id, k, owner, store.TurnEnd{State: store.TurnFailed, ItemState: store.InFailed})
+		_, err = st.EndTurn(id, 1, k, owner, store.TurnEnd{State: store.TurnFailed, ItemState: store.InFailed})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -33,7 +33,7 @@ const draftTTL = 24 * time.Hour
 const Note = `[Heimdall jobs: to propose a scheduled job or reminder, end your answer with one fenced block ` + "```heimdall-job" + ` holding JSON: {"name","schedule":{"cron":["0 9 * * MON"]} or {"every":"15m"} or {"at":"YYYY-MM-DDTHH:MM"},"tz","to":"here","summary":"short purpose, no backstory","prompt"} (or "kind":"notify" with "text"). To change a job: {"edit":"<id>", changed fields}. To remove a job: {"remove":"<id>"}. Removal also requires human confirmation. Heimdall shows a card and the person confirms; you cannot. You have no scheduler tool: this block is how jobs are made, so never say scheduling is unavailable or send the person to an admin.]`
 
 // OwnerNote describes the direct owner request path; risky changes still ask.
-const OwnerNote = `[Heimdall jobs: propose only when the person asked for a job or reminder. End your answer with one fenced block ` + "```heimdall-job" + ` holding JSON: {"name","schedule":{"cron":["0 9 * * MON"]} or {"every":"15m"} or {"at":"YYYY-MM-DDTHH:MM"},"tz","to":"here","summary":"short purpose, no backstory","prompt"} (or "kind":"notify" with "text"; or "kind":"watch" with "check":{"checker":"<installed checker name>"}, no prompt: Heimdall runs that script and sends its output only when it prints something). To edit: {"edit":"<id>", changed fields}. Heimdall applies new jobs and edits at once. Removal ({"remove":"<id>"}) and any job with rerun_on_timeout enabled still ask for human confirmation.]`
+const OwnerNote = `[Heimdall jobs: propose only when the person asked for a job or reminder. End your answer with one fenced block ` + "```heimdall-job" + ` holding JSON: {"name","schedule":{"cron":["0 9 * * MON"]} or {"every":"15m"} or {"at":"YYYY-MM-DDTHH:MM"},"tz","to":"here","summary":"short purpose, no backstory","prompt"} (or "kind":"notify" with "text"; or "kind":"watch" with "check":{"checker":"<installed checker name>"}, no prompt: Heimdall runs that script and sends its output only when it prints something). To edit: {"edit":"<id>", changed fields}. Heimdall applies new jobs and edits at once. Removal ({"remove":"<id>"}) still asks for human confirmation.]`
 
 // TaskNote tells a live owner turn to admit accepted follow-through work
 // as a durable task itself, so the owner never types !work. The control
@@ -248,8 +248,7 @@ func (s *Scheduler) Prepare(c Caller, answers []string, direct bool) ([]string, 
 			return clean, nil, nil, "⚠ " + msg + " — heimdall"
 		}
 	}
-	d, _, _ := parse(*j)
-	if !direct || c.Role != core.RoleOwner || d.RerunOnTimeout {
+	if !direct || c.Role != core.RoleOwner {
 		return clean, j, nil, notice
 	}
 	msg, change := s.confirmJob(c, *j)
@@ -367,9 +366,7 @@ func (s *Scheduler) describe(b *strings.Builder, c Caller, j store.Job, d Def, s
 	} else {
 		fmt.Fprintf(b, "Kind: %s, harness %s\n", d.Kind, or(d.Harness, "default order"))
 	}
-	if d.RerunOnTimeout {
-		fmt.Fprintf(b, "Repeat-safe timeout rerun: ENABLED. Confirming asserts the whole prompt and its effects are safe to repeat (idempotent). One rerun, fresh session; timeout %s; rerun deadline twice timeout from due time.\n", d.Timeout)
-	}
+
 	fmt.Fprintf(b, "Schedule: %s in %s\n", scheduleWords(d.Schedule), d.TZ)
 	if len(d.Schedule.Cron) > 0 {
 		fmt.Fprintf(b, "Cron: %s\n", strings.Join(d.Schedule.Cron, "; "))
@@ -668,12 +665,9 @@ func (s *Scheduler) manage(c Caller, sub, id, arg string) (string, *store.JobCha
 	now := s.now()
 	set := func(set store.Set, what string) (string, *store.JobChange) {
 		change := &store.JobChange{Update: id, Set: set}
-		if d.RerunOnTimeout && (what == "paused" || what == "deleted") {
-			change.CancelPendingRetries = id
-			if what == "deleted" {
-				change.StopJob = id
-				change.CancelRetries = id
-			}
+		if what == "paused" {
+			// The current run finishes its attempt, never another.
+			change.FenceJob = id
 		}
 		if state, ok := set["state"].(string); ok {
 			j.State = state
@@ -717,9 +711,6 @@ func (s *Scheduler) manage(c Caller, sub, id, arg string) (string, *store.JobCha
 		r := store.Run{Job: j.ID, Version: j.Version, Slot: fmt.Sprintf("manual:%d", now.UnixMilli()), Due: now, Trigger: "manual", State: store.RunPending}
 		return s.heading(c, "Check queued") + "\nOne manual check is queued; completion is not yet known.\n" + s.status(c, j, d), &store.JobChange{Run: &r}
 	case "stop":
-		if d.RerunOnTimeout {
-			return s.heading(c, "Stopping current check") + "\nStopping any current check; pending timeout retry cancelled. Future schedule stays unchanged.", &store.JobChange{CancelRetries: id, StopJob: id}
-		}
 		running, err := s.st.Runs(store.RunFilter{Job: id, States: []string{store.RunRunning}})
 		if err != nil {
 			return "Could not check running job.", nil
@@ -727,11 +718,11 @@ func (s *Scheduler) manage(c Caller, sub, id, arg string) (string, *store.JobCha
 		if len(running) == 0 {
 			return "No check is running.", nil
 		}
-		return s.heading(c, "Stopping current check") + "\nCurrent work is being stopped. Future schedule stays unchanged.", &store.JobChange{StopJob: id, CancelRetries: id}
+		return s.heading(c, "Stopping current check") + "\nCurrent work is being stopped. Future schedule stays unchanged.", &store.JobChange{StopJob: id, CancelRuns: id}
 	case "rm":
 		msg, change := set(store.Set{"state": store.JobDeleted, "reason": "removed by " + c.Principal.Key()}, "deleted")
 		change.StopJob = j.ID
-		change.CancelRetries = j.ID
+		change.CancelRuns = j.ID
 		return msg, change
 	case "renew":
 		dur, err := span(or(arg, "7d"))

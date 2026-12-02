@@ -105,8 +105,8 @@ the `heimdall-live` unit.
   Environment variables are never identity. A verified external human owner
   may add, list and show durable tasks. That owner's verified agents may
   only add tasks. Slack task admission requires a live-verified OAuth actor.
-  External human owner job creates and edits apply at once. Removal and
-  `rerun_on_timeout` require human confirmation.
+  External human owner job creates and edits apply at once. Removal
+  requires human confirmation.
 - **Roles.**
   - *Owner (root)*: `ADMIN_USER_IDS` authority only. File admins are admitted employees.
     Config owners are only an explicit non-hub fallback.
@@ -146,7 +146,11 @@ the `heimdall-live` unit.
   Owner interactive turns may receive a pointer to the same caller's earlier
   native transcript when starting fresh or resuming behind another harness.
   No transcript is copied or summarized; reset removes these bindings.
-  Employees, scheduled jobs and MCP controls receive no pointer.
+  Exception: an owner run that continues on a fresh session after a cutoff
+  (Durable owner runs) gets a recovery note with the previous engine's last
+  words (at most 4000 characters), its undelivered answer (at most 2000)
+  and the run's own input. Employees, scheduled jobs and MCP controls
+  receive no pointer.
 - **Conversations.** Key = interface + chat + thread. Same key: one turn at a
   time. Different keys run in parallel up to `max_parallel` running turns. Idle warm processes use no turn slot.
   With `max_parallel` > 1 one of those slots is reserved for the owner's live
@@ -225,15 +229,16 @@ the `heimdall-live` unit.
   (configurable). Fall back to the next harness only when the previous one
   failed before its turn started (before any side effect is possible).
   Exception (owner, 2026-12-01: never make him switch engines or paste
-  commands): a live chat turn moves once to the next harness in order (for
-  employees only their `employee_harnesses`) when Claude's native safety
-  check refused a step, or when the provider connection dropped before any
-  native tool started. The caller gets one line ("Claude was blocked;
-  finishing with <engine>"), the first engine's answer is dropped and the
-  next engine is told why (tool name only). Not after accepted steers, and
-  never for scheduled, review or recovered turns.
-  Explicit choices (`!use <harness>`, `!<harness> <msg>`) never fall back;
-  a refusal there gets one plain line saying what blocked it.
+  commands): an employee's live chat turn moves once to the next of their
+  `employee_harnesses` in order when Claude's native safety check refused
+  a step, or when the provider connection dropped before any native tool
+  started. The caller gets one line ("Claude was blocked; finishing with
+  <engine>"), the first engine's answer is dropped and the next engine is
+  told why (tool name only). Not after accepted steers, and never for
+  scheduled or review turns. An employee's explicit choice (`!use
+  <harness>`, `!<harness> <msg>`) never falls back; a refusal there gets
+  one plain line saying what blocked it. Owner runs continue instead
+  (Durable owner runs); a pin only picks their first engine.
   Harness replies carry no signature (owner, 2026-11-03); `!which` names the
   conversation's harness and its configured thinking level (read from the
   harness's own config; agents change it themselves), the running turn's,
@@ -261,21 +266,78 @@ the `heimdall-live` unit.
   cancelled-turn final. All workers are terminated and waited for at shutdown.
   Per-turn hooks remain native; session-end hooks move to worker exit.
 - **Reliability.** Inbound and outbound queues are persisted (SQLite) before
-  an interface acknowledges a message upstream. A turn interrupted by a
-  restart is reported to its chat and never re-run; messages that never
+  an interface acknowledges a message upstream. An employee's turn, a
+  review or native background work interrupted by a restart is reported to
+  its chat and never re-run; an owner run continues (Durable owner runs),
+  and background work of that same request is ended silently and named to
+  the continuing engine instead (stored with the run, so a second restart
+  keeps it). A turn stopped or reset before the restart
+  just ends, unreported (the stop already answered). Messages that never
   started run after the restart. A native session is resumed only when its
   last turn finished cleanly (AgentNet's rule), native tasks that settled
-  done included; otherwise a fresh session starts, noted in the service log
-  only (owner, 2026-11-10: no engine/session notes in chat). Outbound delivery is at-least-once: a crash
+  done included, except that a durable owner run's next attempt reopens the
+  cut-off attempt's own session when its native record allows; otherwise a
+  fresh session starts, noted in the service log only (owner, 2026-11-10:
+  no engine/session notes in chat). Outbound delivery is at-least-once: a crash
   between a successful platform send and its local acknowledgement can repeat
   that one message. Say so; never claim exactly-once.
   A failed turn-end write is retried 5 times (backoff from 250 ms); if it
-  never succeeds the answer text is sent once directly (no files) and the
-  turn is left for restart recovery; its "sent" record is retried until it
-  succeeds. A crash (panic) is contained to its chat: one notice, the turn
-  is not re-run. An interface failing within 30 s of its first start stops
+  never succeeds the turn is left for restart recovery and, except for an
+  owner run (which recovery continues), the answer text is sent once
+  directly (no files); its "sent" record is retried until it succeeds. A
+  crash (panic) is contained to its chat: one notice, the turn is not
+  re-run; an owner run instead continues, silently, and the panic counts
+  as a cutoff without progress. An interface failing within 30 s of its first start stops
   Heimdall; a later failure restarts only that interface, backoff 2 s to
   5 min (Telegram and Slack are restartable).
+- **Durable owner runs** (owner, durable PR1 brief: "ANY harness should be able
+  to pick up and continue. and should be aware of all running jobs." and
+  "it must not block anything for me"). An owner's live chat turn and an
+  owner's scheduled agent run (not watch checks, reviews or MCP controls)
+  continue as the same turn when an attempt is cut off: a restart or crash,
+  its time limit, an engine failure or a step its safety check refused, a
+  recovered panic. The next attempt runs on the same engine (the first, a
+  pin included, is stored with the turn) and reopens its session when the
+  native record holds this run's input (a user message since the run
+  began; a reused session's older history does not count). A refused
+  engine is excluded for the whole run; an engine that failed, before or
+  after its turn started, for the current pass. The run moves to the next
+  engine in the live `harness_order` (wrapping) left in the pass, the
+  no-progress count unchanged unless there was progress. When every engine
+  not refused failed, the pass is spent: counted once, the failures are
+  cleared and the next pass starts after the backoff (10 s doubling, at
+  most 5 min), stored with the attempt so a restart keeps that time and is
+  not counted. When every engine refused, the run ends at once as that
+  attempt did, with its one line. A fresh session gets the recovery note, the calls in doubt
+  ("interrupted, outcome unknown: check the real effect before
+  repeating"), the exact request of an interrupted scheduler call or of
+  one that returned an error (its outcome unknown; repeated with its
+  `request_id` it returns the saved result), replies
+  already delivered and the run's stored messages: the original input and
+  accepted steers, with their files. The continuing engine decides;
+  nothing is held. Never continued: a stop or reset (committed before the stop; a stop
+  that cannot be recorded is refused), job stop, removal or pause, an
+  approval or sign-in only the person can give, a conversation too long to
+  send again, an admission, identity or OS-account refusal. One fence: once
+  any of those is committed no attempt launches, checked in the
+  transaction where an attempt binds its engine, before any input, with a
+  scheduled run's job state (a pause committed before the turn existed
+  counts; a paused job's manual run may launch); a pause lets a launched
+  attempt finish. A run that gave up loses to a fence committed before its
+  end is written. A fenced job run ends cancelled, without a notice, in
+  process and after a restart. Heimdall's turn, message, session and reply
+  writes carry the attempt; native background events do not. Cutoffs
+  without durable progress (no tool call completed without an error) are
+  counted (a restart, time limit or panic each, a spent pass once), a
+  clean shutdown not; at 5 in a row the run gives up with its one line
+  ("⚠ Stopped after N tries without progress; nothing more will run for
+  this request."). There is no other ceiling. Codex tool errors are read
+  from result text (its rollout has no per-call status), so a missed one
+  only counts as progress. Every owner turn is told of the job runs
+  running or waiting to start: by name in the owner's private chat and in
+  scheduled runs, as counts in shared chats; the private chat also gets
+  the owner's tasks as `!work list` shows them. The note is capped at
+  2000 characters, so a long list is cut.
 - **Commands** use the `!` prefix on every interface (Slack forbids `/` in
   threads): `!help`, `!status`, `!which`, `!stop`, `!cancel`, `!reset`, `!chatid`,
   `!use <harness>` (owner only; sticky per conversation: chat + thread), `!use default`,
@@ -303,16 +365,14 @@ the `heimdall-live` unit.
     Shared native policy hooks remain enabled; `owner_slack` stays live-only.
     A fresh session by
     default; no progress messages; never a warm worker.
-  - Retry only before the ready signal, except explicit owner-only
-    `rerun_on_timeout` jobs: declared idempotent, fresh session, explicit
-    timeout, platform target; one repeat-safe rerun within twice the timeout
-    from due time, after old process exit. Stop/pause/delete fence retries;
-    timeout retries never cross restart. This repeats work, not checkpoints.
-    Other interrupted runs are never re-run, except `idempotent` jobs (once).
+  - Retry only before the ready signal. An owner's agent run that is cut off
+    continues as the same run (Durable owner runs); other interrupted runs
+    are never re-run, except `idempotent` jobs (once). `rerun_on_timeout`
+    is retired: old definitions parse and the field is ignored.
   - Models propose jobs only when asked, through the answer block. Direct owner
     person turns apply new jobs and edits with the reply in one transaction,
     without a card, only in a private chat from a live owner message; in a
-    group the owner confirms it. Non-owners, removals and any `rerun_on_timeout` job still
+    group the owner confirms it. Non-owners and removals still
     require a human confirmation in
     the same conversation within 24 h (`!job confirm`, or a bare yes/no that
     Heimdall matches itself, ignoring surrounding whitespace and trailing
@@ -329,7 +389,7 @@ the `heimdall-live` unit.
     auto-apply. Trusted T3 with `trusted_t3.manage` (owner, 2026-11-11: "T3
     is a trusted source of scheduling") creates and edits the bound owner's
     jobs at once, like an external owner origin; removal, checkpoint and
-    acknowledge stay refused, `rerun_on_timeout` still asks.
+    acknowledge stay refused.
   - Notices are fixed templates ending `— heimdall`; no model text in
     shared channels.
   - AgentNet: owner jobs may name an address; the agent delivers; Heimdall

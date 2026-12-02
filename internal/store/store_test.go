@@ -39,14 +39,14 @@ func TestInboundDedupeAndPending(t *testing.T) {
 	if _, _, err = s.AddInbound(msg("2")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.StartTurn(conv, core.RoleOwner, "x:u", "1", []int64{a.ID}); err != nil {
+	if _, err := s.StartTurn(conv, core.RoleOwner, "x:u", "1", []int64{a.ID}, ""); err != nil {
 		t.Fatal(err)
 	}
 	p, err := s.Pending()
 	if err != nil || len(p) != 1 || p[0].MsgID != "2" {
 		t.Fatalf("pending = %+v, %v", p, err)
 	}
-	if _, err := s.StartTurn(conv, core.RoleOwner, "x:u", "1", []int64{a.ID}); err == nil {
+	if _, err := s.StartTurn(conv, core.RoleOwner, "x:u", "1", []int64{a.ID}, ""); err == nil {
 		t.Fatal("a running message joined a second turn")
 	}
 }
@@ -57,8 +57,9 @@ func TestRecoverInterruptsRunningTurnsOnce(t *testing.T) {
 	b, _, _ := s.AddInbound(msg("2"))
 	c, _, _ := s.AddInbound(msg("3"))
 	d, _, _ := s.AddInbound(msg("4"))
-	turn, _ := s.StartTurn(conv, core.RoleOwner, "x:u", "1", []int64{a.ID})
-	if err := s.BindTurn(turn, conv, "x:u", "omp", "sess"); err != nil {
+	// An employee turn: an owner run would continue instead.
+	turn, _ := s.StartTurn(conv, core.RoleEmployee, "x:u", "1", []int64{a.ID}, "")
+	if err := s.BindTurn(turn, 1, conv, "x:u", "omp", "sess"); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []int64{b.ID, c.ID, d.ID} {
@@ -73,7 +74,7 @@ func TestRecoverInterruptsRunningTurnsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	turns, steers := 0, 0
-	rec, err := s.Recover(func(i Interrupted) core.Outbound {
+	rec, err := s.RecoverRuns(func(i Interrupted) core.Outbound {
 		turns++
 		if i.Harness != "omp" || i.Messages != 2 || i.ReplyTo != "1" {
 			t.Errorf("interrupted = %+v", i)
@@ -96,7 +97,7 @@ func TestRecoverInterruptsRunningTurnsOnce(t *testing.T) {
 		t.Fatalf("pending after restart = %+v, want only the message never handed over", p)
 	}
 	fail := func(Interrupted) core.Outbound { t.Fatal("second notice"); return core.Outbound{} }
-	if again, _ := s.Recover(fail, func(InboundRow) core.Outbound { t.Fatal("second notice"); return core.Outbound{} }); len(again.Turns)+len(again.Unconfirmed) != 0 {
+	if again, _ := s.RecoverRuns(fail, func(InboundRow) core.Outbound { t.Fatal("second notice"); return core.Outbound{} }); len(again.Turns)+len(again.Unconfirmed) != 0 {
 		t.Fatal("recovered twice")
 	}
 	if n, _ := s.Undelivered(); n != 2 {
@@ -131,7 +132,7 @@ func TestOutboundInOrderPerChat(t *testing.T) {
 		t.Fatal("a2 offered while a1 undelivered")
 	}
 	// A restart returns in-flight replies to the queue (at-least-once).
-	if _, err := s.Recover(func(Interrupted) core.Outbound { return core.Outbound{} }, func(InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
+	if _, err := s.RecoverRuns(func(Interrupted) core.Outbound { return core.Outbound{} }, func(InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
 		t.Fatal(err)
 	}
 	if got := next(); got != "a1" {
@@ -429,7 +430,7 @@ func TestTurnReplyAndJobActivationAtomic(t *testing.T) {
 		t.Run(fail, func(t *testing.T) {
 			s := open(t)
 			in, _, _ := s.AddInbound(msg("atomic"))
-			turn, err := s.StartTurn(conv, core.RoleOwner, "x:u", "atomic", []int64{in.ID})
+			turn, err := s.StartTurn(conv, core.RoleOwner, "x:u", "atomic", []int64{in.ID}, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -443,7 +444,7 @@ func TestTurnReplyAndJobActivationAtomic(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_, err = s.EndTurn(turn, conv, "x:u", TurnEnd{State: TurnDone, ItemState: InDone, Draft: &draft, Job: &JobChange{Confirm: &draft, Set: set}, Reply: &core.Outbound{Conv: conv, Text: "active"}})
+			_, err = s.EndTurn(turn, 1, conv, "x:u", TurnEnd{State: TurnDone, ItemState: InDone, Draft: &draft, Job: &JobChange{Confirm: &draft, Set: set}, Reply: &core.Outbound{Conv: conv, Text: "active"}})
 			if (err != nil) != (fail != "none") {
 				t.Fatalf("error: %v", err)
 			}

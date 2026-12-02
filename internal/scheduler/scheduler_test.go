@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -139,12 +140,12 @@ func (r *rig) finish(answer string, o Outcome) store.TurnEnd {
 		r.t.Fatal("run may not begin")
 	}
 	o.Turn, o.Result.Answer = t, answer
-	turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID})
+	turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID}, "")
 	if err != nil {
 		r.t.Fatal(err)
 	}
 	e := r.s.End(o)
-	if _, err := r.st.EndTurn(turn, row.Conv, row.From.Key(), e); err != nil {
+	if _, err := r.st.EndTurn(turn, 1, row.Conv, row.From.Key(), e); err != nil {
 		r.t.Fatal(err)
 	}
 	return e
@@ -254,12 +255,12 @@ func TestRecoverAfterRestart(t *testing.T) {
 		t.Fatalf("dispatched %d", len(r.rows))
 	}
 	for _, row := range r.rows {
-		turn, _ := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID})
+		turn, _ := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID}, "")
 		if row.Run.Job != early { // early's harness never signalled ready
-			_ = r.st.TurnReady(turn)
+			_ = r.st.TurnReady(turn, 1)
 		}
 	}
-	if _, err := r.st.Recover(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
+	if _, err := r.st.RecoverRuns(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.s.Recover(); err != nil {
@@ -278,9 +279,9 @@ func TestRecoverAfterRestart(t *testing.T) {
 	r.rows = nil
 	r.tick()
 	r.rows = slices.DeleteFunc(r.rows, func(row store.InboundRow) bool { return row.Run.Job != idem })
-	turn, _ := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), "", []int64{r.rows[0].ID})
-	_ = r.st.TurnReady(turn)
-	_, _ = r.st.Recover(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} })
+	turn, _ := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), "", []int64{r.rows[0].ID}, "")
+	_ = r.st.TurnReady(turn, 1)
+	_, _ = r.st.RecoverRuns(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} })
 	_ = r.s.Recover()
 	if got := r.runs(idem)[0]; got.State != store.RunInterrupted {
 		t.Fatalf("idempotent twice: %+v", got)
@@ -607,7 +608,7 @@ func TestDrainHealthExport(t *testing.T) {
 		t.Fatalf("idle drain: %v %v", idle, err)
 	}
 	row, _, _ := r.st.AddInbound(core.Inbound{Conv: bossDM, MsgID: "m", From: boss, Origin: core.OriginLive, Text: "hi", At: r.now})
-	if _, err := r.st.StartTurn(bossDM, core.RoleOwner, boss.Key(), "m", []int64{row.ID}); err != nil {
+	if _, err := r.st.StartTurn(bossDM, core.RoleOwner, boss.Key(), "m", []int64{row.ID}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if idle, err := Drain(ctx, r.st, 50*time.Millisecond, 10*time.Millisecond); idle || err != nil {
@@ -646,14 +647,14 @@ func TestIdempotentReplayOnce(t *testing.T) {
 		if len(r.rows) != 1 {
 			t.Fatalf("dispatched %d, runs %+v", len(r.rows), r.runs(id))
 		}
-		turn, err := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), "", []int64{r.rows[0].ID})
+		turn, err := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), "", []int64{r.rows[0].ID}, "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		if ready {
-			_ = r.st.TurnReady(turn)
+			_ = r.st.TurnReady(turn, 1)
 		}
-		if _, err := r.st.Recover(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
+		if _, err := r.st.RecoverRuns(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
 			t.Fatal(err)
 		}
 		if err := r.s.Recover(); err != nil {
@@ -872,98 +873,10 @@ func slackSent(r *rig) []core.Outbound {
 func timeoutJob(t *testing.T) (*rig, string) {
 	t.Helper()
 	r := newRig(t)
-	id := r.add(asBoss, `{"name":"repeat-safe","schedule":{"every":"1h"},"prompt":"read report","idempotent":true,"rerun_on_timeout":true,"timeout":"1m"}`)
+	id := r.add(asBoss, `{"name":"repeat-safe","schedule":{"every":"1h"},"prompt":"read report","idempotent":true,"timeout":"1m"}`)
 	r.now = r.now.Add(time.Hour)
 	r.tick()
 	return r, id
-}
-
-func TestRepeatSafeTimeoutOnce(t *testing.T) {
-	r, _ := timeoutJob(t)
-	r.now = r.now.Add(time.Minute)
-	e := r.finish("", Outcome{Harness: "pi", Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout, Ready: true}})
-	if e.Run.Retry.IsZero() || !e.Run.Replay {
-		t.Fatalf("not retried: %+v", e.Run)
-	}
-	r.rows = nil
-	r.s.start(context.Background(), r.now)
-	if len(r.rows) != 1 {
-		t.Fatal("retry not dispatched")
-	}
-	turn, ok := r.s.Begin(r.rows[0])
-	if !ok || !turn.Replayed || turn.Timeout != time.Minute {
-		t.Fatalf("%+v", turn)
-	}
-	e = r.finish("", Outcome{Harness: "pi", Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout, Ready: true}})
-	if !e.Run.Retry.IsZero() || e.Run.State != store.RunFailed {
-		t.Fatalf("unbounded: %+v", e.Run)
-	}
-}
-
-func TestTimeoutRetryCommandAndRestartFences(t *testing.T) {
-	for _, action := range []string{"stop", "pause", "rm", "restart"} {
-		t.Run(action, func(t *testing.T) {
-			r, id := timeoutJob(t)
-			r.now = r.now.Add(time.Minute)
-			e := r.finish("", Outcome{Harness: "pi", Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout}})
-			if e.Run.Retry.IsZero() {
-				t.Fatal("missing retry")
-			}
-			if action == "restart" {
-				if err := r.s.Recover(); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				r.cmd(asBoss, "!job "+action+" "+id)
-			}
-			r.rows = nil
-			r.s.start(context.Background(), r.now)
-			if len(r.rows) != 0 {
-				t.Fatal("cancelled retry dispatched")
-			}
-		})
-	}
-}
-
-func TestTimeoutRetryBudgetAndSafetyGates(t *testing.T) {
-	for _, kind := range []string{"budget", "stop", "approval", "auth", "auth_failure", "lifetime", "authority"} {
-		t.Run(kind, func(t *testing.T) {
-			r, _ := timeoutJob(t)
-			o := Outcome{Harness: "pi", Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout}}
-			switch kind {
-			case "budget":
-				// Begin precedes the elapsed execution budget; End observes it later.
-				row := r.rows[0]
-				turn, ok := r.s.Begin(row)
-				if !ok {
-					t.Fatal("begin")
-				}
-				r.now = r.now.Add(2 * time.Minute)
-				o.Turn = turn
-				e := r.s.End(o)
-				if !e.Run.Retry.IsZero() {
-					t.Fatal("budget ignored")
-				}
-				return
-			case "stop":
-				o.Stopped = true
-			case "approval":
-				o.Result.NeedsHuman = "approval needed"
-			case "auth_failure":
-				o.Result.Failure = "sign-in or credentials"
-			case "auth":
-				o.SignIn = []string{"google"}
-			case "lifetime":
-				o.Result.Cause = harness.CauseLifetime
-			case "authority":
-				r.s.access.Owners = map[string]bool{}
-			}
-			e := r.finish("", o)
-			if !e.Run.Retry.IsZero() {
-				t.Fatalf("unsafe retry %s: %+v", kind, e.Run)
-			}
-		})
-	}
 }
 
 func TestTimeoutNoOptInNeverRetriesEvenBeforeReady(t *testing.T) {
@@ -974,214 +887,6 @@ func TestTimeoutNoOptInNeverRetriesEvenBeforeReady(t *testing.T) {
 	e := r.finish("", Outcome{Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout}})
 	if !e.Run.Retry.IsZero() || e.Detail != "timeout" {
 		t.Fatalf("%+v", e)
-	}
-}
-
-func TestTimeoutRetryStopFenceWinsLateEnd(t *testing.T) {
-	r, id := timeoutJob(t)
-	row := r.rows[0]
-	turn, ok := r.s.Begin(row)
-	if !ok {
-		t.Fatal("begin")
-	}
-	// Command commits while the timeout result is on its way to EndTurn.
-	r.cmd(asBoss, "!job stop "+id)
-	e := r.s.End(Outcome{Turn: turn, Harness: "pi", Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout}})
-	if err := r.st.EndRun(*e.Run); err != nil {
-		t.Fatal(err)
-	}
-	got, _ := r.st.Run(turn.Run)
-	if got.State != store.RunCancelled {
-		t.Fatalf("resurrected: %+v", got)
-	}
-}
-
-func TestTimeoutRetryCannotRecoverInterruptedTurn(t *testing.T) {
-	for _, ready := range []bool{false, true} {
-		t.Run(fmt.Sprint(ready), func(t *testing.T) {
-			r, id := timeoutJob(t)
-			row := r.rows[0]
-			turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if ready {
-				if err := r.st.TurnReady(turn); err != nil {
-					t.Fatal(err)
-				}
-			}
-			_, err = r.st.Recover(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} })
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := r.s.Recover(); err != nil {
-				t.Fatal(err)
-			}
-			want := store.RunPending
-			if ready {
-				want = store.RunInterrupted
-			}
-			if got := r.runs(id)[0]; got.State != want {
-				t.Fatalf("unexpected recovery: %+v", got)
-			}
-		})
-	}
-}
-
-func TestTimeoutRetryConfigRequiresRepeatSafeOwner(t *testing.T) {
-	for _, change := range []string{"employee", "idempotent", "timeout", "session", "target"} {
-		t.Run(change, func(t *testing.T) {
-			r := newRig(t)
-			d := `{"name":"x","schedule":{"every":"1h"},"prompt":"p","idempotent":true,"rerun_on_timeout":true,"timeout":"1m"}`
-			caller := asBoss
-			switch change {
-			case "employee":
-				caller = asWork
-			case "idempotent":
-				d = strings.Replace(d, `"idempotent":true`, `"idempotent":false`, 1)
-			case "timeout":
-				d = strings.Replace(d, `,"timeout":"1m"`, ``, 1)
-			case "session":
-				d = strings.Replace(d, `"prompt":"p"`, `"prompt":"p","session":"job"`, 1)
-			case "target":
-				d = strings.Replace(d, `"prompt":"p"`, `"prompt":"p","to":"agentnet:peer"`, 1)
-			}
-			if out := r.cmd(caller, "job add "+d); !strings.Contains(out, "not created") {
-				t.Fatal(out)
-			}
-		})
-	}
-}
-
-func TestTimeoutRetryCardShowsOwnerAssertion(t *testing.T) {
-	r := newRig(t)
-	j, err := r.s.proposal(asBoss, []byte(`{"name":"x","schedule":{"every":"1h"},"prompt":"p","idempotent":true,"rerun_on_timeout":true,"timeout":"1m"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	card := r.s.card(asBoss, j)
-	for _, want := range []string{"Repeat-safe rerun:", "safe to repeat", "timeout (1m)", "One full rerun"} {
-		if !strings.Contains(card, want) {
-			t.Fatal(card)
-		}
-	}
-	if !strings.Contains(card, "\n\n*⚠️ Repeat-safe rerun:*") || !strings.Contains(card, "\n\n👉 Reply *Yes* to apply or *No* to cancel.") {
-		t.Fatal("repeat-safe approval lost paragraph hierarchy", card)
-	}
-}
-
-func TestQueuedFirstTimeoutJobGetsFullLimit(t *testing.T) {
-	r, _ := timeoutJob(t)
-	r.now = r.now.Add(3 * time.Minute)
-	turn, ok := r.s.Begin(r.rows[0])
-	if !ok || turn.Timeout != time.Minute {
-		t.Fatalf("queued first execution refused: %+v", turn)
-	}
-}
-
-func TestDisablingTimeoutRetryCancelsPendingReplay(t *testing.T) {
-	r, id := timeoutJob(t)
-	r.now = r.now.Add(time.Minute)
-	e := r.finish("", Outcome{Harness: "pi", Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout}})
-	if e.Run.Retry.IsZero() {
-		t.Fatal("no retry")
-	}
-	text := r.cmd(asBoss, `job edit `+id+` {"rerun_on_timeout":false}`)
-	if !strings.Contains(text, "Scheduled task updated") {
-		t.Fatal(text)
-	}
-	r.rows = nil
-	r.s.start(context.Background(), r.now)
-	if len(r.rows) != 0 {
-		t.Fatal("disabled retry dispatched")
-	}
-}
-
-func TestStopFenceSuppressesLateSuccessfulDelivery(t *testing.T) {
-	r, id := timeoutJob(t)
-	row := r.rows[0]
-	turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.cmd(asBoss, "job stop "+id)
-	e := store.TurnEnd{State: store.TurnDone, ItemState: store.InDone, Reply: &core.Outbound{Conv: bossDM, Text: "MUST NOT SEND"}, Run: &store.RunEnd{ID: row.Run.Run, Job: id, State: store.RunOK}}
-	if _, err := r.st.EndTurn(turn, row.Conv, row.From.Key(), e); err != nil {
-		t.Fatal(err)
-	}
-	got, _ := r.st.Run(row.Run.Run)
-	if got.State != store.RunCancelled {
-		t.Fatalf("late success revived cancelled run: %+v", got)
-	}
-	out, ok, err := r.st.NextOutbound(bossDM.Interface)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok && out.Text == "MUST NOT SEND" {
-		t.Fatal("cancelled result sent")
-	}
-}
-
-func TestPauseFencesDispatchedTimeoutRetry(t *testing.T) {
-	r, id := timeoutJob(t)
-	r.now = r.now.Add(time.Minute)
-	r.finish("", Outcome{Harness: "pi", Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout}})
-	r.rows = nil
-	r.s.start(context.Background(), r.now)
-	if len(r.rows) != 1 {
-		t.Fatal("retry not dispatched")
-	}
-	row := r.rows[0]
-	r.cmd(asBoss, "job pause "+id)
-	if _, ok := r.s.Begin(row); ok {
-		t.Fatal("paused dispatched retry started")
-	}
-}
-
-func TestTimeoutRetryRunningRestartHasNotice(t *testing.T) {
-	r, _ := timeoutJob(t)
-	r.now = r.now.Add(time.Minute)
-	r.finish("", Outcome{Harness: "pi", Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout}})
-	r.sent() // the retry notice preceded the restart
-	r.rows = nil
-	r.s.start(context.Background(), r.now)
-	row := r.rows[0]
-	_, err := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = r.st.Recover(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := r.s.Recover(); err != nil {
-		t.Fatal(err)
-	}
-	out, ok, err := r.st.NextOutbound(bossDM.Interface)
-	if err != nil || !ok || !strings.Contains(out.Text, "interrupted by a restart") {
-		t.Fatalf("silent restart: %+v %v", out, err)
-	}
-}
-
-func TestPauseResumeDoesNotReviveCurrentTimeoutRetry(t *testing.T) {
-	r, id := timeoutJob(t)
-	row := r.rows[0]
-	turn, ok := r.s.Begin(row)
-	if !ok {
-		t.Fatal("begin")
-	}
-	r.cmd(asBoss, "job pause "+id)
-	r.cmd(asBoss, "job resume "+id)
-	e := r.s.End(Outcome{Turn: turn, Harness: "pi", Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout}})
-	if !e.Run.Retry.IsZero() {
-		t.Fatal("pause/resume restored retry permission")
-	}
-	if err := r.st.EndRun(*e.Run); err != nil {
-		t.Fatal(err)
-	}
-	got, _ := r.st.Run(turn.Run)
-	if got.State != store.RunFailed {
-		t.Fatalf("run left active: %+v", got)
 	}
 }
 
@@ -1398,7 +1103,7 @@ func TestPrepareOwnerAndConfirmationExceptions(t *testing.T) {
 		{"paused", `{"name":"x","schedule":{"every":"1h"},"prompt":"p","paused":true}`, asBoss, true, true},
 		{"employee", `{"name":"x","schedule":{"every":"1h"},"prompt":"p"}`, asWork, true, false},
 		{"mcp control", `{"name":"x","schedule":{"every":"1h"},"prompt":"p"}`, asBoss, false, false},
-		{"timeout", `{"name":"x","schedule":{"every":"1h"},"prompt":"p","idempotent":true,"rerun_on_timeout":true,"timeout":"1m"}`, asBoss, true, false},
+		{"timeout", `{"name":"x","schedule":{"every":"1h"},"prompt":"p","idempotent":true,"rerun_on_timeout":true,"timeout":"1m"}`, asBoss, true, true}, // retired: parsed, ignored
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRig(t)
@@ -1410,7 +1115,11 @@ func TestPrepareOwnerAndConfirmationExceptions(t *testing.T) {
 				if !Formatted(notice) || strings.Contains(notice, "Reply *Yes*") {
 					t.Fatal(notice)
 				}
-				if _, err := r.st.EndTurn(0, tc.caller.Conv, tc.caller.Principal.Key(), store.TurnEnd{Draft: draft, Job: change, Reply: &core.Outbound{Conv: tc.caller.Conv, Text: notice}}); err != nil {
+				turn, err := r.st.StartTurn(tc.caller.Conv, tc.caller.Role, tc.caller.Principal.Key(), "m", nil, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.st.EndTurn(turn, 1, tc.caller.Conv, tc.caller.Principal.Key(), store.TurnEnd{Draft: draft, Job: change, Reply: &core.Outbound{Conv: tc.caller.Conv, Text: notice}}); err != nil {
 					t.Fatal(err)
 				}
 				j := r.job(draft.ID)
@@ -1483,5 +1192,149 @@ func TestQuietControlUsesFinalLine(t *testing.T) {
 				t.Fatal("legitimate mixed content suppressed")
 			}
 		})
+	}
+}
+
+// rerun_on_timeout is retired: an owner's agent run continues after its
+// time limit as the same run (the router). Old definitions still parse; the
+// field is dropped and a timeout fails the run without a scheduler retry.
+func TestRerunOnTimeoutRetiredParsedAndIgnored(t *testing.T) {
+	r := newRig(t)
+	id := r.add(asBoss, `{"name":"old","schedule":{"every":"1h"},"prompt":"p","idempotent":true,"rerun_on_timeout":true,"timeout":"1m"}`)
+	if strings.Contains(r.job(id).Def, "rerun_on_timeout") {
+		t.Fatalf("retired field kept: %s", r.job(id).Def)
+	}
+	r.now = r.now.Add(time.Hour)
+	r.tick()
+	e := r.finish("", Outcome{Harness: "pi", Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout, Ready: true}})
+	if !e.Run.Retry.IsZero() || e.Run.Replay || e.State != store.TurnFailed {
+		t.Fatalf("timeout retried: %+v", e)
+	}
+}
+
+func TestQueuedFirstTimeoutJobGetsFullLimit(t *testing.T) {
+	r, _ := timeoutJob(t)
+	r.now = r.now.Add(3 * time.Minute)
+	turn, ok := r.s.Begin(r.rows[0])
+	if !ok || turn.Timeout != time.Minute {
+		t.Fatalf("queued first execution refused: %+v", turn)
+	}
+}
+
+func TestStopFenceSuppressesLateSuccessfulDelivery(t *testing.T) {
+	r, id := timeoutJob(t)
+	row := r.rows[0]
+	turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.cmd(asBoss, "job stop "+id)
+	e := store.TurnEnd{State: store.TurnDone, ItemState: store.InDone, Reply: &core.Outbound{Conv: bossDM, Text: "MUST NOT SEND"}, Run: &store.RunEnd{ID: row.Run.Run, Job: id, State: store.RunOK}}
+	if _, err := r.st.EndTurn(turn, 1, row.Conv, row.From.Key(), e); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := r.st.Run(row.Run.Run)
+	if got.State != store.RunCancelled {
+		t.Fatalf("late success revived cancelled run: %+v", got)
+	}
+	out, ok, err := r.st.NextOutbound(bossDM.Interface)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok && out.Text == "MUST NOT SEND" {
+		t.Fatal("cancelled result sent")
+	}
+}
+
+func TestStopFenceWinsLateTimeoutEnd(t *testing.T) {
+	r, id := timeoutJob(t)
+	row := r.rows[0]
+	turn, ok := r.s.Begin(row)
+	if !ok {
+		t.Fatal("begin")
+	}
+	// Command commits while the timeout result is on its way to EndTurn.
+	r.cmd(asBoss, "!job stop "+id)
+	e := r.s.End(Outcome{Turn: turn, Harness: "pi", Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout}})
+	if err := r.st.EndRun(*e.Run); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := r.st.Run(turn.Run)
+	if got.State != store.RunCancelled {
+		t.Fatalf("resurrected: %+v", got)
+	}
+}
+
+// A run a pause fenced, then a restart cut off, is never continued: the
+// router ends its turn, and its creator is told it was interrupted.
+// A paused job's run cut off by a restart ends as a fenced run does in
+// process (End): cancelled, never continued, no second line.
+func TestPausedRunCutByRestartEndsFenced(t *testing.T) {
+	r := newRig(t)
+	id := r.add(asBoss, `{"name":"paused","schedule":{"every":"1h"},"prompt":"p"}`)
+	r.now = r.now.Add(time.Hour)
+	r.tick()
+	if len(r.rows) != 1 {
+		t.Fatalf("dispatched %d", len(r.rows))
+	}
+	turn, _ := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), r.rows[0].MsgID, []int64{r.rows[0].ID}, "")
+	_ = r.st.TurnReady(turn, 1)
+	if out := r.cmd(asBoss, "job pause "+id); !strings.Contains(out, "Paused") {
+		t.Fatal(out)
+	}
+	rec, err := r.st.RecoverRuns(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} })
+	if err != nil || len(rec.Chat) != 0 {
+		t.Fatalf("paused run claimed: %+v %v", rec, err)
+	}
+	if err := r.s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.runs(id)[0]; got.State != store.RunCancelled || got.Cause != pausedCause || strings.Contains(texts(r.sent()), "interrupted by a restart") {
+		t.Fatalf("paused run: %+v %q", got, texts(r.sent()))
+	}
+	// The in-process fence ends the same way.
+	e := r.s.End(Outcome{Turn: &Turn{Job: id, Run: 1}, Fenced: true})
+	if e.State != store.TurnCancelled || e.Run == nil || e.Run.State != store.RunCancelled || e.Run.Cause != pausedCause || e.Run.Retry != (time.Time{}) || len(e.Notices) != 0 || e.Reply != nil {
+		t.Fatalf("fenced end: %+v", e)
+	}
+}
+
+// The retired timeout scan discards only a legacy rerun that never
+// started; one the router claimed after a restart continues, unsettled.
+func TestRetiredTimeoutScanSparesClaimedRerun(t *testing.T) {
+	for _, claimed := range []bool{false, true} {
+		r := newRig(t)
+		id := r.add(asBoss, `{"name":"legacy","schedule":{"every":"1h"},"prompt":"p"}`)
+		r.now = r.now.Add(time.Hour)
+		r.tick()
+		if len(r.rows) != 1 {
+			t.Fatalf("dispatched %d", len(r.rows))
+		}
+		db, err := sql.Open("sqlite", r.dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE job_runs SET replayed=1,cause='timeout retry' WHERE job_id=?`, id); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+		if claimed {
+			turn, _ := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), r.rows[0].MsgID, []int64{r.rows[0].ID}, "")
+			_ = r.st.TurnReady(turn, 1)
+			rec, err := r.st.RecoverRuns(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} })
+			if err != nil || len(rec.Chat) != 1 {
+				t.Fatalf("not claimed: %+v %v", rec, err)
+			}
+		}
+		if err := r.s.Recover(); err != nil {
+			t.Fatal(err)
+		}
+		got := r.runs(id)[0]
+		if claimed && (got.State != store.RunRunning || strings.Contains(texts(r.sent()), "interrupted by a restart")) {
+			t.Fatalf("claimed rerun settled: %+v %q", got, texts(r.sent()))
+		}
+		if !claimed && (got.State != store.RunInterrupted || got.Cause != "timeout retry discarded on restart") {
+			t.Fatalf("never-started rerun kept: %+v", got)
+		}
 	}
 }

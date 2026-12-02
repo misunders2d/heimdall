@@ -91,7 +91,7 @@ func TestCheckpointOverflowParaphraseAndCrashBoundary(t *testing.T) {
 		alerts[i] = store.Alert{Key: fmt.Sprintf("k%02d", i), Revision: "v1", Text: fmt.Sprintf("original %d", i)}
 	}
 	u := store.CheckpointUpdate{Complete: false, Cause: "budget", State: json.RawMessage(`{"cursor":"next"}`), Alerts: alerts}
-	turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, boss.Key(), "", []int64{row.ID})
+	turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, boss.Key(), "", []int64{row.ID}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestCheckpointOverflowParaphraseAndCrashBoundary(t *testing.T) {
 	if cp, _ := r.st.Checkpoint(id, boss.Key()); cp.Version != 0 || len(cp.Receipts) != 0 {
 		t.Fatal(cp)
 	}
-	if _, err = r.st.EndTurn(turn, row.Conv, boss.Key(), e); err != nil {
+	if _, err = r.st.EndTurn(turn, 1, row.Conv, boss.Key(), e); err != nil {
 		t.Fatal(err)
 	}
 	cp, _ := r.st.Checkpoint(id, boss.Key())
@@ -305,7 +305,7 @@ func TestCheckpointJobVersionAndCreatorFences(t *testing.T) {
 			r.run(id)
 			row := r.rows[0]
 			task, _ := r.s.Begin(row)
-			turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, boss.Key(), "", []int64{row.ID})
+			turn, err := r.st.StartTurn(row.Conv, core.RoleOwner, boss.Key(), "", []int64{row.ID}, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -318,7 +318,7 @@ func TestCheckpointJobVersionAndCreatorFences(t *testing.T) {
 			} else {
 				who = worker.Key()
 			}
-			_, err = r.st.EndTurn(turn, row.Conv, who, e)
+			_, err = r.st.EndTurn(turn, 1, row.Conv, who, e)
 			if kind == "creator" && err == nil {
 				t.Fatal("foreign creator committed")
 			}

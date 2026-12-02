@@ -397,10 +397,9 @@ also `{"every":"15m"}`, `{"every":"2w","at":"09:00"}`, `{"at":"2026-12-01T09:00"
 or, for owners, `agentnet:<address>`. `"kind":"notify"` sends a fixed `text`.
 Options: `quiet` (answer `NO_UPDATE` sends nothing), `expect`
 (`tools`/`files`/`prefix` checks), `grace`, `until`, `overlap`, `session`,
-`requires`, `timeout`, and at creation `paused`. Owner agent jobs can explicitly
-opt into `rerun_on_timeout` with `idempotent`, an explicit `timeout`, a fresh
-session and a platform target: one repeat-safe rerun, bounded by twice the
-timeout from due time; stop/pause/delete/restart cancel it. See
+`requires`, `timeout`, and at creation `paused`. An owner's agent run cut off
+by its `timeout` or a restart continues as the same run (see Reliability);
+`rerun_on_timeout` is retired and ignored. See
 [retry limits](docs/scheduler.md#38-retries-and-result-checks). Employees: at most every
 hour, here or their private chat, 10 jobs. Asked in plain language, a harness proposes a
 job, an edit, or removal (`{"remove":"<id>"}` in a `heimdall-job` block);
@@ -448,19 +447,30 @@ whoever types, so list `local:...` owners only in test configs.
 
 - Conversation key = interface + chat + thread; one turn at a time per key.
 - Inbound and outbound queues are persisted in SQLite before acknowledging.
-- A turn interrupted by a restart is reported to its chat, never re-run.
+- An owner's live chat turn or scheduled agent run continues as the same
+  turn after a restart, crash, time limit, engine failure or refusal: on
+  the same engine (its session reopened when it holds this run's input,
+  else fresh with a recovery note), or after a failure or refusal on the
+  next engine in the harness order: a refused engine never again in the
+  run, a failed one not again in this pass. When every engine failed the
+  run waits (backoff, kept across a restart) and tries them again; when
+  every engine refused it ends with that attempt's line. Stop, reset and a
+  job pause are final; 5 cutoffs in a row without progress (a spent pass
+  counts once) end it with one line.
+- Any other turn interrupted by a restart is reported to its chat, never
+  re-run.
 - Fallback to the next harness only if the previous one failed before its
-  turn started.
+  turn started (employees: also once after a refusal or dropped connection).
 - Native sessions are resumed only after a cleanly finished turn.
 - Delivery is at-least-once: a crash right after a platform accepted a reply
   but before Heimdall recorded it can repeat that reply.
 - Unreadable access files admit nobody; messages wait (the router retries
   every second, in order) instead of being dropped.
-- A failed turn-end write is retried 5 times; if it never succeeds, the
-  answer text is still sent once (without files) and restart recovery
-  handles the turn.
+- A failed turn-end write is retried 5 times; if it never succeeds, restart
+  recovery handles the turn (an owner run continues; otherwise the answer
+  text is still sent once, without files).
 - A crash in one chat is contained there: one notice, the turn is not
-  re-run. An interface that fails in its first 30 s stops Heimdall; later
+  re-run (an owner run continues instead, silently). An interface that fails in its first 30 s stops Heimdall; later
   failures restart only that interface (Telegram, Slack), backoff 2 s to
   5 min.
 

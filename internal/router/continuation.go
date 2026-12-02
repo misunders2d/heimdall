@@ -124,7 +124,7 @@ func (c *conv) continuation(ctx context.Context, e continuationEvent) {
 		for k, v := range source.refs {
 			refs[k] = v
 		}
-		t = &turn{id: id, role: source.role, from: source.from, who: source.who, private: source.private, replyTo: source.replyTo, started: time.Now(), harness: e.harness, dir: source.dir, launch: source.launch, refs: refs, detached: true}
+		t = &turn{id: id, attempt: 1, role: source.role, from: source.from, who: source.who, private: source.private, replyTo: source.replyTo, started: time.Now(), harness: e.harness, dir: source.dir, launch: source.launch, refs: refs, detached: true}
 		source.mu.Unlock()
 		c.nativeTurns[key] = t
 		accepted = true

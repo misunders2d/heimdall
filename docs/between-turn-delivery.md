@@ -75,8 +75,8 @@ as interrupted and never re-runs them. The exact live retained worker can still
 accept another person input while its background record is outstanding. That
 exact worker requirement travels with the launch request and is rechecked when
 the pool claims it; eviction or exit between lookup and claim always starts a
-new native session. Outside startup recovery below, an unclean session without
-that worker starts fresh. Native results use the existing answer,
+new native session. Outside owner run continuation below, an unclean session
+without that worker starts fresh. Native results use the existing answer,
 reaction, checked-outbox, redaction, lifecycle and outbound delivery flows.
 They retain the originating verified principal, role, conversation, reply
 reference and outbox. Admission/role and reset/harness-selection generations
@@ -91,7 +91,8 @@ with no invented answer or automatic replay after native acceptance.
 
 Resource limits remain bounded. Known background tasks are not silently lost:
 idle expiry, lifetime expiry, LRU eviction, launch replacement and process exit
-produce an interruption notice, without retrying work. Interrupted matching
+produce an interruption notice, without retrying work (native background
+work only; an owner's own request continues, below). Interrupted matching
 native sessions are marked unclean. The ordinary idle timeout remains 900 s,
 maximum lifetime 14400 s; no promise of indefinite background execution is
 made. Caller/owner stop also reaches idle workers with outstanding background work,
@@ -100,27 +101,35 @@ and revoked admission settle accepted continuation rows and stop their typing.
 Shutdown leaves unsettled native work for the existing recovery flow.
 Outbound delivery retains its existing at-least-once semantics.
 
-## Owner chat recovery after restart (MEL-801)
+## Owner run continuation
 
-On startup Heimdall can continue an interrupted live owner chat turn in its
-original OMP, Codex or Claude session. SQLite records the cutoff count and
-the notice against the same turn before any engine call. A crash after that
-commit counts even if the engine never starts. The third cutoff ends recovery
-and sends a notice. Stop and reset fence the turn against recovery.
+An owner's live chat turn or scheduled agent run that is cut off (restart or
+crash, time limit, engine failure, refusal, recovered panic) continues as the
+same turn (AGENTS.md, Durable owner runs). SQLite records each attempt, the
+cutoffs without progress, the calls in doubt, the next engine with the
+refused (whole run) and failed (this pass) ones, the time a spent pass waits
+until, and the run's stored messages, in one transaction before any engine
+call; a crash after that commit still counts, a restart during the wait
+does not. The fifth cutoff in a row without progress ends the run with one
+line; a clean shutdown does not count. Stop, reset and job stop, removal or pause fence the
+turn first; no attempt launches after the fence.
 
-The recovery input asks the engine to verify before continuing and lists tool
-calls with missing or interrupted results. It includes messages caught
-mid-steer as unconfirmed context. The original input appears as quoted context. Heimdall
-does not replay tools.
+The continuation input asks the engine to verify before continuing and lists
+tool calls with missing or interrupted results, and the exact request of an
+interrupted scheduler call. It includes messages caught mid-steer as
+unconfirmed context. On a fresh session it adds the replies already
+delivered, the previous engine's last words, its undelivered answer and the
+run's stored messages: the original input and accepted steers, with their
+files. Heimdall does not replay tools.
 It reads the native transcript and uses synchronous Claude tool hooks to cover
 transcript write lag. The hooks record call IDs, names, selected argument
-summaries and start or completion. Shared chat notices show tool names.
-The notice and result go to the original reply target.
+summaries and start or completion. Nothing is said in the chat until the
+run's answer, which goes to the original reply target.
 
-When the native session is unavailable, including a first turn cut off before
-OMP or Claude persists one, the notice is the only recovery output. The next
-owner message starts fresh. Native background continuations, scheduled turns,
-commitment wakes and employee turns follow their existing recovery rules.
+Native background continuations, commitment wakes, watch checks and employee
+turns follow their existing recovery rules, except background work of a
+request whose owner run continues: it is ended silently and named to the
+continuing engine, recorded with the run so a second restart keeps it.
 
 ## Verification and limits
 

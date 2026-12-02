@@ -8,6 +8,7 @@
 //
 //	FAILPRE=NAME   exit with an error before the turn is ready
 //	FAILPOST=NAME  exit with an error after the turn is ready
+//	DOWN           exit 127 before the turn is ready while STATE/down exists
 //	STREAMERR=NAME (pi/omp) after the turn is ready, end the answer with
 //	               stopReason "error": the socket connection closed;
 //	               TOOLFIRST runs a bash tool before that
@@ -19,7 +20,9 @@
 //	               exit with an error
 //	EARLYRESULT    (claude) report a result before replaying the prompt
 //	EARLYASK       (claude) ask for approval before replaying the prompt
-//	WAIT_STEER     wait for steering input until one contains FINISH (10s cap)
+//	WAIT_STEER     wait for steering input until one contains FINISH (10s cap;
+//	               none when the prompt holds FINISH); STEERFAIL=NAME then
+//	               exits with an error
 //	NOACK          (in a pi/omp steer) take the steer, create STATE/steer-held
 //	               and never acknowledge it
 //	SLEEP          stay busy for 30 seconds
@@ -297,6 +300,10 @@ func (f *fake) failPre() {
 		_ = os.Remove(lingering)
 		os.Exit(3)
 	}
+	if _, err := os.Stat(filepath.Join(f.state, "down")); err == nil && f.has("DOWN") {
+		fmt.Fprintln(os.Stderr, "fake: not found")
+		os.Exit(127)
+	}
 	if f.has("FAILPRE=" + f.name) {
 		fmt.Fprintln(os.Stderr, "fake: not logged in")
 		os.Exit(3)
@@ -573,9 +580,13 @@ func (f *fake) busy(steer func() bool) {
 	if f.has("SLEEP") {
 		time.Sleep(30 * time.Second)
 	}
-	if f.has("WAIT_STEER") {
+	if f.has("WAIT_STEER") && !f.has("FINISH") {
 		for steer() {
 			if len(f.steers) > 0 && strings.Contains(f.steers[len(f.steers)-1], "FINISH") {
+				if f.has("STEERFAIL=" + f.name) {
+					fmt.Fprintln(os.Stderr, "fake: crashed after a steer")
+					os.Exit(4)
+				}
 				return
 			}
 		}

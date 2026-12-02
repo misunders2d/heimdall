@@ -175,58 +175,6 @@ func TestFailureDetailsRedactionAndBounds(t *testing.T) {
 	}
 }
 
-func TestRetryNoticeSuppressedWhenCommitFenceWins(t *testing.T) {
-	for _, fence := range []string{"stop", "pause", "restart"} {
-		for _, inTurn := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/turn=%t", fence, inTurn), func(t *testing.T) {
-				r, id := timeoutJob(t)
-				row := r.rows[0]
-				turn, ok := r.s.Begin(row)
-				if !ok {
-					t.Fatal("begin")
-				}
-				turnID, err := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID})
-				if err != nil {
-					t.Fatal(err)
-				}
-				e := r.s.End(Outcome{Turn: turn, Harness: "pi", Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout}})
-				if e.Run.Retry.IsZero() || len(e.Notices) == 0 {
-					t.Fatalf("no proposed retry: %+v", e)
-				}
-				switch fence {
-				case "stop":
-					r.cmd(asBoss, "job stop "+id)
-				case "pause":
-					r.cmd(asBoss, "job pause "+id)
-					r.cmd(asBoss, "job resume "+id)
-				case "restart":
-					if err := r.st.TurnReady(turnID); err != nil {
-						t.Fatal(err)
-					}
-					if _, err := r.st.Recover(func(store.Interrupted) core.Outbound { return core.Outbound{} }, func(store.InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
-						t.Fatal(err)
-					}
-					if err := r.s.Recover(); err != nil {
-						t.Fatal(err)
-					}
-				}
-				r.sent()
-				if inTurn {
-					_, err = r.st.EndTurn(turnID, row.Conv, row.From.Key(), e)
-				} else {
-					err = r.st.EndRun(*e.Run, e.Notices...)
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				if after := r.runs(id)[0]; after.State == store.RunPending || strings.Contains(texts(r.sent()), "Automatic retry: queued for ") {
-					t.Fatalf("vetoed retry announced or revived: %+v", after)
-				}
-			})
-		}
-	}
-}
-
 func TestNativeErrorDetailsNeverControlRetryPolicy(t *testing.T) {
 	r := newRig(t)
 	id := r.add(asBoss, `{"name":"ordinary","schedule":{"every":"1h"},"prompt":"p","idempotent":true}`)
@@ -258,15 +206,6 @@ func TestRetryNoticesForIdentityTimeoutAndDrain(t *testing.T) {
 		e := r.finish("", Outcome{Identity: ErrTemporary})
 		if e.Run.Retry.IsZero() || !strings.Contains(texts(r.sent()), "Automatic retry: queued for ") {
 			t.Fatalf("silent identity retry: %+v", e)
-		}
-	})
-	t.Run("timeout", func(t *testing.T) {
-		r, _ := timeoutJob(t)
-		r.now = r.now.Add(time.Minute)
-		r.sent()
-		e := r.finish("", Outcome{Harness: "pi", Result: harness.Result{Cancelled: true, Cause: harness.CauseTimeout}})
-		if e.Run.Retry.IsZero() || !strings.Contains(texts(r.sent()), "Cause: repeat-safe timeout retry\nAttempts: 1\n\nAutomatic retry: queued for ") {
-			t.Fatalf("silent timeout retry: %+v", e)
 		}
 	})
 	t.Run("pre-dispatch", func(t *testing.T) {

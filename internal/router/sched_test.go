@@ -561,11 +561,11 @@ func TestMCPControlProposalNeverAutoApplies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := e.st.StartTurn(ownerDM, core.RoleOwner, tgOwner.Key(), "control", []int64{row.ID})
+	id, err := e.st.StartTurn(ownerDM, core.RoleOwner, tgOwner.Key(), "control", []int64{row.ID}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr := &turn{id: id, role: core.RoleOwner, from: tgOwner, who: tgOwner.Key(), private: true, started: time.Now(), batch: []item{{row: row}}}
+	tr := &turn{id: id, attempt: 1, role: core.RoleOwner, from: tgOwner, who: tgOwner.Key(), private: true, started: time.Now(), batch: []item{{row: row}}}
 	tr.done = &doneEvent{harness: "pi", res: harness.Result{Answer: "```heimdall-job\n" + `{"name":"control","schedule":{"every":"1h"},"prompt":"p"}` + "\n```"}}
 	c := &conv{r: e.r, key: ownerDM, turn: tr, slotSem: e.r.sem}
 	e.r.sem <- struct{}{}
@@ -586,16 +586,16 @@ func TestScheduledWakeUsesCurrentSourceConversationHarness(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := schedEnv(t, []string{"claude", "codex", "pi", "omp"}, "claude", "codex", "pi", "omp")
-			want(t, e.ask(ownerDM, "!use omp"), "now uses omp")
+			want(t, e.ask(ownerDM, "!use omp"), "now starts with omp")
 			id := e.addJob(`{"name":"routing","schedule":{"every":"1h"},"prompt":"routing wake"` + tc.override + `}`)
-			notice := "now uses " + tc.selection
+			notice := "now starts with " + tc.selection
 			if tc.selection == "default" {
 				notice = "default order"
 			}
 			want(t, e.ask(ownerDM, "!use "+tc.selection), notice)
 			// Same owner elsewhere, then another creator in their own conversation:
 			// neither may replace the bound source's routing preference.
-			want(t, e.ask(group, "!use codex"), "now uses codex")
+			want(t, e.ask(group, "!use codex"), "now starts with codex")
 			e.sendIn(core.Principal{Platform: "fake", ID: "employee"}, core.ConvKey{Interface: "telegram", Chat: "2"}, "!use codex")
 			want(t, e.reply(), "Only the owner can change this conversation's harness.")
 			// Old synthetic-conversation state must never supply a preference.
