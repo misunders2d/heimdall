@@ -464,6 +464,43 @@ func TestLaunchTurnChecksJobAtLaunch(t *testing.T) {
 	}
 }
 
+// A pause and a resume both committed between the scheduler's Begin and
+// the turn's start: the pause is kept on the run, which never launches.
+func TestPauseThenResumeBeforeTurnStillFencesRun(t *testing.T) {
+	s := open(t)
+	p := core.Principal{Platform: "telegram", ID: "1"}
+	k := core.ConvKey{Interface: "telegram", Chat: "1"}
+	j := Job{ID: "jtest", Creator: p, CreatedIn: k, CreatedPrivate: true, State: JobActive, Def: `{}`}
+	if err := s.AnswerCommand(0, k, CommandEnd{Job: &JobChange{Add: &j}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateRun(Run{Job: j.ID, Version: 1, Slot: "slot", Due: time.Now(), State: RunPending, Trigger: "schedule"}, "", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := s.Runs(RunFilter{Job: j.ID})
+	if err != nil || len(runs) != 1 {
+		t.Fatal(runs, err)
+	}
+	sched := core.ConvKey{Interface: "telegram", Chat: core.SchedChat(j.ID)}
+	row, err := s.StartRun(runs[0], core.Inbound{Conv: sched, From: p, MsgID: "run", Origin: core.OriginScheduled, Run: &core.ScheduledRun{Job: j.ID, Run: runs[0].ID, Target: k}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AnswerCommand(0, k, CommandEnd{Job: &JobChange{Update: j.ID, Set: Set{"state": JobPaused}, FenceJob: j.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AnswerCommand(0, k, CommandEnd{Job: &JobChange{Update: j.ID, Set: Set{"state": JobActive}}}); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := s.StartTurn(sched, core.RoleOwner, p.Key(), "run", []int64{row.ID}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LaunchTurn(turn, 1, sched, p.Key(), "claude", "aa11"); !errors.Is(err, ErrFenced) {
+		t.Fatalf("paused run launched after resume: %v", err)
+	}
+}
+
 // A run that gave up loses to a pause committed after the give-up was
 // decided: its fenced end is settled instead.
 func TestGiveUpLosesToPauseAtSettlement(t *testing.T) {

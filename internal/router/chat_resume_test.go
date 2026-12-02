@@ -182,3 +182,63 @@ func testOwnerChatRecovery(t *testing.T, tool, atCap, record bool) {
 	}
 	e.noReply(100 * time.Millisecond)
 }
+
+// A run reopened in its own session after a restart still gets an outbox:
+// the old turn directory is gone, so the resumed input names the new one
+// and the files the engine leaves there go out with its answer.
+func TestOwnerChatRecoveryResumedSendsOutboxFiles(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"omp"}, "omp")
+	e.stop()
+	// The interface sends files from its first moment after the restart.
+	e.wrap = func(f *fakeIface) Interface { f.files.Store(true); return f }
+	st, err := store.Open(e.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv := core.ConvKey{Interface: "fake", Chat: "room"}
+	in := core.Inbound{Conv: conv, MsgID: "original", From: core.Principal{Platform: "fake", ID: "owner"}, Origin: core.OriginLive, Text: "Make the report."}
+	row, _, err := st.AddInbound(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := st.StartTurn(conv, core.RoleOwner, owner, in.MsgID, []int64{row.ID}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "fa112244"
+	if err := st.BindTurn(turn, 1, conv, owner, "omp", id); err != nil {
+		t.Fatal(err)
+	}
+	// The cut steer is the resumed input's only request text: the fake acts
+	// on it as a model acts on the outbox note.
+	in.MsgID, in.Text = "steer", "please WRITE=report.txt:done now"
+	steer, _, err := st.AddInbound(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Steering(turn, steer.ID); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	dir := filepath.Join(os.Getenv("HOME"), ".local", "state", "heimdall", "sessions", "omp", id)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "fake-session"), []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	line, _ := json.Marshal(map[string]any{"type": "message", "timestamp": time.Now(), "message": map[string]any{"role": "user"}})
+	if err := os.WriteFile(filepath.Join(dir, "session.jsonl"), append(line, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.start()
+	want(t, e.reply(), "may or may not have received")
+	want(t, e.reply(), "omp#2 resumed=true")
+	f := e.reply()
+	if f.File == nil || f.File.Name != "report.txt" || f.ReplyTo != "original" {
+		t.Fatalf("resumed attempt's file not sent: %+v", f)
+	}
+	if b, ok := e.f.fileSent(f.File.Path); !ok || b != "done" {
+		t.Fatalf("file content %q %v", b, ok)
+	}
+}

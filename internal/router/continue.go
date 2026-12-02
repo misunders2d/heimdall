@@ -420,6 +420,11 @@ func (c *conv) contPrompt(t *turn, resumed bool) (string, []harness.Image) {
 				b.WriteString("\nSteer with unconfirmed delivery, for context only: " + string(value))
 			}
 		}
+		// This attempt's own outbox: a restart left the session naming a
+		// turn directory that is gone.
+		if note := c.outboxNote(t); note != "" {
+			b.WriteString("\n\n" + note)
+		}
 		return b.String(), nil
 	}
 	if len(cont.sent) > 0 {

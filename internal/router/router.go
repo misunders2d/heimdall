@@ -1210,6 +1210,11 @@ func (c *conv) routeRow(row store.InboundRow, choice *command) bool {
 func (c *conv) stop(role core.Role, who string) string {
 	t := c.turn
 	active := t != nil && t.done == nil && !t.stopped.Load()
+	if t != nil && t.done != nil && t.steering && !t.stopped.Load() {
+		// A cutoff waiting for a steer's hand-over still continues the run.
+		why, _ := c.next(t, t.done)
+		active = why != ""
+	}
 	authorized := active && (role == core.RoleOwner || who == t.who)
 	// Cancel the pending person request BEFORE stopping a background worker:
 	// process exit must not release a gate into a new, already-stopped launch.

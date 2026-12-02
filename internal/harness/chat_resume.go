@@ -149,6 +149,25 @@ func codexToolAbort(text string) bool {
 // counts as progress, which only resets the run's no-progress count.
 var codexToolFailed = regexp.MustCompile(`^Script failed\b|Process exited with code [1-9]|"exit_code":\s*[1-9]`).MatchString
 
+// schedulerConfirmed: Codex records an MCP result as its text only
+// ("Wall time: …\nOutput:\n<body>", checked on its current rollouts), so a
+// heimdall_scheduler call succeeded only when the body is the control's
+// result without an error.
+func schedulerConfirmed(raw json.RawMessage) bool {
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return false
+	}
+	if first, rest, ok := strings.Cut(text, "\n"); ok && strings.HasPrefix(first, "Wall time: ") {
+		text = strings.TrimPrefix(rest, "Output:\n")
+	}
+	var r struct {
+		Changed *bool
+		Error   string
+	}
+	return json.Unmarshal([]byte(strings.TrimSpace(text)), &r) == nil && r.Changed != nil && r.Error == ""
+}
+
 func ompToolAbort(text string) bool {
 	return text == "Tool execution was aborted" || text == "Command aborted" ||
 		text == "[Command cancelled]" || strings.HasPrefix(text, "[Command cancelled]\n") ||
@@ -310,7 +329,10 @@ func ReadRunRecord(name string, l Launch, id string, run, attempt time.Time) Run
 				}
 			case "function_call_output", "custom_tool_call_output":
 				p := e.Payload
-				result(p.CallID, p.interrupted() || abortResultText(p.Output, codexToolAbort), abortResultText(p.Output, codexToolFailed))
+				// A scheduler call's error result carries no failure text Codex
+				// marks: only a confirmed success takes it out of doubt.
+				failed := abortResultText(p.Output, codexToolFailed) || requests[p.CallID] != "" && !schedulerConfirmed(p.Output)
+				result(p.CallID, p.interrupted() || abortResultText(p.Output, codexToolAbort), failed)
 			}
 		}
 		hasInput = hasInput || name != "codex" && e.Message.Role == "user" && !e.IsMeta && !e.Timestamp.Before(since)

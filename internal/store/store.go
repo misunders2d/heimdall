@@ -190,6 +190,9 @@ ALTER TABLE turns ADD COLUMN failed_harnesses TEXT NOT NULL DEFAULT '';`,
 	`ALTER TABLE turns ADD COLUMN refused_harnesses TEXT NOT NULL DEFAULT '';
 ALTER TABLE turns ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE turns ADD COLUMN background TEXT NOT NULL DEFAULT '';`,
+	// A pause committed before a dispatched scheduled run's turn existed:
+	// the run never launches, even if the job is resumed meanwhile.
+	`ALTER TABLE job_runs ADD COLUMN fenced INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // inExtra is the inbound extra column: what the interface added beyond the
@@ -470,13 +473,14 @@ func launchable(tx *sql.Tx, turn int64) error {
 		return ErrFenced
 	}
 	var run, trigger, job string
-	err := tx.QueryRow(`SELECT r.state,r.trigger,coalesce(j.state,'') FROM inbound i JOIN job_runs r ON r.inbound_id=i.id LEFT JOIN jobs j ON j.id=r.job_id WHERE i.turn_id=? LIMIT 1`, turn).Scan(&run, &trigger, &job)
+	var runFenced bool
+	err := tx.QueryRow(`SELECT r.state,r.trigger,coalesce(j.state,''),r.fenced FROM inbound i JOIN job_runs r ON r.inbound_id=i.id LEFT JOIN jobs j ON j.id=r.job_id WHERE i.turn_id=? LIMIT 1`, turn).Scan(&run, &trigger, &job, &runFenced)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil // not a scheduled run
 	case err != nil:
 		return err
-	case run != RunRunning || job == "" || job == JobDeleted || job == JobDone || job == JobPaused && trigger != "manual":
+	case runFenced || run != RunRunning || job == "" || job == JobDeleted || job == JobDone || job == JobPaused && trigger != "manual":
 		return ErrFenced
 	}
 	return nil

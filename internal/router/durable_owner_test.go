@@ -11,6 +11,7 @@ import (
 	"github.com/misunders2d/heimdall/internal/core"
 	"github.com/misunders2d/heimdall/internal/durable"
 	"github.com/misunders2d/heimdall/internal/fakeharness"
+	"github.com/misunders2d/heimdall/internal/harness"
 	"github.com/misunders2d/heimdall/internal/store"
 )
 
@@ -265,4 +266,46 @@ func TestOwnerAllEnginesDownWaitSurvivesRestart(t *testing.T) {
 	}
 	want(t, e.reply(), "omp#")
 	e.noReply(300 * time.Millisecond)
+}
+
+// A cutoff that arrives while a steer is being handed over waits for the
+// steer; a stop meanwhile stops the run, fenced, so finish starts no other
+// attempt.
+func TestOwnerStopWhileCutoffWaitsForSteer(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"omp"}, "omp")
+	e.cancel()
+	<-e.done
+	stopOnce.Store(e.st, true)
+	t.Cleanup(func() { e.st.Close() })
+	k := core.ConvKey{Interface: "fake", Chat: "c1"}
+	from := core.Principal{Platform: "fake", ID: "owner"}
+	row, _, err := e.st.AddInbound(core.Inbound{Conv: k, From: from, MsgID: "m1", Origin: core.OriginLive, Text: "work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := e.st.StartTurn(k, core.RoleOwner, owner, "m1", []int64{row.ID}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &turn{id: id, attempt: 1, role: core.RoleOwner, from: from, who: owner, durable: true, steering: true, started: time.Now(), batch: []item{{row: row}}}
+	tr.done = &doneEvent{t: tr, harness: "omp", res: harness.Result{Failure: "engine exited"}}
+	c := &conv{r: e.r, key: k, turn: tr}
+	if why, _ := c.next(tr, tr.done); why == "" {
+		t.Fatal("the cutoff would not continue: no case to test")
+	}
+	if text := c.stop(core.RoleOwner, owner); text != "Stopping current run." {
+		t.Fatalf("stop answered %q", text)
+	}
+	if why, _ := c.next(tr, tr.done); why != "" {
+		t.Fatalf("stopped run continues (%s)", why)
+	}
+	db, err := sql.Open("sqlite", "file:"+e.dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var noResume int
+	if err := db.QueryRow(`SELECT no_resume FROM turns WHERE id=?`, id).Scan(&noResume); err != nil || noResume != 1 {
+		t.Fatalf("stop not fenced: %d %v", noResume, err)
+	}
 }

@@ -241,9 +241,15 @@ func fenceCallerTurns(tx *sql.Tx, conv core.ConvKey, who string) error {
 }
 
 // fenceJobTurns fences the running turns of job's running runs: a stop,
-// removal or pause is never followed by another attempt.
+// removal or pause is never followed by another attempt. A scheduled run
+// whose turn does not exist yet is fenced on its own row (launchable), so
+// a resume before its turn starts does not launch it; a manual run is not,
+// as a paused job allows it.
 func fenceJobTurns(tx *sql.Tx, job string) error {
-	_, err := tx.Exec(`UPDATE turns SET no_resume=1 WHERE state=? AND id IN (SELECT i.turn_id FROM job_runs r JOIN inbound i ON i.id=r.inbound_id WHERE r.job_id=? AND r.state=? AND i.turn_id IS NOT NULL)`, TurnRunning, job, RunRunning)
+	if _, err := tx.Exec(`UPDATE turns SET no_resume=1 WHERE state=? AND id IN (SELECT i.turn_id FROM job_runs r JOIN inbound i ON i.id=r.inbound_id WHERE r.job_id=? AND r.state=? AND i.turn_id IS NOT NULL)`, TurnRunning, job, RunRunning); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE job_runs SET fenced=1 WHERE job_id=? AND state=? AND trigger!='manual'`, job, RunRunning)
 	return err
 }
 

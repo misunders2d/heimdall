@@ -200,7 +200,7 @@ func TestRunRecordKeepsExactSchedulerRequestInDoubt(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := `{"type":"response_item","timestamp":"2026-01-02T00:00:00Z","payload":{"type":"function_call","call_id":"done","name":"mcp__heimdall__heimdall_scheduler","arguments":"{\"action\": \"list\"}"}}
-{"type":"response_item","timestamp":"2026-01-02T00:00:00Z","payload":{"type":"function_call_output","call_id":"done","output":"ok"}}
+{"type":"response_item","timestamp":"2026-01-02T00:00:00Z","payload":{"type":"function_call_output","call_id":"done","output":"Wall time: 0.0100 seconds\nOutput:\n{\"reply\":\"No jobs.\",\"changed\":false}"}}
 {"type":"response_item","timestamp":"2026-01-02T00:00:01Z","payload":{"type":"function_call","call_id":"lost","name":"mcp__heimdall__heimdall_scheduler","arguments":"{\"action\": \"pause\", \"id\": \"j1\", \"request_id\": \"pause-7\"}"}}
 `
 	if err := os.WriteFile(path, []byte(record), 0600); err != nil {
@@ -209,6 +209,30 @@ func TestRunRecordKeepsExactSchedulerRequestInDoubt(t *testing.T) {
 	r := ReadRunRecord("codex", l, id, time.Time{}, time.Time{})
 	if want := []string{`{"action":"pause","id":"j1","request_id":"pause-7"}`}; !slices.Equal(r.Requests, want) {
 		t.Fatalf("requests %q, want %q", r.Requests, want)
+	}
+}
+
+// Codex records a heimdall_scheduler error result (the reply lost after a
+// commit) as plain text, no failure marker: the call stays in doubt with
+// its exact request unless the result confirms success.
+func TestCodexSchedulerErrorResultStaysInDoubt(t *testing.T) {
+	const id = "12345678-aaaa-1234-aaaa-123456789abc"
+	l := Launch{Home: t.TempDir()}
+	path := filepath.Join(l.Home, ".codex/sessions/2026/01/02/rollout-"+id+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	record := `{"type":"response_item","timestamp":"2026-01-02T00:00:00Z","payload":{"type":"function_call","call_id":"ok","namespace":"mcp__heimdall","name":"heimdall_scheduler","arguments":"{\"action\": \"pause\", \"id\": \"j0\", \"request_id\": \"pause-6\"}"}}
+{"type":"response_item","timestamp":"2026-01-02T00:00:00Z","payload":{"type":"function_call_output","call_id":"ok","output":"Wall time: 0.0100 seconds\nOutput:\n{\"reply\":\"Paused.\",\"changed\":true}"}}
+{"type":"response_item","timestamp":"2026-01-02T00:00:01Z","payload":{"type":"function_call","call_id":"lost","namespace":"mcp__heimdall","name":"heimdall_scheduler","arguments":"{\"action\": \"pause\", \"id\": \"j1\", \"request_id\": \"pause-7\"}"}}
+{"type":"response_item","timestamp":"2026-01-02T00:00:02Z","payload":{"type":"function_call_output","call_id":"lost","output":"Wall time: 0.0100 seconds\nOutput:\n{\"changed\":false,\"error\":\"unexpected EOF\"}"}}
+`
+	if err := os.WriteFile(path, []byte(record), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := ReadRunRecord("codex", l, id, time.Time{}, time.Time{})
+	if want := []string{`{"action":"pause","id":"j1","request_id":"pause-7"}`}; !slices.Equal(r.Requests, want) || !slices.Equal(r.Done, []string{"heimdall_scheduler"}) {
+		t.Fatalf("record %+v, want requests %q", r, want)
 	}
 }
 
