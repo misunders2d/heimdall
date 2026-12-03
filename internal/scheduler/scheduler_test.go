@@ -197,10 +197,21 @@ func TestOneRunPerSlotGraceAndDowntime(t *testing.T) {
 	}
 }
 
+// These scheduler fixtures keep their synthetic delivery targets and
+// use live-verified Slack principals for employee runs.
+func (r *rig) slackEmployee(c Caller, email, id string) Caller {
+	c.Principal = core.SlackPrincipal(email, "TFIXTURE", "")
+	c.Principal.SlackUserID = id
+	r.s.Reverify = func(_ context.Context, p core.Principal) (Verified, bool, error) {
+		return Verified{Principal: p}, true, nil
+	}
+	return c
+}
+
 func TestOverlapCapsAndHold(t *testing.T) {
 	r := newRig(t)
 	skip := r.add(asBoss, `{"name":"a","schedule":{"every":"1m"},"prompt":"p"}`)
-	queue := r.add(asWork, `{"name":"b","schedule":{"every":"1h"},"overlap":"queue_one","prompt":"p"}`)
+	queue := r.add(r.slackEmployee(asWork, "worker@example.test", "UWORKER"), `{"name":"b","schedule":{"every":"1h"},"overlap":"queue_one","prompt":"p"}`)
 	r.now = r.now.Add(61 * time.Minute)
 	r.tick()
 	if len(r.rows) != 2 {
@@ -240,9 +251,9 @@ func TestOverlapCapsAndHold(t *testing.T) {
 
 func TestRecoverAfterRestart(t *testing.T) {
 	r := newRig(t)
-	plain := r.add(asWork, `{"name":"plain","schedule":{"every":"1h"},"prompt":"p"}`)
+	plain := r.add(r.slackEmployee(asWork, "worker@example.test", "UWORKER"), `{"name":"plain","schedule":{"every":"1h"},"prompt":"p"}`)
 	idem := r.add(asBoss, `{"name":"idem","schedule":{"every":"1h"},"prompt":"p"}`)
-	early := r.add(Caller{Principal: core.Principal{Platform: core.PlatformTelegram, ID: "3"}, Role: core.RoleEmployee, Conv: core.ConvKey{Interface: core.PlatformTelegram, Chat: "3"}, Private: true}, `{"name":"early","schedule":{"every":"1h"},"prompt":"p"}`)
+	early := r.add(r.slackEmployee(Caller{Role: core.RoleEmployee, Conv: core.ConvKey{Interface: core.PlatformTelegram, Chat: "3"}, Private: true}, "other-worker@example.test", "UOTHER"), `{"name":"early","schedule":{"every":"1h"},"prompt":"p"}`)
 	_ = r.st.UpdateJob(idem, store.Set{"def": strings.Replace(r.job(idem).Def, `"session"`, `"idempotent":true,"session"`, 1)})
 	r.now = r.now.Add(time.Hour)
 	r.tick()
@@ -679,7 +690,7 @@ func TestIdempotentReplayOnce(t *testing.T) {
 func TestDueOneOffStarts(t *testing.T) {
 	r := newRig(t) // 12:00 in Kyiv
 	agent := r.add(asBoss, `{"name":"once","schedule":{"at":"2026-11-03T12:30"},"prompt":"p"}`)
-	note := r.add(asWork, `{"name":"ping","kind":"notify","schedule":{"at":"2026-11-03T12:30"},"text":"stand up"}`)
+	note := r.add(r.slackEmployee(asWork, "worker@example.test", "UWORKER"), `{"name":"ping","kind":"notify","schedule":{"at":"2026-11-03T12:30"},"text":"stand up"}`)
 	if out := r.cmd(asBoss, `job add {"name":"past","schedule":{"at":"2026-11-03T11:00"},"prompt":"p"}`); !strings.Contains(out, "no future run") {
 		t.Fatalf("a past one-off was created: %s", out)
 	}

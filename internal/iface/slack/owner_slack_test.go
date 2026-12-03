@@ -200,8 +200,14 @@ func TestMCPSignInPrivateOwnerIndependentOfSlackRead(t *testing.T) {
 					if got.Text != "mcp login t3" || got.InterfaceReply != "" {
 						t.Fatal("owner command refused", got)
 					}
-				} else if got.InterfaceReply != mcpNotice || got.Text != omittedMCP {
-					t.Fatal("unsafe command accepted", got)
+				} else {
+					notice := mcpNotice
+					if kind == "employee" {
+						notice = employeeMCPNotice
+					}
+					if got.InterfaceReply != notice || got.Text != omittedMCP {
+						t.Fatal("unsafe command accepted", got)
+					}
 				}
 				m := f.event("D1", surface, sender, "http://localhost:18765/callback?state=x&code=SYNTHETIC_CALLBACK", "")
 				raw, _ := json.Marshal(map[string]any{"event_id": "Ecallback", "event": m})
@@ -223,31 +229,6 @@ func TestMCPSignInPrivateOwnerIndependentOfSlackRead(t *testing.T) {
 					t.Fatal("callback leaked")
 				}
 			})
-		}
-	}
-}
-
-func TestEmployeeBusinessMCPPrivateDMIngress(t *testing.T) {
-	for _, validDM := range []bool{false, true} {
-		f := newSlackFake(t)
-		s, _ := testSlack(t, f)
-		s.botID = "Ubot"
-		s.opt.Owners = []string{"slack:uowner@example.test"}
-		f.setHook(func(w http.ResponseWriter, r *http.Request, _ map[string]any) bool {
-			if r.URL.Path != "/conversations.info" {
-				return false
-			}
-			fmt.Fprintf(w, `{"ok":true,"channel":{"is_im":%t,"is_mpim":false,"user":"Uemployee"}}`, validDM)
-			return true
-		})
-		var got core.Inbound
-		directEvent(t, s, f.event("D1", "im", "Uemployee", "mcp login mellanni", ""), func(_ context.Context, in core.Inbound) error { got = in; return nil })
-		if validDM {
-			if got.Text != "mcp login mellanni" || !got.Private || got.SlackPrivateOwnerVerified || got.OAuthActor != "sl_user_Uemployee" {
-				t.Fatal(got)
-			}
-		} else if got.InterfaceReply != mcpNotice || got.Text != omittedMCP {
-			t.Fatal("unverified DM command forwarded", got)
 		}
 	}
 }

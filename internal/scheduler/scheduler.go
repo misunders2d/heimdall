@@ -449,6 +449,9 @@ func (s *Scheduler) admit(j store.Job, d Def, p core.Principal, now time.Time) (
 	if !ok {
 		return tgt, fmt.Errorf("creator %s is no longer admitted", p.Key())
 	}
+	if role == core.RoleEmployee && p.Platform == core.PlatformTelegram {
+		return tgt, errors.New("employee jobs require a Slack creator")
+	}
 	c.Role = role
 	if _, _, err := s.check(&d, c, j.Created, now); err != nil {
 		return tgt, fmt.Errorf("no longer allowed for the creator's role: %v", err)
@@ -534,7 +537,10 @@ const signInCause = "sign-in needed: "
 func (s *Scheduler) endNotices(j store.Job, d Def, end store.RunEnd) []core.Outbound {
 	var outs []core.Outbound
 	cause, detail, _ := strings.Cut(end.Cause, " — ")
-	hint := signInHint(j.ID, d, cause)
+	var hint string
+	if role, allowed := s.access.Role(j.Creator); allowed && role == core.RoleOwner {
+		hint = signInHint(j.ID, d, cause)
+	}
 	if end.JobState != "" {
 		j.State = end.JobState // show the resulting state, not a stale next slot
 	}

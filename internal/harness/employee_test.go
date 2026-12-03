@@ -13,9 +13,9 @@ import (
 func TestEmployeeLaunchPolicy(t *testing.T) {
 	l := Launch{Home: "/home/employee", Dir: "/home/employee/turn"}
 	for name, wants := range map[string][]string{
-		"pi":     {"--no-extensions", "builtin:mcp", "--no-builtin-tools", "--tools|read,google_*,employee_mcp_status,mcp__mellanni__*,mcp__linear__*"},
+		"pi":     {"--no-extensions", "builtin:mcp", "--no-builtin-tools", "--tools|read,mcp__mellanni__*"},
 		"claude": {"--restricted", "Read(//root/**)", `"onFailure":"block"`, "Skill,Read,WebSearch", "--strict-mcp-config", `"disableSkillShellExecution":true`, `"autoMemoryEnabled":false`, "--permission-mode|dontAsk"},
-		"codex":  {`default_permissions="employee"`, `approval_policy="never"`, `"/home/employee/.codex"="deny"`, "--disable|hooks", "--disable|memories", "--disable|apps"},
+		"codex":  {`default_permissions="employee"`, `approval_policy="never"`, `features.shell_tool=false`, "--disable|hooks", "--disable|memories", "--disable|apps"},
 	} {
 		args, e := employeeArgs(name, l, nil, "")
 		if e != nil {
@@ -67,95 +67,23 @@ func codexProfileFS(t *testing.T, args []string) map[string]string {
 	return nil
 }
 
-// codexAccess mirrors Codex's restricted matcher (resolve_access,
-// rust-v0.172.0): the deepest entry covering the path wins, none means deny.
-// `:minimal` stands for Codex's Linux platform default read roots
-// (LINUX_PLATFORM_DEFAULT_READ_ROOTS), mounted by their logical paths.
-func codexAccess(fs map[string]string, path string) string {
-	entries := map[string]string{}
-	for p, mode := range fs {
-		if p == ":minimal" {
-			for _, root := range []string{"/bin", "/sbin", "/usr", "/etc", "/lib", "/lib64"} {
-				if _, explicit := fs[root]; !explicit {
-					entries[root] = mode
-				}
-			}
-			continue
-		}
-		entries[p] = mode
-	}
-	best, access := "", "deny"
-	for p, mode := range entries {
-		if (path == p || pathUnder(path, p)) && len(p) > len(best) {
-			best, access = p, mode
-		}
-	}
-	return access
-}
-
-func TestCodexEmployeeFilesystemMasks(t *testing.T) {
+func TestCodexEmployeeFilesystemReadOnly(t *testing.T) {
 	home := "/var/lib/heimdall-employee"
-	lease := home + "/.heimdall/turn-agents/codex-123"
 	turn := home + "/.local/state/heimdall/turns/7-abcd"
-	for _, dir := range []string{turn, home} { // home: a launch without a turn directory
-		args, err := employeeArgs("codex", Launch{Home: home, Dir: dir}, nil, lease)
+	for _, dir := range []string{turn, home} {
+		args, err := employeeArgs("codex", Launch{Home: home, Dir: dir}, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		fs := codexProfileFS(t, args)
-		// bwrap masks a denied directory read-only before any entry below it:
-		// a nested entry would need a mount point there (MEL-846) or be hidden.
-		for d, mode := range fs {
-			if mode != "deny" {
-				continue
-			}
-			for p := range fs {
-				if pathUnder(p, d) {
-					t.Errorf("dir=%s: %s (%s) nested under denied %s", dir, p, fs[p], d)
-				}
-			}
+		if fs[SharedRoot] != "read" || fs[home] != "" {
+			t.Fatal("shared instructions or home isolation missing", fs)
 		}
-		// MEL-846: explicit read roots are canonicalized by Codex, so the
-		// symlinked /bin and /lib64 of a merged-/usr host vanished and no
-		// shell could start. System files come only from `:minimal`.
-		if fs[":minimal"] != "read" {
-			t.Errorf("dir=%s: no :minimal platform read roots", dir)
+		if dir == turn && fs[turn] != "read" {
+			t.Fatal("turn files are not readable", fs)
 		}
-		for _, p := range []string{"/usr", "/bin", "/lib", "/lib64", "/etc", "/etc/ld.so.cache"} {
-			if _, ok := fs[p]; ok {
-				t.Errorf("dir=%s: explicit system read root %s (canonicalized away on merged-/usr hosts)", dir, p)
-			}
-		}
-		for _, d := range []string{"/root", "/proc", "/sys", "/etc/heimdall", home + "/.codex", home + "/.claude", home + "/.pi", home + "/.gemini", home + "/.omp", home + "/.local/state/heimdall/sessions", home + "/.heimdall/turn-agents"} {
-			if fs[d] != "deny" {
-				t.Errorf("dir=%s: %s not masked: %q", dir, d, fs[d])
-			}
-		}
-		denied := []string{"/root/.codex/auth.json", "/root/.claude/.credentials.json", "/proc/1/environ", "/sys/kernel",
-			lease + "/auth.json", lease + "/mcp.json", home + "/.heimdall/turn-agents/claude-9/.credentials.json",
-			home + "/.codex/auth.json", home + "/.codex/sessions/2026/x.jsonl", home + "/.claude/projects/x.jsonl",
-			home + "/.pi/agent/auth.json", home + "/.pi/turn-agents/x/auth.json", home + "/.omp/agent/agent.db",
-			home + "/.local/state/heimdall/sessions/x", "/etc/heimdall/config.json"}
-		if dir == turn {
-			denied = append(denied, home, home+"/.local/state/heimdall/probe-outside.txt", home+"/.local/state/heimdall/turns/8-other/f")
-		}
-		for _, p := range denied {
-			if got := codexAccess(fs, p); got != "deny" {
-				t.Errorf("dir=%s: %s readable (%s)", dir, p, got)
-			}
-		}
-		for _, p := range []string{dir + "/probe-note.txt", SharedRoot + "/AGENTS.md", "/usr/bin/bash", "/bin/sh", "/lib64/ld-linux-x86-64.so.2", "/etc/ld.so.cache"} {
-			if got := codexAccess(fs, p); got != "read" {
-				t.Errorf("dir=%s: %s not readable (%s)", dir, p, got)
-			}
-		}
-		for p, mode := range fs {
-			if !strings.HasPrefix(p, "/") && p != ":minimal" {
-				t.Errorf("%s: not an absolute path or :minimal", p)
-			}
-			if mode != "read" && mode != "deny" {
-				t.Errorf("%s=%s", p, mode)
-			}
+		if len(fs) != map[bool]int{true: 2, false: 1}[dir == turn] {
+			t.Fatal("unexpected filesystem grants", fs)
 		}
 	}
 }

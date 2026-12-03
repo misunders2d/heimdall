@@ -241,7 +241,7 @@ States: `pending`, `running`, `ok`, `quiet`, `failed`, `unverified`, `skipped`, 
   - Memento always off, no `owner_slack`.
 - **Missing or expired sign-in.**
   - The turn runs and the service call fails, so the turn ends `failed` or `needs_human` before any side effect. A tool that reports the missing sign-in as a structured `auth_needed` result fails the run too, whatever the model then answers (§17).
-  - The creator's notice: "send `google login` (Google) or `mcp login` (other services) in your private chat, then `!job resume <id>` — heimdall". The structured result names the service; otherwise `requires` only picks this text.
+  - The owner creator's notice: "send `google login` (Google) or `mcp login` (other services) in your private chat, then `!job resume <id>` — heimdall". The structured result names the service; otherwise `requires` only picks this text.
   - At most `pause_after` turns are spent before the job pauses itself.
   - Heimdall never inspects credential stores and never falls back to another identity.
 - **Visibility.**
@@ -740,7 +740,7 @@ Built on `main` 4f3f7e8, rebased onto `main` fe58149 (employee Google sign-in, `
 - Fire-time rules hold at every fire: the future-run and future-`until` checks belong to creating and editing only (`validate`), so a due one-off is not refused.
 - Drain's hold applies where a turn starts (`Begin`): a run handed to the router before the hold goes back to `pending` with the same attempt, its never-started message dropped (the next start stores `run:<id>:<attempt>` again), and starts once the hold clears at startup. `drain` counts runs handed over but not ended as busy.
 - `"paused": true` creates a job paused in one step (§7.5); a draft may carry it. The job's reason is `paused by <creator> at creation`, so `sched health` does not count it.
-- A tool result with `details.status` `auth_needed` (the employee Google runtime returns one, as an ordinary result, `isError` false, so the model explains it in a normal answer) fails a scheduled run: cause `sign-in needed: <service>` (`details.service`, else `google` for `google_` tools). It is not retried and counts towards `pause_after`. Failure and pause notices name the sign-in: `google login` for Google, `mcp login` for anything else; `requires` picks it when the cause is a sign-in category or `needs_human`. Read from Pi's `tool_execution_end` (`result.details`, Pi 1.5.0 RPC; the hub's employee Pi version is unchecked). Live turns are unchanged.
+- A tool result with `details.status` `auth_needed` fails a scheduled run: cause `sign-in needed: <service>` (`details.service`, else `google` for `google_` tools). It is not retried and counts towards `pause_after`. Owner failure and pause notices name the sign-in: `google login` for Google, `mcp login` for anything else; `requires` picks it when the cause is a sign-in category or `needs_human`. Read from Pi's `tool_execution_end` (`result.details`, Pi 1.5.0 RPC; the hub's employee Pi version is unchecked). Live turns are unchanged.
 - The idempotent re-run is recorded in `job_runs.replayed` (schema step 15), not in the cause, so a crash before ready in between allows no second post-ready re-run.
 - In shared chats `!job show`, `!job add` and `!job edit` carry no prompt or text (an edit's diff says only that it changed); normal cards never preview content.
 - `history_ctx` is deferred: the key is refused as unknown, the history block and its query are gone.

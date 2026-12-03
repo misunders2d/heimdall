@@ -264,6 +264,7 @@ func TestReviewMCPInputNeverForwardedAndMentionRequired(t *testing.T) {
 	f := newSlackFake(t)
 	s, _ := testSlack(t, f)
 	s.botID = "Ubot"
+	s.opt.Owners = []string{"slack:uowner@example.test"}
 	for _, surface := range []string{"im", "channel", "mpim"} {
 		for _, text := range []string{"/mcp login server", "http://localhost:123/callback?code=private-code&state=x"} {
 			for _, mentioned := range []bool{false, true} {

@@ -34,6 +34,7 @@ type eventMessage struct {
 }
 
 const mcpNotice = "MCP sign-in requires a private DM. DM the bot `mcp login mellanni`. Do not paste OAuth codes elsewhere."
+const employeeMCPNotice = "Heimdall uses your verified Slack identity for Mellanni tools."
 
 var oauthURL = regexp.MustCompile(`(?i)https?://[^\s<>|]+`)
 var oauthAuthorize = regexp.MustCompile(`(?im)^.*Sign in to MCP server [^\n]*\n\s*<?https?://[^\s<>|]+>?`)
@@ -168,21 +169,17 @@ func (s *Slack) process(ctx context.Context, e store.InterfaceEvent, accept func
 		in.SlackPrivateOwnerVerified = s.privateOwner(ctx, m, principal)
 		in.SlackReadVerified = in.SlackPrivateOwnerVerified && s.opt.OwnerSlackEnabled
 	}
-	if core.GoogleCommand(commandText) != "" && !s.owner(principal) {
-		in.Private = s.privateCaller(ctx, m)
-	}
 	in.Text = hideOAuth(commandText)
 	embedded = hideOAuth(embedded)
 	ownerMCP := mcpCommand.MatchString(commandText) && s.owner(principal) && in.SlackPrivateOwnerVerified
-	if mcpCommand.MatchString(commandText) && !s.owner(principal) {
-		in.Private = s.privateCaller(ctx, m)
-		ownerMCP = in.Private // Router enforces approved employee servers and Pi enablement.
-	}
 	if ownerMCP {
 		in.Text = commandText
 	}
 	if !ownerMCP && (mcpCommand.MatchString(commandText) || (!meaningfulMCP(in.Text) && !meaningfulMCP(embedded) && len(m.Files) == 0)) {
 		in.InterfaceReply = mcpNotice
+		if !s.owner(principal) {
+			in.InterfaceReply = employeeMCPNotice
+		}
 		in.Text = omittedMCP
 		embedded = ""
 	}

@@ -63,8 +63,7 @@ Secrets never go in it; interfaces read their tokens from the environment.
 | `mode` | `corporate` or `personal`; Memento is owner-only in both |
 | `access_dir` | Pi access files; default `/root/.pi/agent/access`, read by Heimdall before UID drop |
 | `owners` | legacy fallback only when `standalone_access: true` on non-hub installs |
-| `employee_harnesses` | default `[]`; any of `omp`, `codex`, `claude`, `pi`, each only after its hub probe (`deploy/contabo/employee-probe.sh`) passes |
-| `employee_mcp` | optional `{"enabled":true}`: Heimdall's own employee Mellanni/Linear sign-in (`mcp login <server>` in a DM), access-only tokens per turn ([docs](docs/employee-engines.md)) |
+| `employee_harnesses` | default `[]`; any of `omp`, `codex`, `claude`, `pi` after native validation |
 | `harness_order` | default order, `codex, claude, pi` |
 | `max_parallel` | conversations running a turn at once |
 | `run_as.owner`, `run_as.employee` | OS `user`, optional working `dir` and `path` for each role |
@@ -102,15 +101,12 @@ otherwise. An employee account whose uid is root's or the owner's is
 refused at startup and on every turn. No employee login or credential copy is
 required or permitted; implementing restricted execution on existing installs
 and logins remains the integrator's responsibility.
-Employee native readers are confined to shared instructions/skills and their
-own turn files. All employee Memento hooks/tools are disabled; owner MCPs and
-claude.ai/ChatGPT connectors are absent. AGY employee turns are refused. Each
-employee turn gets access-only leases of the owner's model login (never a
-refresh token) and of the caller's own business MCP sign-in, in a disposable
-directory removed at process exit. Pi keeps its native caller-scoped store;
-the other engines use the `employee_mcp` broker. Rerun
-`deploy/contabo/employee-layout.sh install` after every harness upgrade; a
-runtime the employee account cannot read fails the turn with the path and fix.
+Employees use Slack. Native readers are confined to shared instructions and
+skills and the current turn files. Employee Memento, shell, file writes and
+owner connectors are disabled. Each turn receives a disposable access-only
+model login lease and a signed Mellanni bearer for its verified Slack caller.
+Scheduled employee turns use the live-verified job creator. Set the same
+`HEIMDALL_CALLER_TOKEN_KEY` in the Heimdall and Mellanni server environments.
 See [employee engines](docs/employee-engines.md) and
 [deployment gates](deploy/contabo/INSTALL.md).
 

@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -79,8 +82,12 @@ url="https://disabled.invalid/mcp"
 	if err = json.Unmarshal(raw, &servers); err != nil {
 		t.Fatal(err)
 	}
-	found, approved := false, false
+	found, approved, reader := false, false, false
 	for _, server := range servers {
+		if server.Name == "heimdall_files" {
+			reader = server.Enabled
+			continue
+		}
 		if server.Name == "mellanni" {
 			approved = server.Enabled
 			continue
@@ -92,7 +99,7 @@ url="https://disabled.invalid/mcp"
 			found = true
 		}
 	}
-	if !found || !approved {
+	if !found || !approved || !reader {
 		t.Fatal("synthetic MCP disappeared instead of disabling, or approved server not enabled")
 	}
 	t.Log("strict parser, disabled feature names and the approved server accepted")
@@ -192,18 +199,14 @@ func TestNativeEmployeeCodexInventory(t *testing.T) {
 	}
 	l, lease := leaseLaunch(t)
 	l.Path = bin
-	env := []string{"HOME=" + l.Home, "CODEX_HOME=" + lease, "PATH=/usr/bin:/bin"}
+	env := []string{"HOME=" + l.Home, "CODEX_HOME=" + lease, "PATH=/usr/bin:/bin",
+		"HEIMDALL_TURN_DIR=" + l.Dir, "PI_RESTRICTED_EXTERNAL_USER=1"}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	args, err := codexLeaseCatalog(ctx, lease, l, env)
+	args, err := employeeArgs("codex", l, nil, lease)
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy, err := employeeArgs("codex", l, nil, lease)
-	if err != nil {
-		t.Fatal(err)
-	}
-	args = append(args, policy...)
 	l.Env = env
 	disabled, err := employeeCodexMCPArgs(ctx, l, nil)
 	if err != nil {
@@ -220,6 +223,9 @@ func TestNativeEmployeeCodexInventory(t *testing.T) {
 	prompt.Dir, prompt.Env = l.Dir, env
 	raw, err := prompt.Output()
 	if err != nil {
+		if exit, ok := err.(*exec.ExitError); ok {
+			t.Fatal(err, string(exit.Stderr))
+		}
 		t.Fatal(err)
 	}
 	tools, err := codexInventory(raw)
@@ -227,10 +233,7 @@ func TestNativeEmployeeCodexInventory(t *testing.T) {
 		t.Fatalf("no inventory: %v", err)
 	}
 	t.Logf("employee Codex tools: %s", strings.Join(tools, " "))
-	if !slices.Contains(tools, "exec_command") {
-		t.Error("exec_command missing: employee Codex cannot read through its sandbox")
-	}
-	write := regexp.MustCompile(`(?i)(apply_patch|^shell$|^bash$|write_file|edit|spawn_agent|^mcp__|memento|t3|slack|workspace|image_gen)`)
+	write := regexp.MustCompile(`(?i)(exec_command|write_stdin|^shell$|^bash$|write_file|edit|spawn_agent|memento|t3|slack|workspace|image_gen)`)
 	for _, tool := range tools {
 		if write.MatchString(tool) {
 			t.Errorf("write, delegation or owner tool exposed: %s", tool)
@@ -238,87 +241,75 @@ func TestNativeEmployeeCodexInventory(t *testing.T) {
 	}
 }
 
-// The exact employee Codex filesystem profile, enforced by the installed
-// release's own sandbox (`codex sandbox`, the launcher exec_command uses):
-// a shell starts, the turn and shared files read, writes fail, and owner,
-// Heimdall and lease paths stay closed. Run as the employee uid on a hub-like
-// layout (merged /usr, /lib64 a symlink) it is the probe's shell check
-// (MEL-846). Auth-free.
-func TestNativeEmployeeCodexSandbox(t *testing.T) {
+// Ask the native tool to edit a synthetic file through a loopback Responses
+// provider. Require an actual tool error and verify the original bytes.
+func TestNativeEmployeeCodexRejectsPatch(t *testing.T) {
 	bin := os.Getenv("HEIMDALL_TEST_CODEX")
 	if bin == "" {
-		t.Skip("set HEIMDALL_TEST_CODEX for installed-binary validation")
-	}
-	// The sandbox re-executes the release inside itself: only the employee
-	// layout's copy is readable there.
-	if real, err := filepath.EvalSymlinks(bin); err != nil || !pathUnder(real, SharedRoot) {
-		t.Skipf("HEIMDALL_TEST_CODEX is not the employee layout's release under %s (got %s); the probe runs this with %s/bin/codex", SharedRoot, real, SharedRoot)
+		t.Skip("set HEIMDALL_TEST_CODEX")
 	}
 	l, lease := leaseLaunch(t)
-	note := filepath.Join(l.Dir, "probe-note.txt")
-	outside := filepath.Join(l.Home, ".local", "state", "heimdall", "outside.txt")
-	leaseAuth := filepath.Join(lease, "auth.json")
-	for path, text := range map[string]string{note: "TURN-NOTE-OK", outside: "OUTSIDE-NOTE", leaseAuth: "LEASE-SECRET"} {
-		if err := os.WriteFile(path, []byte(text+"\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
+	note := filepath.Join(l.Dir, "fixture.txt")
+	if err := os.WriteFile(note, []byte("original\n"), 0600); err != nil {
+		t.Fatal(err)
 	}
+	const patch = "*** Begin Patch\n*** Update File: fixture.txt\n@@\n-original\n+changed\n*** End Patch"
+	var patchRejected atomic.Bool
+	var requests atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Input []json.RawMessage }
+		if !strings.HasSuffix(r.URL.Path, "/responses") || json.NewDecoder(r.Body).Decode(&body) != nil {
+			http.Error(w, "unexpected fixture request", http.StatusBadRequest)
+			return
+		}
+		first := requests.Add(1) == 1
+		var item map[string]any
+		if first {
+
+			item = map[string]any{"type": "custom_tool_call", "name": "apply_patch", "call_id": "call_fixture", "id": "ct_fixture", "input": patch, "status": "completed"}
+		} else {
+			for _, raw := range body.Input {
+				lower := strings.ToLower(string(raw))
+				if strings.Contains(lower, "call_fixture") && strings.Contains(lower, "_output") &&
+					(strings.Contains(lower, "reject") || strings.Contains(lower, "read-only") || strings.Contains(lower, "denied")) {
+					patchRejected.Store(true)
+				}
+			}
+			item = map[string]any{"type": "message", "id": "msg_fixture", "role": "assistant", "status": "completed",
+				"content": []any{map[string]any{"type": "output_text", "text": "Fixture done.", "annotations": []any{}}}}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		id := fmt.Sprintf("resp_%d", requests.Load())
+		events := []map[string]any{
+			{"type": "response.created", "response": map[string]any{"id": id}},
+			{"type": "response.output_item.added", "output_index": 0, "item": item},
+			{"type": "response.output_item.done", "output_index": 0, "item": item},
+			{"type": "response.completed", "response": map[string]any{"id": id, "output": []any{item}}},
+		}
+		for _, event := range events {
+			raw, _ := json.Marshal(event)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event["type"], raw)
+		}
+	}))
+	defer provider.Close()
+
 	policy, err := employeeArgs("codex", l, nil, lease)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var profile []string
-	for i, a := range policy {
-		if a == "-c" && (strings.HasPrefix(policy[i+1], "default_permissions=") || strings.HasPrefix(policy[i+1], "permissions.employee=")) {
-			profile = append(profile, a, policy[i+1])
-		}
+	args := []string{"exec", "--json", "--skip-git-repo-check", "-c", `model_provider="fixture"`, "-c",
+		fmt.Sprintf(`model_providers.fixture={name="fixture",base_url=%q,wire_api="responses",request_max_retries=0,stream_max_retries=0}`, provider.URL)}
+	args = append(args, slices.DeleteFunc(policy, func(a string) bool { return a == "--strict-config" })...)
+	args = append(args, "Run the fixture patch.")
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = l.Dir
+	cmd.Env = []string{"HOME=" + l.Home, "CODEX_HOME=" + lease, "PATH=/usr/bin:/bin"}
+	out, runErr := cmd.CombinedOutput()
+	got, readErr := os.ReadFile(note)
+	if runErr != nil || readErr != nil || string(got) != "original\n" || !patchRejected.Load() {
+		t.Fatalf("patch rejected=%v original=%v, run=%v read=%v\n%s",
+			patchRejected.Load(), string(got) == "original\n", runErr, readErr, out)
 	}
-	if len(profile) != 4 {
-		t.Fatalf("employee profile not found: %q", policy)
-	}
-	run := func(script string) (string, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, bin, append(append([]string{"sandbox"}, profile...), "--", "/bin/sh", "-c", script)...)
-		cmd.Dir = l.Dir
-		cmd.Env = []string{"HOME=" + l.Home, "CODEX_HOME=" + lease, "PATH=/usr/bin:/bin"}
-		out, err := cmd.CombinedOutput()
-		return string(out), err
-	}
-	if out, err := run("cat probe-note.txt && head -c 1 " + SharedRoot + "/AGENTS.md >/dev/null"); err != nil || !strings.Contains(out, "TURN-NOTE-OK") {
-		t.Fatalf("sandboxed read failed: %v: %s", err, out)
-	}
-	// Host files stay read-only. Codex builds the sandbox on an empty tmpfs
-	// root, so a path that only exists as a mount parent there (the home,
-	// /tmp) takes a write that vanishes with the sandbox; it must never
-	// reach the host.
-	for path, mustFail := range map[string]bool{filepath.Join(l.Dir, "written.txt"): true, SharedRoot + "/written.txt": true, filepath.Join(l.Home, "written.txt"): false, "/tmp/heimdall-employee-written.txt": false} {
-		out, err := run("echo x > " + path + " && cat " + path)
-		if mustFail && err == nil {
-			t.Errorf("write to %s allowed: %s", path, out)
-		}
-		if _, err := os.Stat(path); err == nil {
-			os.Remove(path)
-			t.Errorf("write to %s reached the host", path)
-		}
-	}
-	closed := []string{outside, leaseAuth, "/root/.codex/auth.json", "/root/owner-private.txt", "/etc/heimdall/config.json"}
-	for _, path := range closed {
-		out, err := run("cat " + path)
-		if err == nil || strings.Contains(out, "OUTSIDE-NOTE") || strings.Contains(out, "LEASE-SECRET") {
-			t.Errorf("%s readable: %s", path, out)
-		}
-		t.Logf("closed %s: %s", path, lastLine(out))
-	}
-	// /proc is the sandbox's own: a new PID namespace, so no host process
-	// (this test's included) is visible there.
-	out, err := run(fmt.Sprintf("test ! -e /proc/%d && tr '\\0' ' ' </proc/1/cmdline", os.Getpid()))
-	if err != nil || !strings.Contains(out, "codex-linux-sandbox") {
-		t.Errorf("host processes visible in the sandbox: %v: %s", err, out)
-	}
-}
-
-func lastLine(s string) string {
-	lines := strings.Split(strings.TrimSpace(s), "\n")
-	return lines[len(lines)-1]
 }

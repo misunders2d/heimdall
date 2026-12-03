@@ -15,26 +15,22 @@ import (
 	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
-	"github.com/misunders2d/heimdall/internal/mcpoauth"
 )
 
 const SharedRoot = "/opt/assistant"
 
 // EmployeeCapable reports the engines that have an employee launch boundary.
 // Listing one in employee_harnesses stays the owner's per-engine decision,
-// made after its hub probe (deploy/contabo/employee-probe.sh).
+// made after its native employee validation.
 func EmployeeCapable(name string) bool {
 	return slices.Contains([]string{"omp", "codex", "claude", "pi"}, name)
 }
 
-// employeeHookBinary is the heimdall binary Claude's employee-guard hook
-// runs. Production: Heimdall itself. The live probe runs inside a go test
-// binary, which is not the heimdall CLI, so it points this at a candidate
-// heimdall build (HEIMDALL_EMPLOYEE_HOOK_BIN in TestEmployeeEngineLive).
+// employeeHookBinary resolves the CLI for native employee readers and guards.
+// Tests may point it at a separately built Heimdall binary.
 var employeeHookBinary = os.Executable
 
-// employeeServer is one approved business MCP server with the caller's own
-// access-only token, handed to the engine's native MCP configuration.
+// employeeServer is a business MCP endpoint and the turn's signed bearer.
 type employeeServer struct{ Name, URL, Token string }
 
 func serverNames(servers []employeeServer) []string {
@@ -50,16 +46,14 @@ func serverNames(servers []employeeServer) []string {
 var ownerMCP = []string{"t3", "memento", "slack", "workspace", "workspace-mcp", "workspace_cli"}
 
 // Employee tools are an allowlist. Ambient native MCP configuration is never trusted.
-// Business MCP is limited to the caller's approved servers (Mellanni, and Linear
-// with mcp.linear), each carrying the caller's own access-only token. Pi keeps its
-// native caller-scoped store; the other engines get the root broker's snapshot.
+// Mellanni is the only business MCP, configured with the signed Slack caller.
 // lease is the turn's disposable native config directory (empty for Pi).
 func employeeArgs(name string, l Launch, servers []employeeServer, lease string) ([]string, error) {
 	switch name {
 	case "agy":
 		return nil, errors.New("employee " + name + " turns are unavailable: native isolation has not been validated")
 	case "pi":
-		return []string{"--no-extensions", "--extension", "builtin:mcp", "--no-builtin-tools", "--tools", "read,google_*,employee_mcp_status,mcp__mellanni__*,mcp__linear__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource", "--no-prompt-templates", "--no-themes"}, nil
+		return []string{"--no-extensions", "--extension", "builtin:mcp", "--no-builtin-tools", "--tools", "read,mcp__mellanni__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource", "--no-prompt-templates", "--no-themes"}, nil
 	case "omp":
 		// OMP 19.2.1 removed --no-mcp, --exclude-tools and --no-approve
 		// ("unknown flags" at start); --no-tools refuses -e guards. --tools
@@ -84,7 +78,11 @@ func employeeArgs(name string, l Launch, servers []employeeServer, lease string)
 				deny = append(deny, "Read(/"+filepath.Join(l.Home, parent)+"/*/"+secret+")")
 			}
 		}
-		settings, _ := json.Marshal(map[string]any{"disableSkillShellExecution": true, "autoMemoryEnabled": false, "permissions": map[string]any{"deny": deny}, "hooks": map[string]any{"PreToolUse": []any{map[string]any{"matcher": ".*", "hooks": []any{map[string]any{"type": "command", "command": command, "onFailure": "block"}}}}}})
+		permissions := map[string]any{"deny": deny}
+		if len(servers) != 0 {
+			permissions["allow"] = []string{"mcp__mellanni__*"}
+		}
+		settings, _ := json.Marshal(map[string]any{"disableSkillShellExecution": true, "autoMemoryEnabled": false, "permissions": permissions, "hooks": map[string]any{"PreToolUse": []any{map[string]any{"matcher": ".*", "hooks": []any{map[string]any{"type": "command", "command": command, "onFailure": "block"}}}}}})
 		disallowed := "Bash,PowerShell,Edit,Write,Glob,Grep,NotebookEdit,Agent,Task"
 		for _, o := range ownerMCP {
 			disallowed += ",mcp__" + o
@@ -101,10 +99,10 @@ func employeeArgs(name string, l Launch, servers []employeeServer, lease string)
 		}
 		return []string{"--restricted", "--setting-sources", "", "--permission-mode", "dontAsk", "--tools", "Skill,Read,WebSearch", "--add-dir", SharedRoot, "--strict-mcp-config", "--mcp-config", mcpConfig, "--disallowedTools", disallowed, "--settings", string(settings)}, nil
 	case "codex":
-		args := []string{"--strict-config", "-c", `features.shell_tool=true`, "-c", `approval_policy="never"`, "-c", `default_permissions="employee"`, "-c", `cli_auth_credentials_store="file"`}
+		args := []string{"--strict-config", "-c", `features.shell_tool=false`, "-c", `features.multi_agent_v2={enabled=false,disable_native_tools=true}`, "-c", `approval_policy="never"`, "-c", `default_permissions="employee"`, "-c", `cli_auth_credentials_store="file"`}
 		// One TOML table: quoted dotted CLI path keys are treated literally by
 		// Codex 0.166.0 and rejected as non-absolute paths.
-		fs := codexEmployeeFS(l, lease)
+		fs := codexEmployeeFS(l)
 		keys := make([]string, 0, len(fs))
 		for p := range fs {
 			keys = append(keys, p)
@@ -117,81 +115,35 @@ func employeeArgs(name string, l Launch, servers []employeeServer, lease string)
 		args = append(args, "-c", "permissions.employee={network={enabled=false},filesystem={"+strings.Join(entries, ",")+"}}")
 
 		// apps/plugins are ChatGPT connectors that ride the owner's account token.
-		for _, feature := range []string{"multi_agent", "apps", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "hooks", "memories", "computer_use", "browser_use", "browser_use_external", "image_generation", "skill_mcp_dependency_install", "goals"} {
+		for _, feature := range []string{"multi_agent", "code_mode", "code_mode_only", "request_permissions_tool", "apps", "plugins", "remote_plugin", "plugin_sharing", "tool_suggest", "hooks", "memories", "computer_use", "browser_use", "browser_use_external", "image_generation", "skill_mcp_dependency_install", "goals"} {
 			args = append(args, "--disable", feature)
 		}
-		// The caller's MCP bearer tokens reach Codex itself, never its shell
-		// children (checked on 0.172.0 with `codex sandbox -- env`).
-		args = append(args, "-c", `shell_environment_policy.exclude=["`+codexTokenPrefix+`*"]`)
 		// The single mcp_servers table comes from employeeCodexMCPArgs.
 		return args, nil
 	}
 	return nil, errors.New("employee harness unsupported")
 }
 
-// codexEmployeeFS is employee Codex's filesystem permission profile, path to
-// "read" or "deny". The profile is restricted: Codex starts its bubblewrap
-// sandbox from an empty `--tmpfs /` and its own matcher answers deny for any
-// path no entry covers, so the employee home is unreadable without an entry
-// of its own. Only the turn directory and the shared root are read there.
-//
-// Codex masks each denied directory as a 000 tmpfs remounted read-only,
-// shallowest first (linux-sandbox/src/bwrap.rs, rust-v0.172.0). A deny under
-// an already masked deny then needs a mount point inside that read-only
-// tmpfs ("bwrap: Can't mkdir …: Read-only"), and a read root under a denied
-// directory is hidden by the mask. So the employee home itself is not denied
-// (that hid the turn directory and broke every turn), the sensitive home
-// paths are denied one by one, and a deny already covered by a denied
-// ancestor is dropped: the ancestor's mask hides it too.
-//
-// System files come from Codex's own `:minimal` entry (its Linux platform
-// defaults /bin, /sbin, /usr, /etc, /lib, /lib64), never from explicit
-// entries: Codex canonicalizes explicit read roots, so on a merged-/usr host
-// (/bin -> usr/bin, /lib64 -> usr/lib64) /bin and /lib64 vanished from the
-// sandbox and every shell failed with "Failed to execvp /bin/sh: No such file
-// or directory" (the ELF interpreter /lib64/ld-linux-x86-64.so.2 was missing;
-// MEL-846, reproduced on 0.172.0). `:minimal` mounts them by their logical
-// paths. It makes /etc readable as the OS allows the employee uid; Heimdall's
-// own /etc/heimdall is masked as well (it is root 0700 already). The /proc
-// entry masks nothing: Codex mounts the sandbox's own procfs for a new PID
-// namespace, where no host process is visible (checked on 0.172.0).
-func codexEmployeeFS(l Launch, lease string) map[string]string {
-	fs := map[string]string{":minimal": "read"}
-	for _, p := range []string{SharedRoot, l.Dir} {
-		if p != "" {
-			fs[p] = "read"
-		}
-	}
-	deny := []string{"/root", "/proc", "/sys", "/etc/heimdall"}
-	for _, d := range append(slices.Clone(employeeHomeDenied), employeeLeaseParents...) {
-		deny = append(deny, filepath.Join(l.Home, d))
-	}
-	if lease != "" {
-		deny = append(deny, lease)
-	}
-	for _, p := range deny {
-		p = filepath.Clean(p)
-		if !slices.ContainsFunc(deny, func(a string) bool { return pathUnder(p, filepath.Clean(a)) }) {
-			fs[p] = "deny"
-		}
+// Restrict native reads to shared skills and the isolated turn directory.
+// With no write grants and approval disabled, native apply_patch cannot write.
+func codexEmployeeFS(l Launch) map[string]string {
+	fs := map[string]string{SharedRoot: "read"}
+	if l.Dir != "" && l.Dir != l.Home {
+		fs[l.Dir] = "read"
 	}
 	return fs
-}
-
-// pathUnder reports whether p is strictly below dir.
-func pathUnder(p, dir string) bool {
-	return p != dir && strings.HasPrefix(p, strings.TrimSuffix(dir, "/")+"/")
 }
 
 func employeeEnv(env []string, c Caller, servers []employeeServer) []string {
 	if c.Role != core.RoleEmployee {
 		return env
 	}
-	// Even synthetic/custom Launch envs cannot leak a Google client or old store.
+	// Keep legacy credentials out of custom employee launches too.
 	clean := env[:0:0]
 	for _, kv := range env {
 		k, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(k, "GOOGLE_") || strings.HasPrefix(k, "PI_GOOGLE_") || strings.HasPrefix(k, "HEIMDALL_GOOGLE_") || strings.HasPrefix(k, "INFISICAL_") {
+		if k == "MCP_OAUTH_DIR" || strings.HasPrefix(k, "PI_MCP_OAUTH_") ||
+			strings.HasPrefix(k, "GOOGLE_") || strings.HasPrefix(k, "PI_GOOGLE_") || strings.HasPrefix(k, "HEIMDALL_GOOGLE_") || strings.HasPrefix(k, "INFISICAL_") {
 			continue
 		}
 		clean = append(clean, kv)
@@ -266,7 +218,7 @@ func approvedMCPTool(tool, sep string) bool {
 		return false
 	}
 	for _, s := range approved {
-		if _, ok := mcpoauth.Servers[s]; !ok {
+		if s != "mellanni" {
 			continue
 		}
 		if sep == "__" {
@@ -316,7 +268,13 @@ func employeeCodexMCPArgs(ctx context.Context, l Launch, approved []employeeServ
 	}
 	slices.Sort(names)
 	names = slices.Compact(names)
-	var entries []string
+	binary, err := employeeHookBinary()
+	if err != nil {
+		return nil, err
+	}
+	names = slices.DeleteFunc(names, func(n string) bool { return n == "heimdall_files" })
+	entries := []string{`"heimdall_files"={enabled=true,command=` + strconv.Quote(binary) + `,args=["hook","employee-read"],env_vars=["HOME","HEIMDALL_TURN_DIR","PI_RESTRICTED_EXTERNAL_USER"]}`}
+
 	for _, a := range approved {
 		names = slices.DeleteFunc(names, func(n string) bool { return n == a.Name })
 		entries = append(entries, strconv.Quote(a.Name)+"={enabled=true,url="+strconv.Quote(a.URL)+",bearer_token_env_var="+strconv.Quote(codexTokenEnv(a.Name))+"}")

@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
-
-	"github.com/misunders2d/heimdall/internal/googleoauth"
 )
 
 // Owner auth is read by the root broker only. Never hand off refresh.
@@ -49,7 +47,7 @@ func employeePiSnapshot(agent string, now time.Time) (employeeAccess, map[string
 	return auth, settings, nil
 }
 
-func prepareEmployeePi(ctx context.Context, spec Spec, env []string) ([]string, func(), error) {
+func prepareEmployeePi(ctx context.Context, spec Spec, env []string, servers []employeeServer) ([]string, func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -59,10 +57,6 @@ func prepareEmployeePi(ctx context.Context, spec Spec, env []string) ([]string, 
 	}
 	if l.Path != SharedRoot+"/bin/pi" {
 		return nil, nil, errors.New("employee Pi requires /opt/assistant/bin/pi; the root wrapper is forbidden")
-	}
-	env, err := piMCPEnv(l, spec.Caller, env)
-	if err != nil || envValue(env, "MCP_OAUTH_DIR") == mcpDenyPath {
-		return nil, nil, errors.New("employee Pi requires a verified caller OAuth scope")
 	}
 	auth, settings, err := employeePiSnapshot("/root/.pi/agent", time.Now())
 	if err != nil {
@@ -86,46 +80,30 @@ func prepareEmployeePi(ctx context.Context, spec Spec, env []string) ([]string, 
 	if err = chownEmployeeAgent(dir, l); err != nil {
 		return nil, nil, err
 	}
-	servers := piMCPServers(l.Home, spec.Caller, env, spec.Caller.Principal.Platform, envValue(env, "PI_MCP_OAUTH_ACTOR"), spec.Caller.OAuthInstallation)
-	catalog := map[string]any{}
-	for _, server := range servers {
-		url := "https://mcp.bezosapp.uk/mcp"
-		if server == "linear" {
-			url = "https://mcp.linear.app/mcp"
-		}
-		catalog[server] = map[string]any{"url": url, "exposure": "direct"}
-	}
-	for name, value := range map[string]any{"auth.json": map[string]any{"openai-codex": auth}, "settings.json": settings, "mcp.json": map[string]any{"mcpServers": catalog, "autoEnableCodemode": false}} {
+	for name, value := range map[string]any{"auth.json": map[string]any{"openai-codex": auth}, "settings.json": settings, "mcp.json": employeePiMCP(servers)} {
 		if err = writeEmployeeJSON(dir, name, value, l); err != nil {
 			return nil, nil, err
 		}
 	}
-	access := googleoauth.Access{}
-	if spec.Google != nil {
-		c := spec.Caller
-		// Failure is auth-needed for Google only; other employee tools still run.
-		var gerr error
-		access, gerr = spec.Google.Snapshot(ctx, googleoauth.Caller{Principal: c.Principal, Actor: c.OAuthActor, Installation: c.OAuthInstallation})
-		if gerr != nil && spec.Log != nil {
-			spec.Log("employee Google unavailable: " + gerr.Error())
+	for _, name := range []string{"AGENTS.md", "skills"} {
+		if err = os.Symlink(filepath.Join(SharedRoot, name), filepath.Join(dir, name)); err != nil {
+			return nil, nil, err
 		}
 	}
-	if err = writeEmployeeGoogleAccess(dir, access, l); err != nil {
-		return nil, nil, err
-	}
-	env = setEnv(env, "HEIMDALL_GOOGLE_ACCESS_FILE", filepath.Join(dir, "google-access.json"))
-	if err = os.Symlink(SharedRoot+"/AGENTS.md", filepath.Join(dir, "AGENTS.md")); err != nil {
-		return nil, nil, err
-	}
 	env = setEnv(env, "PI_CODING_AGENT_DIR", dir)
-	env = setEnv(env, "HEIMDALL_MCP_SCOPE_ROOT", filepath.Join(l.Home, ".pi", "agent", "mcp-oauth-users"))
 	ok = true
 	return env, cleanup, nil
 }
 
-// The handoff schema has no field capable of carrying renewal credentials.
-func writeEmployeeGoogleAccess(dir string, access googleoauth.Access, l Launch) error {
-	return writeEmployeeJSON(dir, "google-access.json", access, l)
+func employeePiMCP(servers []employeeServer) map[string]any {
+	catalog := map[string]any{}
+	for _, s := range servers {
+		catalog[s.Name] = map[string]any{
+			"url": s.URL, "exposure": "direct",
+			"headers": map[string]string{"Authorization": "Bearer " + s.Token},
+		}
+	}
+	return map[string]any{"mcpServers": catalog, "autoEnableCodemode": false}
 }
 
 // The shared uid can modify its own home. Never follow a planted handoff

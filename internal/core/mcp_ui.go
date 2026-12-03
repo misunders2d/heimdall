@@ -42,8 +42,7 @@ func RedactMCPCallbacks(text string) string {
 var callbackURL = regexp.MustCompile(`(?i)https?://[^\s<>|"']+`)
 
 // GoogleCallback recognizes the existing public callback path as ephemeral
-// control cargo. Host/state validation belongs to the configured root broker.
-// Recognition deliberately also catches unknown states and hosts for redaction.
+// control cargo from retired employee clients. Keep those codes out of storage.
 func GoogleCallback(text string) bool {
 	text = strings.TrimSpace(text)
 	u, err := url.Parse(text)
@@ -51,20 +50,6 @@ func GoogleCallback(text string) bool {
 }
 func googleCallbackURL(u *url.URL) bool {
 	return (u.Scheme == "https" || u.Scheme == "http") && strings.EqualFold(u.Path, "/oauth/google/callback")
-}
-
-// GoogleCommand returns only exact native controls, never a model instruction.
-func GoogleCommand(text string) string {
-	text = strings.TrimSpace(text)
-	if strings.HasPrefix(text, "!pi ") {
-		text = strings.TrimSpace(strings.TrimPrefix(text, "!pi "))
-	}
-	text = strings.TrimPrefix(text, "/")
-	switch text {
-	case "google login", "google status", "google logout":
-		return text
-	}
-	return ""
 }
 
 // RedactGoogleCallbacks adds only Google's fixed callback path to consumers

@@ -79,27 +79,17 @@ func TestTelegramThroughRouter(t *testing.T) {
 		upd(2, msg(102, -1002, "group", 43, "@heimdall_test_bot hello from a colleague")),
 		upd(3, msg(103, -1002, "group", 43, "not for the bot")),
 	)
-	eventually(t, "two replies and the owner's new-caller notice", func() bool { return len(api.sentBodies()) == 3 })
-	byChat := map[float64]map[string]any{}
-	var notice map[string]any
-	for _, b := range api.sentBodies() {
-		if text, _ := b["text"].(string); strings.HasPrefix(text, "ℹ New caller") {
-			notice = b
-			continue
-		}
-		byChat[b["chat_id"].(float64)] = b
+	eventually(t, "reply to owner", func() bool { return len(api.sentBodies()) == 1 })
+	dm := api.sentBodies()[0]
+	if dm["chat_id"] != float64(42) {
+		t.Fatal("reply sent outside owner chat", dm)
 	}
-	if text, _ := notice["text"].(string); notice["chat_id"] != float64(42) || !strings.Contains(text, `"Ann Lee" (telegram:43)`) || strings.Contains(text, "colleague") {
-		t.Fatalf("new-caller notice %v", notice)
-	}
-	dm, group := byChat[42], byChat[-1002]
 	for name, tc := range map[string]struct {
 		b     map[string]any
 		reply float64
 		parts []string
 	}{
 		"private": {dm, 101, []string{"omp#1", "role owner", "verified telegram:42", `last="hello from the owner"`, "PI_EXTERNAL_CHAT_ID=tg_chat_42 PI_EXTERNAL_DEFAULT_DELIVERY={\\\"chatId\\\":42,\\\"platform\\\":\\\"telegram\\\",\\\"sessionKey\\\":\\\"tg_chat_42\\\"} PI_EXTERNAL_MCP_PRIVATE=1 PI_EXTERNAL_PLATFORM=telegram PI_EXTERNAL_USER_ID=tg_user_42 PI_RESTRICTED_EXTERNAL_USER=0 PI_TRANSPORT_CHILD=1", "mem= "}},
-		"group":   {group, 102, []string{"omp#1", "role employee", "verified telegram:43", `last="hello from a colleague"`, "PI_EXTERNAL_CHAT_ID=tg_chat_-1002 PI_EXTERNAL_DEFAULT_DELIVERY={\\\"chatId\\\":-1002,\\\"platform\\\":\\\"telegram\\\",\\\"sessionKey\\\":\\\"tg_chat_-1002\\\"} PI_EXTERNAL_MCP_PRIVATE=0 PI_EXTERNAL_PLATFORM=telegram PI_EXTERNAL_USER_ID=tg_user_43 PI_RESTRICTED_EXTERNAL_USER=1 PI_TRANSPORT_CHILD=1", "mem=1 "}},
 	} {
 		if tc.b == nil {
 			t.Fatalf("%s: no reply in %v", name, api.sentBodies())
@@ -117,11 +107,10 @@ func TestTelegramThroughRouter(t *testing.T) {
 			t.Errorf("%s reply parameters %v", name, tc.b["reply_parameters"])
 		}
 	}
-	// The unaddressed group message was acknowledged and kept as context
-	// only: never run, never logged.
+	// Both employee updates are acknowledged without starting a turn.
 	eventually(t, "offset past every update", func() bool { return api.lastOffset() == 4 })
 	time.Sleep(200 * time.Millisecond)
-	if n := len(api.sentBodies()); n != 3 {
+	if n := len(api.sentBodies()); n != 1 {
 		t.Fatalf("%d replies", n)
 	}
 	if strings.Contains(logs.String(), "hello") {

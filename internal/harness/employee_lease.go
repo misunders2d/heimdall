@@ -12,12 +12,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/misunders2d/heimdall/internal/mcpoauth"
 
 	"github.com/misunders2d/heimdall/internal/core"
 	_ "modernc.org/sqlite" // OMP keeps logins in its agent.db
@@ -25,7 +22,7 @@ import (
 
 // MEL-846: Claude, Codex and OMP employee turns get the same shape of access
 // as employee Pi: an access-only lease of the owner's model login (never a
-// refresh token) and the caller's own access-only business MCP tokens, in a
+// refresh token) and the turn's signed Mellanni bearer, in a
 // disposable 0700 directory removed when the native process exits. The model
 // can read nothing there: readers are confined to /opt/assistant and the turn.
 
@@ -34,28 +31,6 @@ var ownerHome = "/root"
 
 // employeeLeaseLimit is the model lease and employee process limit.
 const employeeLeaseLimit = 25 * time.Minute
-
-// employeeMCPAccess resolves the caller's approved servers and fetches their
-// access-only tokens from the root broker. Unconnected servers are left out;
-// the model then has no such tools and guides the caller to `mcp login`.
-func employeeMCPAccess(ctx context.Context, spec Spec) []employeeServer {
-	approved := EmployeeMCPServers(spec.Caller)
-	if spec.MCP == nil || len(approved) == 0 {
-		return nil
-	}
-	c := spec.Caller
-	got, failed := spec.MCP.Snapshot(ctx, mcpoauth.Caller{Principal: c.Principal, Actor: c.OAuthActor, Installation: c.OAuthInstallation}, approved)
-	var out []employeeServer
-	for _, name := range approved {
-		if err := failed[name]; err != nil && spec.Log != nil {
-			spec.Log("employee MCP " + name + " unavailable: " + err.Error())
-		}
-		if a, ok := got[name]; ok {
-			out = append(out, employeeServer{Name: name, URL: mcpoauth.Servers[name], Token: a.Token})
-		}
-	}
-	return out
-}
 
 // newEmployeeLease makes the disposable directory, root-created then handed
 // to the employee uid without following a planted symlink.
@@ -94,7 +69,7 @@ func linkEmployee(target, link string, l Launch) error {
 // leases; production never changes it.
 var prepareEmployeeTurn = func(ctx context.Context, spec Spec, env []string, servers []employeeServer) ([]string, []string, string, func(), error) {
 	if spec.Harness == "pi" {
-		env, cleanup, err := prepareEmployeePi(ctx, spec, env)
+		env, cleanup, err := prepareEmployeePi(ctx, spec, env, servers)
 		return env, nil, "", cleanup, err
 	}
 	return prepareEmployeeLease(ctx, spec, env, servers)
@@ -123,9 +98,6 @@ func prepareEmployeeLease(ctx context.Context, spec Spec, env []string, servers 
 		env, err = claudeLease(dir, l, spec.Session, env, servers, time.Now())
 	case "codex":
 		env, err = codexLease(dir, l, env, servers, time.Now())
-		if err == nil {
-			args, err = codexLeaseCatalog(ctx, dir, l, env)
-		}
 	case "omp":
 		env, args, err = ompLease(ctx, dir, l, env, servers, time.Now())
 	default:
@@ -267,53 +239,6 @@ func codexLease(dir string, l Launch, env []string, servers []employeeServer, no
 	}
 	return env, nil
 }
-
-// codexLeaseCatalog pins employee Codex to its release's bundled model
-// catalog with every model's apply_patch_tool_type and multi_agent_version
-// removed, and returns the argument that loads it. Codex registers its apply_patch (file write) tool
-// from that model field alone (core/src/tools/spec_plan.rs, rust-v0.172.0);
-// no feature or config key removes it. The read-only sandbox already refuses
-// its writes; this keeps the tool out of the employee's inventory. A full
-// catalog also replaces the remote refresh, so it cannot come back. The
-// release itself prints the catalog, as the employee, without auth or network.
-func codexLeaseCatalog(ctx context.Context, dir string, l Launch, env []string) ([]string, error) {
-	fail := errors.New("employee Codex: model catalog unavailable")
-	runCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(runCtx, l.Path, "debug", "models", "--bundled")
-	cmd.Dir, cmd.Env = l.Dir, env
-	setProcAttr(cmd, l.Cred)
-	raw, err := cmd.Output()
-	if err != nil {
-		return nil, fail
-	}
-	var catalog map[string]any
-	if json.Unmarshal(raw, &catalog) != nil {
-		return nil, fail
-	}
-	models, _ := catalog["models"].([]any)
-	if len(models) == 0 {
-		return nil, fail
-	}
-	for _, m := range models {
-		model, ok := m.(map[string]any)
-		if !ok {
-			return nil, fail
-		}
-		model["apply_patch_tool_type"] = nil
-		// Multi-agent v2 also comes from the catalog (its collaboration
-		// tools spawn sub-agents); `--disable multi_agent` covers only v1.
-		model["multi_agent_version"] = nil
-	}
-	if err = writeEmployeeJSON(dir, "model-catalog.json", catalog, l); err != nil {
-		return nil, err
-	}
-	return []string{"-c", "model_catalog_json=" + strconv.Quote(filepath.Join(dir, "model-catalog.json"))}, nil
-}
-
-// ompLease seeds a disposable OMP agent directory. OMP creates its own
-// agent.db schema (as the employee uid); Heimdall then adds the one
-// access-only openai-codex login, the same lease employee Pi gets.
 
 // employeeLeaseParents hold every employee lease (access-only logins and MCP
 // tokens), relative to the employee home.

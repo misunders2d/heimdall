@@ -22,14 +22,14 @@ func lastInput(t *testing.T, e *env) string {
 	return in[len(in)-1].Text
 }
 
-// employeeSetup is setup with one whitelisted employee (telegram:7), who
+// employeeSetup is setup with one whitelisted Slack employee, who
 // may use every installed engine. Owners are not admitted there.
 func employeeSetup(t *testing.T, order []string, installed ...string) (*env, core.Principal) {
 	t.Helper()
 	e := setup(t, core.ModeCorporate, order, installed...)
 	e.stop()
 	dir := t.TempDir()
-	for name, data := range map[string]string{"whitelist.json": `{"users":["7"]}`, "blacklist.json": `{}`, "admins.json": `{}`, "identities.json": `{}`, "capabilities.json": `{}`} {
+	for name, data := range map[string]string{"whitelist.json": `{"users":["worker@example.test"]}`, "blacklist.json": `{}`, "admins.json": `{}`, "identities.json": `{}`, "capabilities.json": `{}`} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -37,7 +37,9 @@ func employeeSetup(t *testing.T, order []string, installed ...string) (*env, cor
 	e.opt.Access = core.Access{Dir: dir, Mode: core.ModeCorporate}
 	e.opt.EmployeeHarnesses = installed
 	e.start()
-	return e, core.Principal{Platform: "telegram", ID: "7"}
+	p := core.SlackPrincipal("worker@example.test", "TFIXTURE", "worker")
+	p.SlackUserID = "UWORKER"
+	return e, p
 }
 
 // An owner's run that Claude's safety check blocked continues, silently, as
@@ -206,18 +208,11 @@ func TestClaudeRefusalPinnedDoesNotSwitch(t *testing.T) {
 
 // An employee falls back only to an engine enabled for employees.
 func TestClaudeRefusalEmployeeFallbackOnlyToAllowedEngines(t *testing.T) {
-	e := setup(t, core.ModeCorporate, []string{"claude", "omp", "codex"}, "claude", "omp", "codex")
+	e, emp := employeeSetup(t, []string{"claude", "omp", "codex"}, "claude", "omp", "codex")
 	e.stop()
-	dir := t.TempDir()
-	for name, data := range map[string]string{"whitelist.json": `{"users":["7"]}`, "blacklist.json": `{}`, "admins.json": `{}`, "identities.json": `{}`, "capabilities.json": `{}`} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	e.opt.Access = core.Access{Dir: dir, Mode: core.ModeCorporate}
 	e.opt.EmployeeHarnesses = []string{"claude", "codex"}
 	e.start()
-	e.sendAs(core.Principal{Platform: "telegram", ID: "7"}, "-101", "work DENIAL_SYSTEM")
+	e.sendAs(emp, "-101", "work DENIAL_SYSTEM")
 	if out := e.reply(); out.Text != "Claude was blocked; finishing with codex. — heimdall" {
 		t.Fatalf("notice %q", out.Text)
 	}

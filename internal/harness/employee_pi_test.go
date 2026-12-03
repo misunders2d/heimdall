@@ -2,7 +2,6 @@ package harness
 
 import (
 	"encoding/json"
-	"github.com/misunders2d/heimdall/internal/core"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,36 +39,14 @@ func TestEmployeeAccessOnlySnapshot(t *testing.T) {
 	}
 }
 
-func TestEmployeeBusinessMCPScope(t *testing.T) {
-	for _, platform := range []string{"telegram", "slack"} {
-		home := t.TempDir()
-		for _, linear := range []bool{false, true} {
-			c := Caller{Role: core.RoleEmployee, Principal: core.Principal{Platform: platform, ID: "42", Email: "fixture@example.com"}, OAuthActor: "sl_user_U1", OAuthInstallation: "sl_user_B1", SlackRead: true}
-			if linear {
-				c.Capabilities = []string{"mcp.linear"}
-			}
-			servers := EmployeeMCPServers(c)
-			if len(servers) != 1+map[bool]int{true: 1}[linear] || servers[0] != "mellanni" {
-				t.Fatal(servers)
-			}
-			env, err := piMCPEnv(Launch{Home: home}, c, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			path := envValue(env, "MCP_OAUTH_DIR")
-			if path == mcpDenyPath || !strings.HasPrefix(path, home+"/") {
-				t.Fatal("caller scope missing")
-			}
-			c.Principal.ID = "43"
-			c.OAuthActor = "sl_user_U2"
-			other, _ := piMCPEnv(Launch{Home: home}, c, nil)
-			if path == envValue(other, "MCP_OAUTH_DIR") {
-				t.Fatal("callers share OAuth store")
-			}
-		}
+func TestEmployeePiMCPConfig(t *testing.T) {
+	raw, err := json.Marshal(employeePiMCP(engineServers))
+	if err != nil {
+		t.Fatal(err)
 	}
-	c := Caller{Role: core.RoleEmployee, Principal: core.Principal{Platform: "slack", Email: "fixture@example.com"}}
-	if len(EmployeeMCPServers(c)) != 0 {
-		t.Fatal("Slack without verified actor/installation admitted")
+	if !strings.Contains(string(raw), `"Authorization":"Bearer CALLER_ACCESS_M"`) ||
+		!strings.Contains(string(raw), mellanniMCPURL) ||
+		strings.Contains(string(raw), "oauth") {
+		t.Fatal("invalid native Pi config")
 	}
 }
