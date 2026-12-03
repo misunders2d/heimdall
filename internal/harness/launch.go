@@ -105,11 +105,9 @@ func checkEmployee(name string, emp, owner account) error {
 // binary on that account's PATH.
 //
 // Owner turns on Heimdall's own uid get Heimdall's environment, home
-// included, minus its own HEIMDALL_* variables. Every other turn, and every
-// employee turn even on Heimdall's own uid, gets an environment rebuilt from
-// its account, so nothing of Heimdall's user (home, logins, secrets) reaches
-// it; switching to another uid needs Heimdall to be root. Otherwise the turn
-// is refused: it never runs as a different user than its role's.
+// included, minus its own HEIMDALL_* variables. Other turns get an
+// environment rebuilt from that account. Employee turns require a root-side
+// model lease and switch to the separate employee UID.
 func (a Accounts) Prepare(role core.Role, memory bool, bin string) (Launch, error) {
 	r, acct, err := a.account(role)
 	if err != nil {
@@ -135,6 +133,9 @@ func (a Accounts) Prepare(role core.Role, memory bool, bin string) (Launch, erro
 		getuid = os.Getuid
 	}
 	self := getuid()
+	if role == core.RoleEmployee && self != 0 {
+		return Launch{}, accountErr("employee turns require root Heimdall to provide the access-only model lease")
+	}
 	u := acct.u
 	l := Launch{Home: u.HomeDir}
 	switch {

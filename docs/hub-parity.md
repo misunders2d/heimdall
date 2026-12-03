@@ -334,7 +334,7 @@ for a candidate launch come from the same `Decide` result. Separate transport,
 ingress and launch checks remain deliberate live-revocation boundaries; the
 five-file snapshot is not an atomic filesystem transaction.
 
-Codex employee shell permissions are read-only, including the turn's `out/`:
+Codex disables the employee shell and applies read-only permissions to the turn, including its `out/`:
 employees cannot create outbound files through this profile. This is deliberate
 until output writes get independent confinement validation. Employee enablement
 remains an explicit deployment gate; no real-account confinement claim follows

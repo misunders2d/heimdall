@@ -1,32 +1,11 @@
-> Employee engines (MEL-846): after **every** harness upgrade (npm Pi, Claude,
-> Codex, OMP), as root rerun `deploy/contabo/employee-layout.sh install`: it
-> re-applies `a+rX` to the node binary and Pi package, refreshes the copied
-> Claude ELF binary and its `<engine>-*` ELF helpers, mirrors the whole Codex
-> standalone release (`bin/`, `codex-path/`, `codex-resources/`,
-> `codex-package.json`) under `/opt/assistant/runtime/`, links `bin/omp`
-> to the managed `runtime/omp/omp` (OMP is never copied) and checks them as
-> the employee account. Then `deploy/contabo/employee-probe.sh <engine>` before
-> listing an engine in `employee_harnesses` ([docs](../../docs/employee-engines.md)).
-> `/root` must be mode 700: at 711 the employee account can open known paths
-> such as `/root/.claude/projects` and `/root/.codex/sessions` (owner
-> transcripts). The install refuses, before any mount, while `/root` or an
-> owner native home (`.claude`, `.codex`, `.pi`, `.omp`) is reachable by
-> `heimdall-employee`; it never changes `/root` itself. It also makes
-> `~/.omp` employee-owned 0700 (OMP writes natives, cache and logs there).
-
-> Employee Pi update: see [employee-pi.md](../../docs/employee-pi.md). Caller-owned Mellanni/Linear
-> OAuth is the supported employee route; the older signed-token prerequisite
-> below is superseded for that route. Enable only Pi after its native probes.
-> Employees never sign into harnesses; business MCP uses their own sign-in.
-
 # Contabo staged install — root, no start
 
-Employee turns run on Sergey's existing harness installs and logins. Employees
-never log in anywhere; there is no second login. Restriction and isolation are
-implementation work, not a user setup task. Employee identity reaches tools via
-Heimdall's verified platform identity and the Mellanni signed per-turn caller
-token (MEL-724, not built yet). Keep `employee_harnesses: []` until native
-isolation, skill reading, credential denial and caller-bound tools are validated.
+Employees use Slack without signing in. Configure the same
+`HEIMDALL_CALLER_TOKEN_KEY` in Heimdall and Mellanni MCP. After every engine
+upgrade, run `deploy/contabo/employee-layout.sh install` as root. Keep
+`/root` and the owner native homes inaccessible to the employee account.
+Validate each engine before adding it to `employee_harnesses`.
+See [employee engines](../../docs/employee-engines.md).
 
 Run these steps yourself on the production hub. Since cutover Heimdall serves
 production there; this section records the first staged install. For later

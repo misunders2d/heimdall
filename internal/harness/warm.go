@@ -22,6 +22,8 @@ import (
 	"github.com/misunders2d/heimdall/internal/core"
 )
 
+const defaultRunTimeout = 20 * time.Minute
+
 // WarmConfig bounds retained processes and each individual native run. Zero
 // values select defaults. A pool belongs to one immutable router config.
 type WarmConfig struct {
@@ -42,7 +44,7 @@ func (c WarmConfig) defaults() WarmConfig {
 		c.MaxWarm = 8
 	}
 	if c.RunTimeoutSeconds == 0 {
-		c.RunTimeoutSeconds = 1200
+		c.RunTimeoutSeconds = int(defaultRunTimeout / time.Second)
 	}
 	return c
 }
@@ -338,6 +340,9 @@ func launchFingerprint(s Spec) [32]byte {
 	return sha256.Sum256(b)
 }
 func (p *Pool) Start(ctx context.Context, s Spec) (*Run, error) {
+	if employeeLeased(s) {
+		s.Timeout = min(p.runLimit(s.Timeout), employeeLeaseLimit)
+	}
 	if s.StartContext == nil {
 		s.StartContext = ctx
 	}

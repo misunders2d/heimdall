@@ -22,6 +22,12 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if len(os.Args) == 3 && os.Args[1] == "hook" && os.Args[2] == "employee-read" {
+		if harness.EmployeeReadMCP(os.Stdin, os.Stdout) != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	fakeharness.Main()
 	os.Exit(m.Run())
 }
@@ -702,23 +708,19 @@ func TestEmployeeGroupLookupFailureIsLogged(t *testing.T) {
 func TestEmployeeEnvironmentRebuiltByRole(t *testing.T) {
 	t.Setenv("HEIMDALL_UNRELATED", "x")
 	t.Setenv("OWNER_SECRET", "x")
-	// Heimdall runs as the employee's uid and the owner is root: the employee
-	// turn still gets an environment rebuilt from its own account.
-	a, homes := stubAccounts(t, 1001, map[string]int{"boss": 0, "emp": 1001})
-	l, err := a.Prepare(core.RoleEmployee, true, "sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if l.Cred != nil || l.Home != homes["emp"] || !slices.Contains(l.Env, "HOME="+homes["emp"]) || slices.ContainsFunc(l.Env, func(kv string) bool { return strings.HasPrefix(kv, "OWNER_SECRET=") }) {
-		t.Fatalf("employee launch on Heimdall's uid: cred %v home %q env %q", l.Cred, l.Home, l.Env)
+	// The employee cannot sign in and needs a model lease even if Heimdall
+	// itself runs as the employee account.
+	a, _ := stubAccounts(t, 1001, map[string]int{"boss": 0, "emp": 1001})
+	if _, err := a.Prepare(core.RoleEmployee, true, "sh"); err == nil || !strings.Contains(err.Error(), "model lease") {
+		t.Fatal("employee turn ran without a model lease", err)
 	}
 	if _, err := a.Prepare(core.RoleOwner, true, "sh"); err == nil || !strings.Contains(err.Error(), "not root") {
 		t.Fatalf("owner turn as root from a non-root Heimdall: %v", err)
 	}
 	// As root: the employee switches uid with a rebuilt environment, the
 	// owner (root) keeps Heimdall's.
-	a, homes = stubAccounts(t, 0, map[string]int{"boss": 0, "emp": 1001})
-	l, err = a.Prepare(core.RoleEmployee, true, "sh")
+	a, homes := stubAccounts(t, 0, map[string]int{"boss": 0, "emp": 1001})
+	l, err := a.Prepare(core.RoleEmployee, true, "sh")
 	if err != nil {
 		t.Fatal(err)
 	}

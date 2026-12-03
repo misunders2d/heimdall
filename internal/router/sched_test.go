@@ -264,8 +264,9 @@ func TestJobNoteInPiFirstMessage(t *testing.T) {
 func TestEmployeeJobNoteEveryTurn(t *testing.T) {
 	e := schedEnv(t, []string{"claude"}, "claude")
 	e.stop()
+	e.platform, e.sched.Interfaces = "slack", []string{"slack"}
 	dir := t.TempDir()
-	for name, data := range map[string]string{"whitelist.json": `{"users":["7"]}`, "blacklist.json": `{}`, "admins.json": `{}`, "identities.json": `{}`, "capabilities.json": `{}`} {
+	for name, data := range map[string]string{"whitelist.json": `{"users":["worker@example.test"]}`, "blacklist.json": `{}`, "admins.json": `{}`, "identities.json": `{}`, "capabilities.json": `{}`} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -273,7 +274,7 @@ func TestEmployeeJobNoteEveryTurn(t *testing.T) {
 	e.opt.Access = core.Access{Dir: dir, Mode: core.ModeCorporate}
 	e.opt.EmployeeHarnesses = []string{"claude"}
 	e.start()
-	emp, conv := core.Principal{Platform: "telegram", ID: "7"}, core.ConvKey{Interface: "telegram", Chat: "7"}
+	emp, conv := core.SlackPrincipal("worker@example.test", "TFIXTURE", ""), core.ConvKey{Interface: "slack", Chat: "D7"}
 	for _, text := range []string{"hello", "again"} {
 		e.sendIn(emp, conv, text)
 		e.reply()
@@ -622,5 +623,43 @@ func TestScheduledWakeUsesCurrentSourceConversationHarness(t *testing.T) {
 				t.Fatal(got)
 			}
 		})
+	}
+}
+
+// Scheduled employee identity comes from its stored and reverified Slack
+// creator. The trigger sender and the destination are separate identities.
+func TestScheduledEmployeeUsesReverifiedSlackCreator(t *testing.T) {
+	e := schedEnv(t, []string{"omp"}, "omp")
+	e.stop()
+	stopOnce.Delete(e.st)
+	e.platform, e.sched.Interfaces = "slack", []string{"slack"}
+	target := core.ConvKey{Interface: "slack", Chat: "C1234", Thread: "1234.0001"}
+	creator := core.SlackPrincipal("synthetic-employee@mellanni.com", "T1234", "")
+	creator.SlackUserID = "U1234"
+	var verifications atomic.Int32
+	e.reverify = func(_ context.Context, p core.Principal) (scheduler.Verified, bool, error) {
+		if p.Key() != creator.Key() || p.SlackUserID != creator.SlackUserID {
+			t.Errorf("scheduler verified a different principal: %+v", p)
+		}
+		verifications.Add(1)
+		return scheduler.Verified{Principal: creator, OAuthActor: "sl_user_U1234", OAuthInstallation: "sl_user_B1234"}, true, nil
+	}
+	e.start()
+	send := func(p core.Principal, id, text string) core.Outbound {
+		e.f.in <- core.Inbound{Conv: target, MsgID: id, From: p, Origin: core.OriginLive, Text: text}
+		return e.reply()
+	}
+	send(creator, "create-employee", `!job add {"name":"synthetic employee job","schedule":{"every":"1h"},"prompt":"synthetic scheduled caller check"}`)
+	jobs, err := e.st.Jobs(store.JobFilter{})
+	if err != nil || len(jobs) != 1 || jobs[0].Creator.Key() != creator.Key() {
+		t.Fatalf("employee job not stored: %+v, %v", jobs, err)
+	}
+	owner := core.SlackPrincipal("boss@example.com", "T1234", "")
+	owner.SlackUserID = "UOWNER"
+	want(t, send(owner, "run-employee", "!job run "+jobs[0].ID), "Check queued")
+	out := e.reply()
+	want(t, out, "PI_EXTERNAL_USER_ID=synthetic-employee@mellanni.com", "synthetic scheduled caller check")
+	if out.Conv != target || verifications.Load() < 2 {
+		t.Fatalf("wrong route or missing live re-verification: %+v, calls=%d", out.Conv, verifications.Load())
 	}
 }

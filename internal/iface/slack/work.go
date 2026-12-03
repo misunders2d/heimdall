@@ -195,7 +195,7 @@ func (s *Slack) watchPost(m eventMessage, commandText, mode string, addressedToB
 	}
 	return (mode == core.SlackWatchAnswer || mode == core.SlackWatchWork && m.ChannelType != "im") &&
 		commandText != "" && !router.IsCommand(commandText) &&
-		!mcpCommand.MatchString(commandText) && core.GoogleCommand(commandText) == ""
+		!mcpCommand.MatchString(commandText)
 }
 
 // CheckSlackOwnerReply reads the thread live so replies received during a

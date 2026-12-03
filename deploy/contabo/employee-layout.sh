@@ -13,7 +13,7 @@ if [[ -z $node_root ]]; then
 fi
 root=/opt/assistant
 emp_home=/var/lib/heimdall-employee
-mounts=(AGENTS.md skills pi/extensions pi/extensions/.secrets pi/extensions/.shared/helium10-policy.ts pi/scripts/native-mcp-compat.mjs runtime/node runtime/pi)
+mounts=(AGENTS.md skills pi/extensions pi/extensions/.secrets pi/extensions/.shared/helium10-policy.ts runtime/node runtime/pi)
 if [[ $mode == undo ]]; then
   for ((i=${#mounts[@]}-1;i>=0;i--)); do
     target=$root/${mounts[i]}
@@ -21,7 +21,7 @@ if [[ $mode == undo ]]; then
     mountpoint -q "$target" && umount "$target"
     rm -f "/etc/systemd/system/local-fs.target.wants/$unit" "/etc/systemd/system/$unit"
   done
-  # Preserve employee OAuth/transcripts and shared files for audit/rollback.
+  # Preserve transcripts and shared files for rollback.
   echo 'Unmounted employee dependencies; files and employee state preserved.'
   exit
 fi
@@ -40,7 +40,7 @@ for path in /root /root/.claude /root/.codex /root/.pi /root/.omp; do
   exit 1
  fi
 done
-install -d -m 0755 "$root" "$root/pi" "$root/pi/scripts" "$root/runtime" "$root/heimdall" "$root/bin"
+install -d -m 0755 "$root" "$root/pi" "$root/runtime" "$root/heimdall" "$root/bin"
 # MEL-846: an npm upgrade can leave the Pi package 0700 ("Cannot find module
 # 'jiti'" in every employee turn). Only the node binary and the Pi package get
 # a+rX; the pack, its .secrets and the 0600 guard source are never chmodded.
@@ -87,12 +87,11 @@ bind_ro "$root/heimdall/empty" pi/extensions/.secrets
 # Public guard code only; keep live 0600 source permissions unchanged.
 install -m 0644 "$pack/extensions/.shared/helium10-policy.ts" "$root/heimdall/helium10-policy.ts"
 bind_ro "$root/heimdall/helium10-policy.ts" pi/extensions/.shared/helium10-policy.ts
-bind_ro "$pack/scripts/native-mcp-compat.mjs" pi/scripts/native-mcp-compat.mjs
 bind_ro "$node_root/bin/node" runtime/node
 bind_ro "$node_root/lib/node_modules/@earendil-works/pi-coding-agent" runtime/pi
 # One guard dependency is mode 0600 in the live pack. Expose only that reviewed
 # source file; do not chmod the live checkout or expose the .secrets subtree.
-install -m 0644 "$repo/deploy/employee/employee-guard.ts" "$repo/deploy/employee/pi-employee-cli.mjs" "$repo/deploy/employee/google-runtime.mjs" "$repo/deploy/employee/google-tools.mjs" "$repo/deploy/employee/google-workspace.py" "$root/heimdall/"
+install -m 0644 "$repo/deploy/employee/employee-guard.ts" "$repo/deploy/employee/pi-employee-cli.mjs" "$root/heimdall/"
 install -m 0755 "$repo/deploy/employee/pi" "$root/bin/pi"
 # Claude and Codex are ELF binaries: copy them (root 0755) instead of binding
 # owner homes. Codex lives under /root/.codex, an owner auth directory that is
@@ -102,41 +101,6 @@ install -m 0755 "$repo/deploy/employee/pi" "$root/bin/pi"
 # (Claude's versions directory holds only version-named files). Managed
 # <engine>-* helpers no longer shipped upstream are removed. Rerun after every
 # harness upgrade.
-#
-# A standalone release (Codex 0.172+: <release>/bin/<engine> beside
-# <release>/<engine>-package.json, with codex-path/rg and
-# codex-resources/{bwrap,voice/}) is mirrored whole instead (copy_release):
-# Codex finds its bundled bwrap and rg through that package layout. The copy is
-# staged, made root-owned and not group/world-writable, then swapped in; a
-# flattened runtime/<engine> from an earlier install is replaced, stale flat
-# helpers included. Symlinks leaving the release and special files refuse.
-copy_release() {
- local name=$1 src=$2 pkg=$3 dir stage old link
- dir=$root/runtime/$name
- [[ $pkg/bin/$name -ef $src && ! -L $pkg ]] || { echo "refuse $name: $src is not $pkg/bin/$name" >&2; exit 1; }
- [[ ! -e $dir || ! $pkg -ef $dir ]] || { echo "refuse $name: $pkg is already $dir" >&2; exit 1; }
- if [[ -n $(find "$pkg" ! -type f ! -type d ! -type l -print -quit) ]]; then
-  echo "refuse $name: $pkg holds special files" >&2; exit 1
- fi
- while IFS= read -r -d '' link; do
-  [[ $(readlink -f "$link") == "$pkg"/* ]] || { echo "refuse $name: symlink $link leaves $pkg" >&2; exit 1; }
- done < <(find "$pkg" -type l -print0)
- install -d -m 0755 "$root/runtime"
- rm -rf -- "$root/runtime/.$name."*  # staging an interrupted run left
- stage=$(mktemp -d "$root/runtime/.$name.XXXXXX")
- cp -a --no-preserve=ownership "$pkg/." "$stage/"
- if [[ -L $stage/$name || ! -e $stage/$name ]]; then ln -sfn "bin/$name" "$stage/$name"; fi
- [[ $stage/$name -ef $stage/bin/$name ]] || { rm -rf -- "$stage"; echo "refuse $name: $pkg/$name is not bin/$name" >&2; exit 1; }
- chown -R -h root:root "$stage"
- chmod -R go-w,a+rX "$stage"
- if [[ -e $dir || -L $dir ]]; then
-  old=$stage.old
-  mv -T -- "$dir" "$old"
- fi
- mv -T -- "$stage" "$dir"
- [[ -z ${old:-} ]] || rm -rf -- "$old"
- ln -sfn "../runtime/$name/$name" "$root/bin/$name"
-}
 copy_engine() {
  local name=$1 src srcdir dir target helper keep=' '
  local -a helpers=()
@@ -148,10 +112,6 @@ copy_engine() {
  head -c4 "$src" | cmp -s - <(printf '\177ELF') || { echo "refuse $name: $src is not an ELF executable" >&2; exit 1; }
  [[ ! -e $target || ! $src -ef $target ]] || { echo "refuse $name: $src is already $target" >&2; exit 1; }
  srcdir=${src%/*}
- if [[ ${srcdir##*/} == bin && -f ${srcdir%/*}/$name-package.json ]]; then
-  copy_release "$name" "$src" "${srcdir%/*}"
-  return 0
- fi
  # A flattened copy only: a mirrored release here is replaced by files.
  [[ ! -d $dir/bin ]] || rm -rf -- "$dir"
  for helper in "$srcdir/$name"-*; do
@@ -206,12 +166,9 @@ for name in claude codex omp; do
  [[ -e $root/bin/$name ]] || continue
  runuser -u heimdall-employee -- test -x "$root/bin/$name" || { echo "employee cannot run $root/bin/$name" >&2; exit 1; }
 done
-for path in "$root"/runtime/claude/claude-* "$root"/runtime/codex/codex-* "$root"/runtime/codex/bin/* "$root"/runtime/codex/codex-path/* "$root"/runtime/codex/codex-resources/bwrap; do
+for path in "$root"/runtime/claude/claude-* "$root"/runtime/codex/codex-*; do
  [[ -f $path && -x $path ]] || continue
  runuser -u heimdall-employee -- test -x "$path" || { echo "employee cannot run $path" >&2; exit 1; }
 done
-if [[ -f $root/runtime/codex/codex-package.json ]]; then
- runuser -u heimdall-employee -- test -r "$root/runtime/codex/codex-package.json" || { echo "employee cannot read $root/runtime/codex/codex-package.json" >&2; exit 1; }
-fi
 runuser -u heimdall-employee -- test -w "$emp_home/.omp" || { echo "employee cannot write $emp_home/.omp" >&2; exit 1; }
 echo 'Employee layout installed. No services reloaded/started. Mount units take effect on reboot.'

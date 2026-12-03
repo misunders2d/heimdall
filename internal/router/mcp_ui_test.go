@@ -64,7 +64,11 @@ func TestT3SignInPrivateOwner(t *testing.T) {
 						if eligible && in.Text != "!pi /mcp login t3" {
 							t.Fatal("t3 login not routed natively", in.Text)
 						}
-						if !eligible && in.InterfaceReply != mcpNotice {
+						notice := mcpNotice
+						if role == core.RoleEmployee {
+							notice = employeeMCPNotice
+						}
+						if !eligible && in.InterfaceReply != notice {
 							t.Fatal("missing refusal notice", in)
 						}
 					}
@@ -89,7 +93,7 @@ func TestMCPExplicitPiEligibility(t *testing.T) {
 		role    core.Role
 		enabled bool
 		notice  string
-	}{{core.RoleEmployee, true, mcpNotice}, {core.RoleOwner, false, "Owner Slack is disabled."}} {
+	}{{core.RoleEmployee, true, employeeMCPNotice}, {core.RoleOwner, false, "Owner Slack is disabled."}} {
 		r := New(Options{OwnerSlack: &harness.OwnerSlack{Enabled: tc.enabled}}, nil)
 		in := core.Inbound{Text: "!pi /mcp login slack", Private: true, Origin: core.OriginLive, Conv: core.ConvKey{Interface: "telegram"}}
 		r.mcpControl(context.Background(), &in, tc.role)
@@ -188,38 +192,17 @@ func TestMCPTurnRoleAndSurfaceGate(t *testing.T) {
 	}
 }
 
-func TestEmployeeMCPLoginScope(t *testing.T) {
-	dir := t.TempDir()
-	for name, value := range map[string]string{"whitelist.json": `{"users":["tg_user_77","fixture@example.com"]}`, "blacklist.json": `{}`, "admins.json": `{}`, "identities.json": `{}`, "capabilities.json": `{"tg_user_77":["mcp.linear"],"fixture@example.com":["mcp.linear"]}`} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0600); err != nil {
-			t.Fatal(err)
+func TestEmployeeMCPLoginDoesNotReachHarness(t *testing.T) {
+	r := New(Options{EmployeeHarnesses: []string{"pi"}}, nil)
+	for _, command := range []string{"mcp login mellanni", "!pi /mcp logout mellanni", "mcp status"} {
+		in := core.Inbound{
+			From: core.SlackPrincipal("fixture@example.com", "T1", ""),
+			Conv: core.ConvKey{Interface: "slack", Chat: "DM"}, Private: true,
+			Origin: core.OriginLive, Text: command,
 		}
-	}
-	for _, platform := range []string{"telegram", "slack"} {
-		for _, private := range []bool{false, true} {
-			for _, server := range []string{"mellanni", "linear", "t3", "slack", "memento", "mellanni extra"} {
-				r := New(Options{EmployeeHarnesses: []string{"pi"}, Access: core.Access{Dir: dir}}, nil)
-				in := core.Inbound{From: core.Principal{Platform: platform, ID: "77", Email: "fixture@example.com"}, Conv: core.ConvKey{Interface: platform, Chat: "77"}, OAuthActor: "sl_user_U1", OAuthInstallation: "sl_user_B1", Origin: core.OriginLive, Private: private, Text: "mcp login " + server}
-				if platform == "slack" {
-					in.From = core.SlackPrincipal("fixture@example.com", "T1", "")
-				}
-				r.mcpControl(context.Background(), &in, core.RoleEmployee)
-				want := private && (server == "mellanni" || server == "linear")
-				if in.MCPControl != want {
-					t.Fatalf("%s private=%v server=%s got=%+v", platform, private, server, in)
-				}
-				if !want && !strings.Contains(in.InterfaceReply, "DM") {
-					t.Fatal("missing private sign-in guidance")
-				}
-			}
+		r.mcpControl(context.Background(), &in, core.RoleEmployee)
+		if in.MCPControl || in.InterfaceReply != employeeMCPNotice || strings.Contains(in.Text, command) {
+			t.Fatal("employee sign-in command reached harness", in)
 		}
-	}
-	// Mellanni is unconditional for a verified admitted employee; Linear is not.
-	os.WriteFile(filepath.Join(dir, "capabilities.json"), []byte(`{}`), 0600)
-	r := New(Options{EmployeeHarnesses: []string{"pi"}, Access: core.Access{Dir: dir}}, nil)
-	in := core.Inbound{From: core.Principal{Platform: "telegram", ID: "77"}, Conv: core.ConvKey{Interface: "telegram", Chat: "77"}, Origin: core.OriginLive, Private: true, Text: "mcp login linear"}
-	r.mcpControl(context.Background(), &in, core.RoleEmployee)
-	if in.MCPControl {
-		t.Fatal("Linear sign-in without capability")
 	}
 }

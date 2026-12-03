@@ -19,9 +19,7 @@ import (
 	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
-	"github.com/misunders2d/heimdall/internal/googleoauth"
 	"github.com/misunders2d/heimdall/internal/harness"
-	"github.com/misunders2d/heimdall/internal/mcpoauth"
 	"github.com/misunders2d/heimdall/internal/schedule"
 )
 
@@ -29,11 +27,12 @@ import (
 var DefaultOrder = []string{"codex", "claude", "pi"}
 
 type Config struct {
-	EmployeeGoogle    *googleoauth.Config `json:"employee_google,omitempty"`
-	EmployeeMCP       *mcpoauth.Config    `json:"employee_mcp,omitempty"`       // root-side Mellanni/Linear sign-in for employee turns
-	EmployeeHarnesses []string            `json:"employee_harnesses,omitempty"` // list an engine only after its hub employee probe passes
-	AccessDir         string              `json:"access_dir,omitempty"`
-	StandaloneAccess  bool                `json:"standalone_access,omitempty"` // non-hub installs only: legacy owners fallback
+	// Accept the retired keys during upgrades from strict-decoded configs.
+	EmployeeGoogle    json.RawMessage `json:"employee_google,omitempty"`
+	EmployeeMCP       json.RawMessage `json:"employee_mcp,omitempty"`
+	EmployeeHarnesses []string        `json:"employee_harnesses,omitempty"` // list an engine only after native employee validation
+	AccessDir         string          `json:"access_dir,omitempty"`
+	StandaloneAccess  bool            `json:"standalone_access,omitempty"` // non-hub installs only: legacy owners fallback
 	warnings          []string
 	Harness           harness.WarmConfig       `json:"harness,omitempty"`
 	OwnerSlack        *harness.OwnerSlack      `json:"owner_slack,omitempty"`
@@ -268,12 +267,6 @@ func parse(raw []byte, staged bool) (*Config, error) {
 }
 
 func (c *Config) fill(staged bool) error {
-	if err := c.EmployeeGoogle.Validate(); err != nil {
-		return err
-	}
-	if err := c.EmployeeMCP.Validate(); err != nil {
-		return err
-	}
 	// Every engine with an employee launch boundary may be listed; which are
 	// enabled is the owner's per-engine decision after the hub probe.
 	for _, h := range c.EmployeeHarnesses {

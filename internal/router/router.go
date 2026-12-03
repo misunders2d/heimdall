@@ -19,9 +19,7 @@ import (
 
 	"github.com/misunders2d/heimdall/internal/core"
 	"github.com/misunders2d/heimdall/internal/durable"
-	"github.com/misunders2d/heimdall/internal/googleoauth"
 	"github.com/misunders2d/heimdall/internal/harness"
-	"github.com/misunders2d/heimdall/internal/mcpoauth"
 	"github.com/misunders2d/heimdall/internal/scheduler"
 	"github.com/misunders2d/heimdall/internal/store"
 )
@@ -62,8 +60,6 @@ type Accounts interface {
 }
 
 type Options struct {
-	Google            *googleoauth.Broker
-	MCP               *mcpoauth.Broker // employee Mellanni/Linear sign-in, independent of any harness
 	EmployeeHarnesses []string
 	Harness           harness.WarmConfig
 	OwnerSlack        *harness.OwnerSlack
@@ -396,7 +392,11 @@ func (r *Router) acceptMessage(ctx context.Context, in core.Inbound) error {
 		r.release(in)
 		return nil
 	}
-	if r.googleControl(ctx, in, role) {
+	if role == core.RoleEmployee && in.From.Platform == core.PlatformTelegram {
+		r.release(in)
+		return nil
+	}
+	if core.GoogleCallback(in.Text) {
 		r.release(in)
 		return nil
 	}
@@ -2068,7 +2068,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			}
 		}
 		progress, notify = guarded(c.r, "harness progress", progress), guarded(c.r, "harness notice", notify)
-		spec := harness.Spec{SchedulerControl: t.job == nil && !batch[0].row.MCPControl && batch[0].row.Origin == core.OriginLive || t.job != nil && t.role == core.RoleOwner, StartContext: t.startCtx, LiveWorkerOnly: liveWorker, MCPNotify: notify, Google: c.r.opt.Google, MCP: c.r.opt.MCP, OwnerSlack: c.r.opt.OwnerSlack, Harness: h, Prompt: nativePrompt, Instructions: instructions, Context: turnContext, Images: images, Session: sess, Launch: launch, Caller: caller, Log: logf, Progress: progress}
+		spec := harness.Spec{SchedulerControl: t.job == nil && !batch[0].row.MCPControl && batch[0].row.Origin == core.OriginLive || t.job != nil && t.role == core.RoleOwner, StartContext: t.startCtx, LiveWorkerOnly: liveWorker, MCPNotify: notify, OwnerSlack: c.r.opt.OwnerSlack, Harness: h, Prompt: nativePrompt, Instructions: instructions, Context: turnContext, Images: images, Session: sess, Launch: launch, Caller: caller, Log: logf, Progress: progress}
 		spec.RecordClaudeTools = h == "claude" && (ownerLive(batch[0]) || t.durable)
 		if (liveOwnerChat(t, batch[0].row) || t.durable) && (h == "codex" || h == "omp" || h == "claude" || h == "pi") {
 			// The native ID is recorded, fenced by this attempt, before the

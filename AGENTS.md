@@ -110,13 +110,12 @@ the `heimdall-live` unit.
 - **Roles.**
   - *Owner (root)*: `ADMIN_USER_IDS` authority only. File admins are admitted employees.
     Config owners are only an explicit non-hub fallback.
-  - *Employee (non-root)*: admitted by Pi's existing user OR chat whitelist
+  - *Employee (non-root)*: Slack only, admitted by Pi's existing user OR chat whitelist
     after blacklist denial. Unknown callers are ignored, metadata logged only.
     Employees run under a separate UID with confined skill readers, no owner
     MCP, no Memento and no server administration. Any of OMP, Codex, Claude
-    and Pi may be listed in `employee_harnesses`, each only after its hub
-    probe (`deploy/contabo/employee-probe.sh`) passes; Codex stays off until
-    its sandbox passes.
+    and Pi may be listed in `employee_harnesses`, each only after
+    [native validation](docs/employee-native-validation.md) passes.
   - The employee OS account is checked by uid: never root's or the
     owner's, at startup and on every turn.
   - When Heimdall cannot switch to a turn's OS user (it is not root and the
@@ -125,8 +124,7 @@ the `heimdall-live` unit.
   - Employee turns use Sergey's existing harness installs/logins. Employees
     never log in; no second login. Isolation is implementation work. Never
     copy credentials or expose owner homes. Keep employee turns disabled until
-    native restrictions and caller-owned business MCP OAuth are validated.
-    MEL-724 signed caller-token delivery remains separate connector work.
+    native restrictions and signed Slack caller access to Mellanni are validated.
 - **Modes.** Both corporate and personal modes keep Memento owner-only.
   Employee turns force `MEMENTO_PROCESSING=1`, remove memory MCP and disable
   native memory hooks. ACL-safe company knowledge belongs to Mellanni.
@@ -422,10 +420,9 @@ thinking stream and live-session reply registration.
 
 - Anything the native automatic mode still escalates (an approval or input
   request) ends the turn as *needs human*. Exception: Pi native MCP sign-in
-  UI is relayed for owners and enabled Pi employees in private chats; the
-  same verified caller supplies the callback, never Heimdall. Other employee
-  engines sign in through Heimdall's root-side `employee_mcp` broker and get
-  access-only tokens per turn ([employee engines](docs/employee-engines.md)). Callback URLs/codes are ephemeral and never
+  UI is relayed for owners in private chats; the same verified caller
+  supplies the callback. Employees never sign in. Each employee turn receives
+  a signed Slack caller token for Mellanni ([employee engines](docs/employee-engines.md)). Callback URLs/codes are ephemeral and never
   persisted, logged, echoed, or included in model context. Slack callback
   controls bypass raw-event staging; ordinary events retain persist-before-ack.
 - Sessions: Pi and OMP use a per-session `--session-dir` with `--continue`
@@ -481,9 +478,8 @@ thinking stream and live-session reply registration.
 - Secrets come from the environment (Infisical in production) or owner-only
   files; never commit, log or print them. Harness environments never inherit
   Heimdall's own `HEIMDALL_*` variables (tokens, Google client); Heimdall
-  sets only non-secret ones: the turn directory, caller capabilities and,
-  for employee Pi, the access-only Google token file path and MCP scope root
-  (docs/scheduler.md §17).
+  supplies the turn directory and caller capabilities. The Mellanni caller
+  signing key stays in the service environment.
 - Never commit private deployment details (user IDs, emails, hostnames,
   server paths or specs). Example configs use placeholders. Private context
   documents stay outside the repository.

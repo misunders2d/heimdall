@@ -29,8 +29,6 @@ import (
 	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
-	"github.com/misunders2d/heimdall/internal/googleoauth"
-	"github.com/misunders2d/heimdall/internal/mcpoauth"
 )
 
 // SteerOutcome is a harness's answer to mid-turn input. Only Accepted means
@@ -142,8 +140,6 @@ type Spec struct {
 	// The callback is consumed explicitly at native acknowledgement.
 	WarmContext func(*Run, time.Time) (string, func())
 
-	Google     *googleoauth.Broker
-	MCP        *mcpoauth.Broker // employee Mellanni/Linear access-only snapshots
 	warm       bool
 	MCPNotify  func(string)
 	OwnerSlack *OwnerSlack
@@ -328,6 +324,7 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 		return nil, spec.StartContext.Err()
 	}
 	var leaseRelease func() // the employee lease until a started Run owns it
+	var employeeDeadline time.Time
 	d, ok := defs[spec.Harness]
 	if !ok {
 		return nil, fmt.Errorf("unknown harness %q", spec.Harness)
@@ -409,10 +406,12 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 			}
 		}
 		var servers []employeeServer
-		if spec.Harness != "pi" && switched {
-			// Pi keeps its native caller-scoped store; the others get the
-			// root broker's access-only snapshot of the caller's sign-in.
-			servers = employeeMCPAccess(ctx, spec)
+		if employeeLeased(spec) {
+			now := time.Now()
+			servers = employeeMCPAccess(spec, now)
+			// Leave the pool time to record the normal timeout before the hard
+			// process deadline. The bearer remains valid through both.
+			employeeDeadline = now.Add(min(employeeRunLimit(spec.Timeout)+callerTokenMargin/2, employeeLeaseLimit))
 		}
 		env = employeeEnv(env, spec.Caller, servers)
 		env = setEnv(env, "HEIMDALL_TURN_DIR", spec.Launch.Dir)
@@ -466,10 +465,9 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 	extra = contextArgs
 	env = setEnv(env, "HD_CONTEXT_DIR", contextDir)
 	runCtx, cancel := context.WithCancel(ctx)
-	if employeeLeased(spec) {
-		// Every leased employee process ends inside its access-only leases.
+	if !employeeDeadline.IsZero() {
 		cancel()
-		runCtx, cancel = context.WithTimeout(ctx, employeeLeaseLimit)
+		runCtx, cancel = context.WithDeadline(ctx, employeeDeadline)
 	}
 	base := slices.Clone(d.args)
 	if spec.Caller.Role == core.RoleEmployee && spec.Harness == "claude" {

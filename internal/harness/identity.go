@@ -30,7 +30,7 @@ type Caller struct {
 // environment nor anything a sender wrote can supply them.
 // BIGQUERY_CALLER_PRINCIPAL is an older caller claim that a hub tool still
 // reads.
-var identityPrefixes = []string{"PI_EXTERNAL_", "A2A_CALLER_", "PI_RESTRICTED_", "BIGQUERY_CALLER_PRINCIPAL=", "PI_TRANSPORT_CHILD=", "MCP_OAUTH_DIR=", "PI_MCP_OAUTH_", "SLACK_CLIENT_"}
+var identityPrefixes = []string{"PI_EXTERNAL_", "A2A_CALLER_", "PI_RESTRICTED_", "BIGQUERY_CALLER_PRINCIPAL=", "PI_TRANSPORT_CHILD=", "MCP_OAUTH_DIR=", "PI_MCP_OAUTH_", "SLACK_CLIENT_", callerTokenKeyEnv + "="}
 
 // identityVars maps a caller to the Pi hub's identity variables, in the
 // hub's names and formats (misunderstood-pi-pack ec72c7d,

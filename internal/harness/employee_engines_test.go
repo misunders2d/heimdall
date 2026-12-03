@@ -19,7 +19,7 @@ import (
 	"github.com/misunders2d/heimdall/internal/core"
 )
 
-var engineServers = []employeeServer{{Name: "mellanni", URL: "https://mcp.bezosapp.uk/mcp", Token: "CALLER_ACCESS_M"}, {Name: "linear", URL: "https://mcp.linear.app/mcp", Token: "CALLER_ACCESS_L"}}
+var engineServers = []employeeServer{{Name: "mellanni", URL: "https://mcp.bezosapp.uk/mcp", Token: "CALLER_ACCESS_M"}}
 
 // MEL-846: every non-Pi engine exposes the caller's own approved business
 // MCP and nothing owner-only; tokens never appear on argv.
@@ -37,7 +37,7 @@ func TestEmployeeEnginesExposeCallerMCP(t *testing.T) {
 		}
 		switch name {
 		case "claude":
-			for _, want := range []string{"--strict-mcp-config", "--mcp-config|" + lease + "/mcp.json", "mcp__t3", "mcp__memento", "mcp__slack", "mcp__workspace"} {
+			for _, want := range []string{"--strict-mcp-config", "--mcp-config|" + lease + "/mcp.json", "mcp__t3", "mcp__memento", "mcp__slack", "mcp__workspace", `"allow":["mcp__mellanni__*"]`} {
 				if !strings.Contains(got, want) {
 					t.Errorf("claude missing %s: %s", want, got)
 				}
@@ -46,7 +46,7 @@ func TestEmployeeEnginesExposeCallerMCP(t *testing.T) {
 				t.Error("claude still denies approved MCP")
 			}
 		case "codex":
-			for _, want := range []string{`cli_auth_credentials_store="file"`, "--disable|apps", "--disable|plugins", "--disable|tool_suggest", "--disable|remote_plugin", strconvQuote(filepath.Dir(lease)) + `="deny"`} {
+			for _, want := range []string{`cli_auth_credentials_store="file"`, "--disable|apps", "--disable|plugins", "--disable|tool_suggest", "--disable|remote_plugin", `features.shell_tool=false`} {
 				if !strings.Contains(got, want) {
 					t.Errorf("codex missing %s", want)
 				}
@@ -79,8 +79,6 @@ func TestEmployeeEnginesExposeCallerMCP(t *testing.T) {
 	}
 }
 
-func strconvQuote(s string) string { b, _ := json.Marshal(s); return string(b) }
-
 func TestEmployeeCodexMCPTable(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "codex")
@@ -97,22 +95,6 @@ func TestEmployeeCodexMCPTable(t *testing.T) {
 	}
 	if strings.Count(got, "mcp_servers=") != 1 || strings.Count(got, `"mellanni"=`) != 1 || strings.Contains(got, "CALLER_ACCESS") {
 		t.Fatal(got)
-	}
-}
-
-// The caller's MCP bearer tokens never reach Codex shell-tool children.
-func TestCodexShellExcludesMCPTokens(t *testing.T) {
-	args, err := employeeArgs("codex", Launch{Home: t.TempDir(), Dir: t.TempDir()}, engineServers, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Contains(args, `shell_environment_policy.exclude=["EMPLOYEE_MCP_TOKEN_*"]`) {
-		t.Fatal("no shell environment exclusion", args)
-	}
-	for _, s := range engineServers {
-		if !strings.HasPrefix(codexTokenEnv(s.Name), codexTokenPrefix) {
-			t.Fatal("token variable outside the excluded prefix", codexTokenEnv(s.Name))
-		}
 	}
 }
 
@@ -198,7 +180,7 @@ func TestClaudeLeaseAccessOnly(t *testing.T) {
 		t.Fatal("lease carries renewal material", got)
 	}
 	mcp := readJSONFile(t, filepath.Join(dir, "mcp.json"))
-	if !strings.Contains(mcp, "Bearer CALLER_ACCESS_M") || !strings.Contains(mcp, "https://mcp.linear.app/mcp") || strings.Contains(mcp, "t3") {
+	if !strings.Contains(mcp, "Bearer CALLER_ACCESS_M") || strings.Contains(mcp, "linear") || strings.Contains(mcp, "t3") {
 		t.Fatal(mcp)
 	}
 	if envValue(env, "CLAUDE_CONFIG_DIR") != dir || envValue(env, "ENABLE_CLAUDEAI_MCP_SERVERS") != "false" {
@@ -433,50 +415,4 @@ func TestNativeEmployeeOMPFlags(t *testing.T) {
 	}
 	cmd.Wait()
 	t.Fatalf("OMP did not start the employee launch: %s", stderr.String())
-}
-
-// MEL-846: Codex registers apply_patch (and multi-agent v2's sub-agent tools)
-// from model catalog fields alone; the lease pins the release's bundled
-// catalog with those fields removed, keeping
-// every other field (as the release printed it, as the employee).
-func TestCodexLeaseCatalogDropsApplyPatch(t *testing.T) {
-	l, dir := leaseLaunch(t)
-	fake := filepath.Join(t.TempDir(), "codex")
-	write := func(body string) {
-		os.WriteFile(fake, []byte("#!/bin/sh\n[ \"$*\" = \"debug models --bundled\" ] || exit 9\n[ \"$CODEX_HOME\" = \""+dir+"\" ] || exit 8\ncat <<'JSON'\n"+body+"\nJSON\n"), 0755)
-	}
-	write(`{"models":[{"slug":"m-1","apply_patch_tool_type":"freeform","multi_agent_version":"v2","shell_type":"unified_exec","future_field":{"x":1}},{"slug":"m-2","apply_patch_tool_type":"function"}],"etag":"e"}`)
-	l.Path = fake
-	args, err := codexLeaseCatalog(context.Background(), dir, l, []string{"CODEX_HOME=" + dir, "PATH=/usr/bin:/bin"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "model-catalog.json")
-	if strings.Join(args, " ") != "-c model_catalog_json="+strconvQuote(path) {
-		t.Fatal(args)
-	}
-	var got struct {
-		Models []map[string]any `json:"models"`
-		Etag   string           `json:"etag"`
-	}
-	if err := json.Unmarshal([]byte(readJSONFile(t, path)), &got); err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Models) != 2 || got.Etag != "e" || got.Models[0]["shell_type"] != "unified_exec" || got.Models[0]["future_field"] == nil {
-		t.Fatalf("catalog fields lost: %+v", got)
-	}
-	for _, m := range got.Models {
-		if v, ok := m["apply_patch_tool_type"]; !ok || v != nil {
-			t.Fatalf("apply_patch still offered: %v", m)
-		}
-		if v, ok := m["multi_agent_version"]; !ok || v != nil {
-			t.Fatalf("sub-agent tools still offered: %v", m)
-		}
-	}
-	for _, bad := range []string{`{"models":[]}`, `not json`, `{"models":["m"]}`} {
-		write(bad)
-		if _, err := codexLeaseCatalog(context.Background(), t.TempDir(), l, []string{"CODEX_HOME=" + dir}); err == nil {
-			t.Fatalf("catalog %q accepted", bad)
-		}
-	}
 }
