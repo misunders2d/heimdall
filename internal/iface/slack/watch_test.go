@@ -209,11 +209,17 @@ func testLiveSlackAnswerWatch(t *testing.T, engine string) {
 			t.Fatalf("excluded user-token event %s was staged: found=%t, err=%v", id, found, err)
 		}
 	}
-	question := f.event("C1", "channel", "UCOLLEAGUE", "What is the project? SAY="+
+	// MEL-890: an untagged shared question past its grace period is not covered.
+	deadline := time.Now().Truncate(time.Millisecond).Add(2 * time.Second)
+	untagged := f.event("C1", "channel", "UCOLLEAGUE", "Do we have the updated pricing? SAY="+
+		base64.StdEncoding.EncodeToString([]byte("REPORT\nUntagged question answered.")), "981.000001")
+	stale := deadline.Add(-10 * time.Minute)
+	untagged.TS = fmt.Sprintf("%d.%06d", stale.Unix(), stale.Nanosecond()/1000)
+	waitAck(t, f, f.pushAuthorized(untagged, ""))
+	question := f.event("C1", "channel", "UCOLLEAGUE", "<@UOWNER> What is the project? SAY="+
 		base64.StdEncoding.EncodeToString([]byte("REPORT\n<@UCOLLEAGUE>, a general-knowledge answer for <@UUNKNOWN>.")), "981.000002")
 	// Put the post just inside the configured grace period so the fake
 	// exercise checks the real deadline without waiting five minutes.
-	deadline := time.Now().Truncate(time.Millisecond).Add(2 * time.Second)
 	posted := deadline.Add(-5 * time.Minute)
 	question.TS = fmt.Sprintf("%d.%06d", posted.Unix(), posted.Nanosecond()/1000)
 	waitAck(t, f, f.pushAuthorized(question, ""))
@@ -229,6 +235,9 @@ func testLiveSlackAnswerWatch(t *testing.T, engine string) {
 		t.Fatal("away answer skipped the live owner reply check")
 	}
 	posts := f.all("chat.postMessage")
+	if f.hasText("Untagged question answered.") {
+		t.Fatal("untagged shared question was answered")
+	}
 	if len(posts) != 2 || posts[0].Body["thread_ts"] != thread ||
 		!strings.HasPrefix(str(posts[0].Body["text"]), workAttribution("UOWNER")) {
 		t.Fatalf("wrong replies or delivery route: %v", posts)

@@ -281,8 +281,14 @@ corresponding membership read scope.
 
 A new post by a verified same-workspace member can trigger a turn without a
 mention. `work` uses the owner’s normal harness and tools with the configured
-rule. `answer` covers questions that call for the owner’s response, including
-untagged questions. Messages to the bot still follow its ordinary routing.
+rule. `answer` covers questions that call for the owner’s response. In a
+shared conversation (channel or group DM) the newest post must address the
+owner directly: their Slack mention, or their first name (from the live Slack
+display name) used as a direct address, such as “Sergey, …”, “Hi Sergey can
+you …” or “…, Sergey?”. Quoted or forwarded text, passing references (“ask
+Sergey”) and posts led by someone else’s mention are skipped without a turn.
+In the owner’s 1:1 DMs untagged questions are still covered. Work watches
+are unchanged. Messages to the bot still follow its ordinary routing.
 Coverage uses the conversation’s selected harness or the normal harness order.
 It can use general knowledge, the thread, native Memento recall and
 read-only Mellanni MCP. If a tool is unavailable, it can ask another configured
