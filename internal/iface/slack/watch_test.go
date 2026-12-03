@@ -182,6 +182,14 @@ func testLiveSlackAnswerWatch(t *testing.T, engine string) {
 		base64.StdEncoding.EncodeToString([]byte("REPORT\nThe project is Maple.")), thread)
 	waitAck(t, f, f.pushAuthorized(humanDM, "UOWNER"))
 	waitFor(t, "attributed answer from owner-visible DM", func() bool { return f.hasText("The project is Maple.") })
+	// MEL-890: a verified 1:1 DM needs no name or tag; the question is for the owner.
+	// Its own thread keeps the earlier answer out of the fake harness's context.
+	const plainThread = "980.000005"
+	set("D1", core.SlackWatch{Mode: core.SlackWatchAnswer, Thread: plainThread})
+	plainDM := f.event("D1", "im", "UCOLLEAGUE", "Which supplier ships the Q1 order? SAY="+
+		base64.StdEncoding.EncodeToString([]byte("REPORT\nThe Q1 supplier is Birch.")), plainThread)
+	waitAck(t, f, f.pushAuthorized(plainDM, "UOWNER"))
+	waitFor(t, "answer to an untagged, unnamed 1:1 DM question", func() bool { return f.hasText("The Q1 supplier is Birch.") })
 
 	w, err := operator.SlackWatch("D1", thread)
 	if err != nil || w.Revision != 1 || w.Thread != thread {
@@ -209,11 +217,17 @@ func testLiveSlackAnswerWatch(t *testing.T, engine string) {
 			t.Fatalf("excluded user-token event %s was staged: found=%t, err=%v", id, found, err)
 		}
 	}
-	question := f.event("C1", "channel", "UCOLLEAGUE", "What is the project? SAY="+
+	// MEL-890: an untagged shared question past its grace period is not covered.
+	deadline := time.Now().Truncate(time.Millisecond).Add(2 * time.Second)
+	untagged := f.event("C1", "channel", "UCOLLEAGUE", "Do we have the updated pricing? SAY="+
+		base64.StdEncoding.EncodeToString([]byte("REPORT\nUntagged question answered.")), "981.000001")
+	stale := deadline.Add(-10 * time.Minute)
+	untagged.TS = fmt.Sprintf("%d.%06d", stale.Unix(), stale.Nanosecond()/1000)
+	waitAck(t, f, f.pushAuthorized(untagged, ""))
+	question := f.event("C1", "channel", "UCOLLEAGUE", "<@UOWNER> What is the project? SAY="+
 		base64.StdEncoding.EncodeToString([]byte("REPORT\n<@UCOLLEAGUE>, a general-knowledge answer for <@UUNKNOWN>.")), "981.000002")
 	// Put the post just inside the configured grace period so the fake
 	// exercise checks the real deadline without waiting five minutes.
-	deadline := time.Now().Truncate(time.Millisecond).Add(2 * time.Second)
 	posted := deadline.Add(-5 * time.Minute)
 	question.TS = fmt.Sprintf("%d.%06d", posted.Unix(), posted.Nanosecond()/1000)
 	waitAck(t, f, f.pushAuthorized(question, ""))
@@ -229,13 +243,16 @@ func testLiveSlackAnswerWatch(t *testing.T, engine string) {
 		t.Fatal("away answer skipped the live owner reply check")
 	}
 	posts := f.all("chat.postMessage")
-	if len(posts) != 2 || posts[0].Body["thread_ts"] != thread ||
+	if f.hasText("Untagged question answered.") {
+		t.Fatal("untagged shared question was answered")
+	}
+	if len(posts) != 3 || posts[0].Body["thread_ts"] != thread || posts[1].Body["thread_ts"] != plainThread ||
 		!strings.HasPrefix(str(posts[0].Body["text"]), workAttribution("UOWNER")) {
 		t.Fatalf("wrong replies or delivery route: %v", posts)
 	}
 	inputs := fakeharness.Inputs(state)
-	if len(inputs) != 2 {
-		t.Fatalf("expected two harness launches, got %d", len(inputs))
+	if len(inputs) != 3 {
+		t.Fatalf("expected three harness launches, got %d", len(inputs))
 	}
 	for _, in := range inputs {
 		prompt := in.Text + "\n" + in.Context

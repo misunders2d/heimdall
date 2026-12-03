@@ -222,7 +222,13 @@ the `heimdall-live` unit.
   Tool permissions stay with the harnesses and connectors. New launches and
   unsent replies are fenced by the watch revision.
   Relevant results are attributed as AI coverage and go to the original
-  thread. Setup is in [README.md](README.md#slack-watches).
+  thread. Owner, MEL-890 (2026-12-03): in shared conversations (channels,
+  group DMs) an answer watch admits only a newest post that addresses the
+  owner directly by Slack mention or first name, never by quoted or
+  forwarded text or a passing reference; verified 1:1 DMs keep full
+  coverage. A shared work watch still does untagged work its rule allows but
+  answers on the owner's behalf only an addressed post. Setup is in
+  [README.md](README.md#slack-watches).
 - **Harness choice.** Default order `codex → claude → pi`
   (configurable). Fall back to the next harness only when the previous one
   failed before its turn started (before any side effect is possible).
