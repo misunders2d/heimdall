@@ -27,13 +27,13 @@ const (
 // ownerAddressed reports whether a shared Slack post addresses the owner
 // directly. Only the post's own text counts: quoted lines, everything after
 // a ">>>" block quote and code are ignored, and forwarded content never
-// reaches it. The owner is addressed by their Slack mention, or by their
-// first name used as a direct address:
-// starting a sentence ("Sergey, …", "Hi Sergey", "Sergey can you …"), set
-// off by a comma ("…, Sergey?") or ending a sentence after a comma. A
-// mention also counts ending a sentence ("… <@owner>?") or in a leading
-// group of mentions. Passing references ("ask Sergey", "Sergey's file",
-// "Sergey said") and posts led by someone else's mention do not count.
+// reaches it. The owner is addressed by their Slack mention or first name
+// starting a sentence ("<@owner> …", "Sergey, …", "Hi Sergey can you …"),
+// by either ending a sentence after a comma ("…, Sergey?"), or by the
+// mention in a leading group of mentions. Anything else fails closed:
+// passing references ("ask Sergey", "did you ask <@owner>?", "Sergey's
+// file", "Sergey said"), names in lists ("Ava, Sergey, and Tom are out")
+// and posts led by someone else's mention.
 func ownerAddressed(text, ownerID, ownerName string) bool {
 	var kept []string
 	for _, line := range strings.Split(text, "\n") {
@@ -60,8 +60,7 @@ func ownerAddressed(text, ownerID, ownerName string) bool {
 	}
 	end := `[\s?!.…:)]*$`
 	leadName := regexp.MustCompile(`(?i)^` + addr + `(?:$|\s*[,:;!?]|\s+[-–—]|\s+(?:please|pls|can you|could you|would you|will you|do you|did you|are you|have you|should we|should i|what|when|where|why|how|which|who|any)(?:$|[^\p{L}]))`)
-	trailing := regexp.MustCompile(`(?i)(?:,\s*` + addr + `|` + regexp.QuoteMeta(ownerMark) + `)` + end)
-	enclosed := regexp.MustCompile(`(?i),\s*` + addr + `\s*,`)
+	trailing := regexp.MustCompile(`(?i),\s*` + addr + end)
 	for _, line := range strings.Split(text, "\n") {
 		for _, s := range splitSentences(line) {
 			s = strings.TrimSpace(greeting.ReplaceAllString(strings.TrimSpace(s), ""))
@@ -71,7 +70,7 @@ func ownerAddressed(text, ownerID, ownerName string) bool {
 				}
 				continue // led by someone else's mention: addressed to them
 			}
-			if leadName.MatchString(s) || trailing.MatchString(s) || enclosed.MatchString(s) {
+			if leadName.MatchString(s) || trailing.MatchString(s) {
 				return true
 			}
 		}

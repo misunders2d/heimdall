@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +27,11 @@ func TestOwnerAddressed(t *testing.T) {
 		{"<@UAVA> can you send Sergey the file?", false},
 		{"<@UAVA> what did <@UOWNER> decide about pricing?", false},
 		{"Can you ask <@UOWNER> about the launch tomorrow?", false},
+		{"did you ask <@UOWNER>?", false},
+		{"can you check this <@UOWNER>?", false},
+		{"Ava, Sergey, and Tom are out", false},
+		{"Ava, Sergey, and Tom are out?", false},
+		{"Quick one, Sergey, is pricing final?", false},
 		{"> Sergey, can you check this?\nAny update here?", false},
 		{"> <@UOWNER> when do we launch?\nSame question from me", false},
 		{"Run `Sergey, check` in the shell?", false},
@@ -36,7 +42,6 @@ func TestOwnerAddressed(t *testing.T) {
 		{"<@UOWNER> what is the launch date?", true},
 		{"<@UOWNER|sergey> when do we launch?", true},
 		{"What is the launch date? <@UOWNER>", true},
-		{"can you check this <@UOWNER>?", true},
 		{"<@UAVA> <@UOWNER> thoughts on the price?", true},
 		{"<@UAVA>, <@UOWNER> thoughts on the price?", true},
 		{"Sergey, what is the launch date?", true},
@@ -45,7 +50,7 @@ func TestOwnerAddressed(t *testing.T) {
 		{"Hi Sergey can you confirm the launch date?", true},
 		{"Hey @Sergey, any news on pricing?", true},
 		{"What is the launch date, Sergey?", true},
-		{"Quick one, Sergey, is pricing final?", true},
+		{"What is the launch date, <@UOWNER>?", true},
 		{"Thanks for the deck. Sergey, is pricing final?", true},
 		{"Sergey?", true},
 		{"> old notes\nSergey, any update?", true},
@@ -86,6 +91,7 @@ func TestSlackAnswerWatchRequiresOwnerAddress(t *testing.T) {
 		{name: "named after comma", chat: "G1", text: "What is the launch date, Sergey?", watch: answer, want: true},
 		{name: "1:1 DM untagged question", chat: "D1", text: "What is the launch date?", watch: answer, private: true, want: true},
 		{name: "untagged work request", chat: "C2", text: "Please update the hero image on the listing.", watch: work, want: true},
+		{name: "untagged work question", chat: "C2", text: "Which hero image is live?", watch: work, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, rt := workEnvWithInterface(t, func(f *fakeIface) Interface {
@@ -109,5 +115,42 @@ func TestSlackAnswerWatchRequiresOwnerAddress(t *testing.T) {
 				t.Fatalf("admitted %d commitments, want admitted=%t", len(views), tc.want)
 			}
 		})
+	}
+}
+
+// TestSlackWorkBriefBranches: a work watch may answer on the owner's behalf
+// only when the post addresses the owner; otherwise it may only deliver
+// concrete work allowed by the rule.
+func TestSlackWorkBriefBranches(t *testing.T) {
+	requester := core.SlackPrincipal("riley@example.test", "T1", "Riley Example")
+	requester.SlackUserID = "URILEY"
+	in := core.Inbound{From: requester}
+	const rule = "Update listing images."
+	for _, tc := range []struct {
+		text      string
+		want, not []string
+	}{
+		{
+			text: "Sergey, which hero image is live?",
+			want: []string{"answer only when you can substantiate it with strong evidence", "already handled, return SILENT", rule},
+			not:  []string{"does not address the owner"},
+		},
+		{
+			text: "Which hero image is live?",
+			want: []string{"does not address the owner directly, so do not answer questions", "concrete deliverable allowed by the rule", "already handled, return SILENT", rule},
+			not:  []string{"substantiate"},
+		},
+	} {
+		brief := slackWorkBrief(in, rule, ownerAddressed(tc.text, "UOWNER", "Sergey Example"), "ctx", "post")
+		for _, w := range tc.want {
+			if !strings.Contains(brief, w) {
+				t.Errorf("%q: brief lacks %q", tc.text, w)
+			}
+		}
+		for _, n := range tc.not {
+			if strings.Contains(brief, n) {
+				t.Errorf("%q: brief contains %q", tc.text, n)
+			}
+		}
 	}
 }

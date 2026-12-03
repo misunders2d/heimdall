@@ -182,6 +182,14 @@ func testLiveSlackAnswerWatch(t *testing.T, engine string) {
 		base64.StdEncoding.EncodeToString([]byte("REPORT\nThe project is Maple.")), thread)
 	waitAck(t, f, f.pushAuthorized(humanDM, "UOWNER"))
 	waitFor(t, "attributed answer from owner-visible DM", func() bool { return f.hasText("The project is Maple.") })
+	// MEL-890: a verified 1:1 DM needs no name or tag; the question is for the owner.
+	// Its own thread keeps the earlier answer out of the fake harness's context.
+	const plainThread = "980.000005"
+	set("D1", core.SlackWatch{Mode: core.SlackWatchAnswer, Thread: plainThread})
+	plainDM := f.event("D1", "im", "UCOLLEAGUE", "Which supplier ships the Q1 order? SAY="+
+		base64.StdEncoding.EncodeToString([]byte("REPORT\nThe Q1 supplier is Birch.")), plainThread)
+	waitAck(t, f, f.pushAuthorized(plainDM, "UOWNER"))
+	waitFor(t, "answer to an untagged, unnamed 1:1 DM question", func() bool { return f.hasText("The Q1 supplier is Birch.") })
 
 	w, err := operator.SlackWatch("D1", thread)
 	if err != nil || w.Revision != 1 || w.Thread != thread {
@@ -238,13 +246,13 @@ func testLiveSlackAnswerWatch(t *testing.T, engine string) {
 	if f.hasText("Untagged question answered.") {
 		t.Fatal("untagged shared question was answered")
 	}
-	if len(posts) != 2 || posts[0].Body["thread_ts"] != thread ||
+	if len(posts) != 3 || posts[0].Body["thread_ts"] != thread || posts[1].Body["thread_ts"] != plainThread ||
 		!strings.HasPrefix(str(posts[0].Body["text"]), workAttribution("UOWNER")) {
 		t.Fatalf("wrong replies or delivery route: %v", posts)
 	}
 	inputs := fakeharness.Inputs(state)
-	if len(inputs) != 2 {
-		t.Fatalf("expected two harness launches, got %d", len(inputs))
+	if len(inputs) != 3 {
+		t.Fatalf("expected three harness launches, got %d", len(inputs))
 	}
 	for _, in := range inputs {
 		prompt := in.Text + "\n" + in.Context

@@ -286,9 +286,12 @@ shared conversation (channel or group DM) the newest post must address the
 owner directly: their Slack mention, or their first name (from the live Slack
 display name) used as a direct address, such as “Sergey, …”, “Hi Sergey can
 you …” or “…, Sergey?”. Quoted or forwarded text, passing references (“ask
-Sergey”) and posts led by someone else’s mention are skipped without a turn.
-In the owner’s 1:1 DMs untagged questions are still covered. Work watches
-are unchanged. Messages to the bot still follow its ordinary routing.
+Sergey”, “did you ask @owner?”), names in lists and posts led by someone
+else’s mention are skipped without a turn. In the owner’s verified 1:1 DMs
+untagged questions are still covered. A work watch still does untagged work
+the rule allows, but answers questions on the owner’s behalf only when the
+post addresses the owner. Messages to the bot still follow its ordinary
+routing.
 Coverage uses the conversation’s selected harness or the normal harness order.
 It can use general knowledge, the thread, native Memento recall and
 read-only Mellanni MCP. If a tool is unavailable, it can ask another configured
