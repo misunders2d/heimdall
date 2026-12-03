@@ -24,12 +24,15 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf16"
@@ -88,6 +91,11 @@ type Interface struct {
 	// comment with forwards delivers the forwards as separate messages in
 	// the same moment; they belong to the comment's turn.
 	addressedAt map[string]int64
+	draftMu     sync.Mutex
+	drafts      map[core.ConvKey]struct {
+		Title, Text string
+		At          time.Time
+	}
 }
 
 // albumMemory is how long an addressed album's later parts are taken.
@@ -171,6 +179,8 @@ type message struct {
 	// ExternalReply (ExternalReplyInfo) is a reply to a message of another
 	// chat or topic; optional cargo, decoded lazily like Quote.
 	ExternalReply json.RawMessage `json:"external_reply"`
+
+	BusinessConnectionID string `json:"business_connection_id"`
 }
 
 // origin is a forwarded message's MessageOrigin.
@@ -184,8 +194,13 @@ type origin struct {
 }
 
 type update struct {
-	UpdateID int64    `json:"update_id"`
-	Message  *message `json:"message"`
+	UpdateID        int64    `json:"update_id"`
+	Message         *message `json:"message"`
+	BusinessMessage *message `json:"business_message"`
+	InlineQuery     *struct {
+		ID   string `json:"id"`
+		From user   `json:"from"`
+	} `json:"inline_query"`
 }
 
 // apiError is an unsuccessful Bot API answer.
@@ -302,7 +317,7 @@ func (t *Interface) Run(ctx context.Context, accept func(context.Context, core.I
 		err := t.call(ctx, "getUpdates", map[string]any{
 			"offset":          offset,
 			"timeout":         int(t.opt.PollTimeout / time.Second),
-			"allowed_updates": []string{"message"},
+			"allowed_updates": []string{"message", "business_message", "inline_query"},
 		}, &updates, t.opt.PollTimeout+10*time.Second)
 		if ctx.Err() != nil {
 			return nil
@@ -330,7 +345,7 @@ func (t *Interface) Run(ctx context.Context, accept func(context.Context, core.I
 			if u.UpdateID < offset {
 				continue
 			}
-			in, m, ok, err := t.admit(u)
+			in, m, ok, err := t.admit(ctx, u)
 			if err != nil {
 				// The caller cannot be checked yet: not acknowledged, so
 				// polled again from this update.
@@ -345,7 +360,7 @@ func (t *Interface) Run(ctx context.Context, accept func(context.Context, core.I
 					// The album waits for this part while it downloads.
 					_ = accept(ctx, core.Inbound{Conv: in.Conv, MsgID: in.MsgID, From: in.From, Origin: in.Origin, At: in.At, Group: in.Group, Announce: true})
 				}
-				if !in.Ambient {
+				if m != nil && !in.Ambient {
 					in.Attachments = t.attachments(ctx, m)
 				}
 				if ctx.Err() != nil {
@@ -377,14 +392,22 @@ func sleep(ctx context.Context, d time.Duration) {
 // inbound turns an update into a message for the router (attachments not
 // yet downloaded), or reports that Heimdall ignores it.
 func (t *Interface) inbound(u update) (core.Inbound, *message, bool) {
-	in, m, ok, _ := t.admit(u)
+	in, m, ok, _ := t.admit(context.Background(), u)
 	return in, m, ok
 }
 
 // admit is inbound that also reports when the caller could not be checked
 // (core.ErrAccessUnavailable): the update is then neither ignored nor
 // acknowledged.
-func (t *Interface) admit(u update) (core.Inbound, *message, bool, error) {
+func (t *Interface) admit(ctx context.Context, u update) (core.Inbound, *message, bool, error) {
+	switch {
+	case u.BusinessMessage != nil:
+		in, err := t.businessInbound(ctx, u.BusinessMessage)
+		return in, nil, in.MsgID != "", err
+	case u.InlineQuery != nil:
+		t.answerDrafts(ctx, u.InlineQuery.ID, u.InlineQuery.From)
+		return core.Inbound{}, nil, false, nil
+	}
 	m := u.Message
 	switch {
 	case m == nil:
@@ -473,6 +496,89 @@ func (t *Interface) admit(u update) (core.Inbound, *message, bool, error) {
 		return core.Inbound{}, nil, false, nil
 	}
 	return in, m, true, nil
+}
+
+func (t *Interface) businessOwner(from user) (core.Principal, core.ConvKey, bool, error) {
+	p := core.Principal{Platform: core.PlatformTelegram, ID: strconv.FormatInt(from.ID, 10)}
+	conv, _ := t.OwnerChat(p.ID)
+	if t.opt.Access == nil || from.ID <= 0 || from.IsBot {
+		return p, conv, false, nil
+	}
+	role, _, admitted, err := t.opt.Access.Check(p, conv)
+	return p, conv, admitted && role == core.RoleOwner, err
+}
+
+func (t *Interface) businessInbound(ctx context.Context, m *message) (core.Inbound, error) {
+	text := or(m.Text, m.Caption)
+	if m.BusinessConnectionID == "" || m.Chat.Type != "private" || m.From == nil || m.From.IsBot || strings.TrimSpace(text) == "" {
+		return core.Inbound{}, nil
+	}
+	var connection struct {
+		User    user `json:"user"`
+		Enabled bool `json:"is_enabled"`
+	}
+	if err := t.call(ctx, "getBusinessConnection", map[string]string{"business_connection_id": m.BusinessConnectionID}, &connection, 10*time.Second); err != nil {
+		var permanent router.PermanentError
+		if errors.As(t.sendError(err), &permanent) {
+			return core.Inbound{}, nil
+		}
+		return core.Inbound{}, err
+	}
+	owner, conv, admitted, err := t.businessOwner(connection.User)
+	if err != nil || !admitted || !connection.Enabled || m.From.ID == connection.User.ID {
+		return core.Inbound{}, err
+	}
+	conv.Thread = "biz" + strconv.FormatInt(m.Chat.ID, 10)
+	// The store deduplicates message IDs across all threads in the owner DM.
+	id := fmt.Sprintf("biz:%d:%d", m.Chat.ID, m.MessageID)
+	title := or(strings.TrimSpace(m.From.FirstName+" "+m.From.LastName), "Telegram contact")
+	t.draftMu.Lock()
+	if t.drafts == nil {
+		t.drafts = make(map[core.ConvKey]struct {
+			Title, Text string
+			At          time.Time
+		})
+	}
+	draft := t.drafts[conv]
+	draft.Title = title
+	if draft.At.IsZero() {
+		draft.At = time.Now()
+	}
+	t.drafts[conv] = draft
+	if len(t.drafts) > 50 {
+		oldest := conv
+		for key, entry := range t.drafts {
+			if entry.At.Before(t.drafts[oldest].At) {
+				oldest = key
+			}
+		}
+		delete(t.drafts, oldest)
+	}
+	t.draftMu.Unlock()
+	return core.Inbound{Conv: conv, MsgID: id, From: owner, Origin: core.OriginLive, Private: false, At: time.Unix(m.Date, 0),
+		Text:    "Draft a plain-text reply to this Telegram business message. Return only the draft, without taking any actions.",
+		Context: router.Untrusted("Telegram business message", title+"\n"+text)}, nil
+}
+
+func (t *Interface) answerDrafts(ctx context.Context, queryID string, from user) {
+	results := []map[string]any{}
+	if _, ownerDM, admitted, _ := t.businessOwner(from); admitted {
+		t.draftMu.Lock()
+		keys := slices.SortedFunc(maps.Keys(t.drafts), func(a, b core.ConvKey) int { return t.drafts[b].At.Compare(t.drafts[a].At) })
+		for _, key := range keys {
+			draft := t.drafts[key]
+			if key.Chat == ownerDM.Chat && draft.Text != "" {
+				preview := []rune(draft.Text)
+				results = append(results, map[string]any{"type": "article", "id": key.Thread, "title": draft.Title,
+					"description":           string(preview[:min(100, len(preview))]),
+					"input_message_content": map[string]string{"message_text": draft.Text}})
+			}
+		}
+		t.draftMu.Unlock()
+	}
+	if err := t.call(ctx, "answerInlineQuery", map[string]any{"inline_query_id": queryID, "results": results, "is_personal": true, "cache_time": 0}, nil, 5*time.Second); err != nil {
+		t.logf("answerInlineQuery failed")
+	}
 }
 
 func albumKey(m *message) string {
@@ -707,6 +813,14 @@ func (t *Interface) Send(ctx context.Context, out core.Outbound) error {
 		if err != nil {
 			return t.sendError(err)
 		}
+	}
+	if out.Formatted && out.TurnID != 0 && strings.HasPrefix(out.Conv.Thread, "biz") && strings.TrimSpace(out.Text) != "" && units(out.Text) <= maxText {
+		t.draftMu.Lock()
+		if draft, ok := t.drafts[out.Conv]; ok {
+			draft.Text, draft.At = out.Text, time.Now()
+			t.drafts[out.Conv] = draft
+		}
+		t.draftMu.Unlock()
 	}
 	return t.react(ctx, out)
 }
