@@ -668,6 +668,38 @@ func TestSecretaryConnections(t *testing.T) {
 	if _, contact, _, _ := f.snapshot(); len(contact) != 1 {
 		t.Fatal("sent over a disabled connection")
 	}
+	if e := f.lastEdit(); !strings.Contains(text(e), "does not allow the bot to reply") {
+		t.Fatalf("refused send left the card unexplained: %v", e)
+	} else if labels, _ := buttons(e); slices.Contains(labels, "Send") {
+		t.Fatalf("card keeps Send on a disabled connection: %v", labels)
+	}
+}
+
+// New derives the state file next to the upload directory and the
+// default timings, so production cards survive a restart.
+func TestSecretaryDefaultsThroughNew(t *testing.T) {
+	data := t.TempDir()
+	i, err := New(Options{Token: token, BotUsername: botName, UploadDir: filepath.Join(data, "uploads", "telegram")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(data, "uploads", "telegram-secretary.json"); i.sec.path != want {
+		t.Fatalf("state path %q, want %q", i.sec.path, want)
+	}
+	if i.secQuiet != 60*time.Second || i.secPause != 30*time.Minute || i.secExpiry != 24*time.Hour || i.secTick != time.Second {
+		t.Fatalf("defaults: quiet=%s pause=%s expiry=%s tick=%s", i.secQuiet, i.secPause, i.secExpiry, i.secTick)
+	}
+	i.sec.st.Chats[73] = &bizChat{Owner: 42, Card: &bizDraft{ID: "d", State: stSending, Card: 5}}
+	if err := i.sec.save(); err != nil {
+		t.Fatal(err)
+	}
+	j, err := New(Options{Token: token, BotUsername: botName, UploadDir: filepath.Join(data, "uploads", "telegram"), SecretaryQuiet: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := j.sec.st.Chats[73].Card; d == nil || d.State != stUnknown || j.secQuiet != time.Second {
+		t.Fatalf("restart did not keep the card or mark a mid-send unknown: %+v", d)
+	}
 }
 
 // (k) A biz thread never produces a plain DM post, a reaction, typing or
