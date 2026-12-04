@@ -392,10 +392,9 @@ func (r *Router) acceptMessage(ctx context.Context, in core.Inbound) error {
 		r.release(in)
 		return nil
 	}
-	if role == core.RoleEmployee && in.From.Platform == core.PlatformTelegram {
-		r.release(in)
-		return nil
-	}
+	// Telegram employees are answered like any admitted caller. Their turns
+	// get no Mellanni MCP: the signed caller token is Slack-only
+	// (harness.employeeMCPAccess), so nothing here needs a Telegram drop.
 	if core.GoogleCallback(in.Text) {
 		r.release(in)
 		return nil
