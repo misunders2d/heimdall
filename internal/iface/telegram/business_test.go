@@ -286,14 +286,14 @@ func TestSecretaryBurstMakesOneCard(t *testing.T) {
 	if n := len(d.list()); n != 1 {
 		t.Fatalf("a burst of 3 made %d draft turns", n)
 	}
-	if in.Conv != (core.ConvKey{Interface: "telegram", Chat: "42", Thread: "biz73"}) || in.From.Key() != "telegram:42" || in.Private || in.Origin != core.OriginLive {
+	if in.Conv != (core.ConvKey{Interface: "telegram", Chat: "42", Thread: "biz73"}) || in.From.Key() != "telegram:42" || !in.Private || in.Origin != core.OriginLive {
 		t.Fatalf("wrong draft route: %+v", in)
 	}
 	if err := in.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	role, _, admitted, err := i.opt.Access.Check(in.From, in.Conv)
-	if err != nil || !admitted || role != core.RoleOwner || harness.SlackReadAllowed(&harness.OwnerSlack{Enabled: true}, in, role, "codex", "") {
+	if err != nil || !admitted || role != core.RoleOwner || !harness.SlackReadAllowed(&harness.OwnerSlack{Enabled: true}, in, role, "codex", "") {
 		t.Fatalf("wrong access for the draft turn: role=%s admitted=%t err=%v", role, admitted, err)
 	}
 	if in.Text != draftInstruction || !strings.Contains(in.Context, "[BEGIN UNTRUSTED TELEGRAM BUSINESS MESSAGES TO ANSWER") || !strings.Contains(in.Context, "hi\nare you there?\n!stop call me") || !strings.Contains(in.Context, "UNTRUSTED TELEGRAM BUSINESS CHAT HISTORY") {
@@ -734,9 +734,14 @@ func TestSecretaryBizThreadNeverPostsPlainly(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if cards, _, _, _ := f.snapshot(); len(cards) != 0 || f.called("sendDocument") || f.called("sendPhoto") {
+	// Only the job card reaches the owner, named for the contact (drafts are
+	// his private turns, MEL-897); queue chatter, files and strays stay out.
+	if cards, _, _, _ := f.snapshot(); len(cards) != 1 || cards[0]["text"] != "Secretary · Alex:\nJob draft card" || f.called("sendDocument") || f.called("sendPhoto") {
 		t.Fatalf("biz output posted plainly: %v", cards)
 	}
+	f.mu.Lock()
+	f.cards = nil
+	f.mu.Unlock()
 	if err := i.Send(ctx, core.Outbound{Conv: in.Conv, ReplyTo: in.MsgID, TurnID: 7, Text: "⚠ codex could not finish this: boom.", Reactions: []core.Reaction{{MsgID: "1", Emoji: "👍"}}}); err != nil {
 		t.Fatal(err)
 	}

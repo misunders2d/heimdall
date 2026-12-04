@@ -588,7 +588,7 @@ func (t *Interface) draftInbound(chatID int64, ch *bizChat, n *bizDraft) core.In
 	context := router.Untrusted("Telegram business chat history", "Contact: "+ch.Name+"\n"+strings.Join(hist, "\n")) + "\n" + router.Untrusted("Telegram business messages to answer", n.Incoming)
 	return core.Inbound{Conv: conv, MsgID: fmt.Sprintf("biz:%d:%s.%d", chatID, n.ID, n.Gen), From: core.Principal{Platform: core.PlatformTelegram, ID: owner},
 		Origin: core.OriginLive, At: time.Now(), Text: text, Context: context,
-		Private: false, // whether draft turns run as private is an open owner decision; unchanged
+		Private: true, // owner decision (MEL-897, 2026-12-04): drafts use his memory and data, same powers as his own DM
 	}
 }
 
@@ -613,8 +613,23 @@ func (t *Interface) businessOutbound(ctx context.Context, out core.Outbound) err
 		failed, text = true, "No draft: "+or(text, "no draft text came back")
 	case strings.HasPrefix(text, "⚠"):
 		failed, text = true, "No draft: "+text
+	case out.Formatted && text != "":
+		// A job card from a draft turn (drafts run as the owner's private
+		// turn, MEL-897; cards are the only Formatted notices): shown to the
+		// owner as a DM post naming the contact, so nothing is applied
+		// unseen. Plain Heimdall chatter ("Queued …") stays dropped.
+		name := "Telegram contact"
+		t.sec.mu.Lock()
+		if ch := t.sec.st.Chats[chatID]; ch != nil && ch.Name != "" {
+			name = ch.Name
+		}
+		t.sec.mu.Unlock()
+		notice := out
+		notice.Conv.Thread, notice.ReplyTo = "", ""
+		notice.Text = "Secretary · " + strings.NewReplacer("_", "\\_", "*", "\\*", "`", "\\`", "[", "\\[").Replace(name) + ":\n" + out.Text
+		return t.Send(ctx, notice)
 	default:
-		return nil // queued notices, job cards and the like
+		return nil
 	}
 	s := t.sec
 	s.mu.Lock()
