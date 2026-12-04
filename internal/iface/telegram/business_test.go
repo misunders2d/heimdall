@@ -828,3 +828,30 @@ func TestSecretaryStateBounded(t *testing.T) {
 		t.Fatalf("state file unreadable: %v", err)
 	}
 }
+
+// The owner typing only the bot's name in the contact's chat (live
+// 2026-12-04, the old inline-picker habit) asks for a draft now: it is not
+// his reply, does not pause the chat, and skips the quiet gap.
+func TestSecretaryBotNameFromOwnerDraftsNow(t *testing.T) {
+	i, f := bizFixture(t, "")
+	i.secQuiet = time.Hour
+	d := &drafter{}
+	run(t, i, d.accept)
+	f.push(bizMsgUpd(1, 73, 73, "Alex", "hi", "owner"))
+	time.Sleep(100 * time.Millisecond)
+	if len(d.list()) != 0 {
+		t.Fatal("drafted before the quiet gap")
+	}
+	f.push(bizMsgUpd(2, 73, 42, "Sergey", " @"+strings.ToLower(botName)+" ", "owner"))
+	in := d.await(t, 1)
+	if !strings.Contains(in.Context, "hi") {
+		t.Fatalf("draft lacks the contact's message: %q", in.Context)
+	}
+	i.sec.mu.Lock()
+	ch := i.sec.st.Chats[73]
+	paused, hist := ch.Paused, len(ch.Hist)
+	i.sec.mu.Unlock()
+	if !paused.IsZero() || hist != 1 {
+		t.Fatalf("bot name counted as the owner's reply: paused=%v history=%d", paused, hist)
+	}
+}
