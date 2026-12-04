@@ -18,21 +18,20 @@ package telegram
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
 	"os"
-	"slices"
+	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf16"
@@ -69,6 +68,16 @@ type Options struct {
 	Log           *log.Logger   // metadata only, never message text
 	PollTimeout   time.Duration // getUpdates long-poll timeout; default 50s
 	UploadDir     string        // where attachments are downloaded (private to Heimdall); "": not downloaded
+
+	// Secretary Mode (secretary.go). Zero values take the defaults: a
+	// 60 s quiet gap before drafting a burst, a 30 min drafting pause after
+	// the owner writes in a chat, cards expiring after 24 h.
+	SecretaryQuiet  time.Duration
+	SecretaryPause  time.Duration
+	SecretaryExpiry time.Duration
+	// SecretaryState is the state file; "" derives it next to UploadDir
+	// (telegram-secretary.json), and with no UploadDir state is in memory.
+	SecretaryState string
 }
 
 // Interface is one Telegram bot.
@@ -91,11 +100,9 @@ type Interface struct {
 	// comment with forwards delivers the forwards as separate messages in
 	// the same moment; they belong to the comment's turn.
 	addressedAt map[string]int64
-	draftMu     sync.Mutex
-	drafts      map[core.ConvKey]struct {
-		Title, Text string
-		At          time.Time
-	}
+
+	sec                                    *secretary
+	secQuiet, secPause, secExpiry, secTick time.Duration
 }
 
 // albumMemory is how long an addressed album's later parts are taken.
@@ -134,7 +141,14 @@ func New(opt Options) (*Interface, error) {
 	if opt.PollTimeout <= 0 {
 		opt.PollTimeout = 50 * time.Second
 	}
-	return &Interface{opt: opt, http: &http.Client{}, backoffMin: time.Second, backoffMax: time.Minute, maxRetryWait: time.Minute, pruneEvery: time.Hour}, nil
+	t := &Interface{opt: opt, http: &http.Client{}, backoffMin: time.Second, backoffMax: time.Minute, maxRetryWait: time.Minute, pruneEvery: time.Hour,
+		secQuiet: cmp.Or(opt.SecretaryQuiet, defaultQuiet), secPause: cmp.Or(opt.SecretaryPause, defaultPause), secExpiry: cmp.Or(opt.SecretaryExpiry, defaultExpiry), secTick: time.Second}
+	state := opt.SecretaryState
+	if state == "" && opt.UploadDir != "" {
+		state = filepath.Join(filepath.Dir(filepath.Clean(opt.UploadDir)), "telegram-secretary.json")
+	}
+	t.sec = newSecretary(state, t.logf)
+	return t, nil
 }
 
 func (t *Interface) Name() string { return core.PlatformTelegram }
@@ -181,6 +195,7 @@ type message struct {
 	ExternalReply json.RawMessage `json:"external_reply"`
 
 	BusinessConnectionID string `json:"business_connection_id"`
+	SenderBusinessBot    *user  `json:"sender_business_bot"`
 }
 
 // origin is a forwarded message's MessageOrigin.
@@ -194,13 +209,13 @@ type origin struct {
 }
 
 type update struct {
-	UpdateID        int64    `json:"update_id"`
-	Message         *message `json:"message"`
-	BusinessMessage *message `json:"business_message"`
-	InlineQuery     *struct {
-		ID   string `json:"id"`
-		From user   `json:"from"`
-	} `json:"inline_query"`
+	UpdateID                int64               `json:"update_id"`
+	Message                 *message            `json:"message"`
+	BusinessMessage         *message            `json:"business_message"`
+	EditedBusinessMessage   *message            `json:"edited_business_message"`
+	DeletedBusinessMessages *businessDeleted    `json:"deleted_business_messages"`
+	BusinessConnection      *businessConnection `json:"business_connection"`
+	CallbackQuery           *callbackQuery      `json:"callback_query"`
 }
 
 // apiError is an unsuccessful Bot API answer.
@@ -304,6 +319,9 @@ func (t *Interface) Run(ctx context.Context, accept func(context.Context, core.I
 	}
 	t.botID, t.botName = me.ID, me.Username
 	t.logf("polling as @%s", t.botName)
+	secCtx, stopSec := context.WithCancel(ctx)
+	defer stopSec()
+	go t.secretaryLoop(secCtx, accept)
 	t.pruneUploads()
 	pruned := time.Now()
 	var offset int64
@@ -317,7 +335,7 @@ func (t *Interface) Run(ctx context.Context, accept func(context.Context, core.I
 		err := t.call(ctx, "getUpdates", map[string]any{
 			"offset":          offset,
 			"timeout":         int(t.opt.PollTimeout / time.Second),
-			"allowed_updates": []string{"message", "business_message", "inline_query"},
+			"allowed_updates": []string{"message", "callback_query", "business_connection", "business_message", "edited_business_message", "deleted_business_messages"},
 		}, &updates, t.opt.PollTimeout+10*time.Second)
 		if ctx.Err() != nil {
 			return nil
@@ -401,16 +419,26 @@ func (t *Interface) inbound(u update) (core.Inbound, *message, bool) {
 // acknowledged.
 func (t *Interface) admit(ctx context.Context, u update) (core.Inbound, *message, bool, error) {
 	switch {
+	case u.BusinessConnection != nil:
+		_, err := t.cacheConnection(*u.BusinessConnection)
+		return core.Inbound{}, nil, false, err
 	case u.BusinessMessage != nil:
-		in, err := t.businessInbound(ctx, u.BusinessMessage)
-		return in, nil, in.MsgID != "", err
-	case u.InlineQuery != nil:
-		t.answerDrafts(ctx, u.InlineQuery.ID, u.InlineQuery.From)
+		return core.Inbound{}, nil, false, t.businessMessage(ctx, u.BusinessMessage, false)
+	case u.EditedBusinessMessage != nil:
+		return core.Inbound{}, nil, false, t.businessMessage(ctx, u.EditedBusinessMessage, true)
+	case u.DeletedBusinessMessages != nil:
+		return core.Inbound{}, nil, false, t.businessDeleted(ctx, u.DeletedBusinessMessages)
+	case u.CallbackQuery != nil:
+		t.businessCallback(ctx, u.CallbackQuery)
 		return core.Inbound{}, nil, false, nil
 	}
 	m := u.Message
 	switch {
 	case m == nil:
+		return core.Inbound{}, nil, false, nil
+	case t.cardReply(ctx, m):
+		// A reply to a secretary card edits or regenerates it; it is never
+		// an owner turn.
 		return core.Inbound{}, nil, false, nil
 	case m.From == nil || m.From.IsBot || m.SenderChat != nil || m.IsAutomaticForward || m.Chat.Type == "channel":
 		// Not a person writing as themselves: channel posts, anonymous
@@ -506,79 +534,6 @@ func (t *Interface) businessOwner(from user) (core.Principal, core.ConvKey, bool
 	}
 	role, _, admitted, err := t.opt.Access.Check(p, conv)
 	return p, conv, admitted && role == core.RoleOwner, err
-}
-
-func (t *Interface) businessInbound(ctx context.Context, m *message) (core.Inbound, error) {
-	text := or(m.Text, m.Caption)
-	if m.BusinessConnectionID == "" || m.Chat.Type != "private" || m.From == nil || m.From.IsBot || strings.TrimSpace(text) == "" {
-		return core.Inbound{}, nil
-	}
-	var connection struct {
-		User    user `json:"user"`
-		Enabled bool `json:"is_enabled"`
-	}
-	if err := t.call(ctx, "getBusinessConnection", map[string]string{"business_connection_id": m.BusinessConnectionID}, &connection, 10*time.Second); err != nil {
-		var permanent router.PermanentError
-		if errors.As(t.sendError(err), &permanent) {
-			return core.Inbound{}, nil
-		}
-		return core.Inbound{}, err
-	}
-	owner, conv, admitted, err := t.businessOwner(connection.User)
-	if err != nil || !admitted || !connection.Enabled || m.From.ID == connection.User.ID {
-		return core.Inbound{}, err
-	}
-	conv.Thread = "biz" + strconv.FormatInt(m.Chat.ID, 10)
-	// The store deduplicates message IDs across all threads in the owner DM.
-	id := fmt.Sprintf("biz:%d:%d", m.Chat.ID, m.MessageID)
-	title := or(strings.TrimSpace(m.From.FirstName+" "+m.From.LastName), "Telegram contact")
-	t.draftMu.Lock()
-	if t.drafts == nil {
-		t.drafts = make(map[core.ConvKey]struct {
-			Title, Text string
-			At          time.Time
-		})
-	}
-	draft := t.drafts[conv]
-	draft.Title = title
-	if draft.At.IsZero() {
-		draft.At = time.Now()
-	}
-	t.drafts[conv] = draft
-	if len(t.drafts) > 50 {
-		oldest := conv
-		for key, entry := range t.drafts {
-			if entry.At.Before(t.drafts[oldest].At) {
-				oldest = key
-			}
-		}
-		delete(t.drafts, oldest)
-	}
-	t.draftMu.Unlock()
-	return core.Inbound{Conv: conv, MsgID: id, From: owner, Origin: core.OriginLive, Private: false, At: time.Unix(m.Date, 0),
-		Text:    "Draft a plain-text reply to this Telegram business message. Return only the draft, without taking any actions.",
-		Context: router.Untrusted("Telegram business message", title+"\n"+text)}, nil
-}
-
-func (t *Interface) answerDrafts(ctx context.Context, queryID string, from user) {
-	results := []map[string]any{}
-	if _, ownerDM, admitted, _ := t.businessOwner(from); admitted {
-		t.draftMu.Lock()
-		keys := slices.SortedFunc(maps.Keys(t.drafts), func(a, b core.ConvKey) int { return t.drafts[b].At.Compare(t.drafts[a].At) })
-		for _, key := range keys {
-			draft := t.drafts[key]
-			if key.Chat == ownerDM.Chat && draft.Text != "" {
-				preview := []rune(draft.Text)
-				results = append(results, map[string]any{"type": "article", "id": key.Thread, "title": draft.Title,
-					"description":           string(preview[:min(100, len(preview))]),
-					"input_message_content": map[string]string{"message_text": draft.Text}})
-			}
-		}
-		t.draftMu.Unlock()
-	}
-	if err := t.call(ctx, "answerInlineQuery", map[string]any{"inline_query_id": queryID, "results": results, "is_personal": true, "cache_time": 0}, nil, 5*time.Second); err != nil {
-		t.logf("answerInlineQuery failed")
-	}
 }
 
 func albumKey(m *message) string {
@@ -773,6 +728,11 @@ func (t *Interface) command(text string) string {
 // is at-least-once: when the router retries such a reply, every part is
 // sent again.
 func (t *Interface) Send(ctx context.Context, out core.Outbound) error {
+	if strings.HasPrefix(out.Conv.Thread, "biz") {
+		// Secretary Mode: lands on the approval card or is dropped; never a
+		// plain post, a reaction or a file.
+		return t.businessOutbound(ctx, out)
+	}
 	if out.File != nil {
 		return t.sendFile(ctx, out)
 	}
@@ -813,14 +773,6 @@ func (t *Interface) Send(ctx context.Context, out core.Outbound) error {
 		if err != nil {
 			return t.sendError(err)
 		}
-	}
-	if out.Formatted && out.TurnID != 0 && strings.HasPrefix(out.Conv.Thread, "biz") && strings.TrimSpace(out.Text) != "" && units(out.Text) <= maxText {
-		t.draftMu.Lock()
-		if draft, ok := t.drafts[out.Conv]; ok {
-			draft.Text, draft.At = out.Text, time.Now()
-			t.drafts[out.Conv] = draft
-		}
-		t.draftMu.Unlock()
 	}
 	return t.react(ctx, out)
 }
@@ -1027,6 +979,9 @@ func target(conv core.ConvKey) map[string]any {
 // (sendChatAction), as the hub does while a turn runs. Failures are ignored:
 // the indicator is cosmetic.
 func (t *Interface) Typing(ctx context.Context, conv core.ConvKey) {
+	if strings.HasPrefix(conv.Thread, "biz") {
+		return
+	}
 	body := target(conv)
 	body["action"] = "typing"
 	_ = t.call(ctx, "sendChatAction", body, nil, 10*time.Second)
