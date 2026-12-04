@@ -369,6 +369,17 @@ func (t *Interface) businessMessage(ctx context.Context, m *message, edited bool
 				t.editCard(ctx, m.Chat.ID, ch)
 			}
 		}
+	case m.From.ID == conn.User && !edited && t.botName != "" && strings.EqualFold(strings.TrimSpace(text), "@"+t.botName):
+		// The owner typed only the bot's name in the chat (the old inline
+		// picker habit, live 2026-12-04): a request to draft now, not his
+		// reply. It lifts the pause and skips the quiet gap.
+		ch.Paused = time.Time{}
+		switch n := ch.Next; {
+		case n == nil:
+			ch.Next = &bizDraft{ID: newDraftID(), State: stCollecting, Due: now, Manual: true}
+		case n.State == stCollecting:
+			n.Due, n.Manual = now, true
+		}
 	case m.From.ID == conn.User:
 		if edited {
 			edit(ch, m.MessageID, "owner", text)
