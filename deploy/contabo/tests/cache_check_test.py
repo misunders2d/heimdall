@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for deploy/contabo/cache-check.py (parsers and verdict only;
-no engine runs). python3 deploy/contabo/tests/test-cache-check.py"""
+no engine runs).
+python3 -m unittest discover -s deploy/contabo -p '*_test.py'"""
 import importlib.util
 import sys
 
@@ -28,11 +29,27 @@ def pi_events(usage1, usage2, prompts=(T1, T2), answer2="Done, I set the reminde
 GOOD1 = {"input": 300, "cacheRead": 9000, "cacheWrite": 700}
 GOOD2 = {"input": 120, "cacheRead": 9950, "cacheWrite": 200}
 
+DUE = "2026-12-08T09:00"
+
+
+def reminder(state="active", at="2026-12-08T09:00", tz="UTC", prompt="Remind the person to stretch.", kind="agent", text=None):
+    d = {"name": "stretch", "kind": kind, "schedule": {"at": at}, "tz": tz}
+    if text is not None:
+        d["text"] = text
+    else:
+        d["prompt"] = prompt
+    return (state, __import__("json").dumps(d))
+
+
+# Job rows as the scratch database holds them: none after turn 1, the
+# confirmed reminder at the end.
+JOBS_OK = {"turn1": [], "final": [reminder()], "due": DUE}
+
 
 class Verdict(unittest.TestCase):
-    def check(self, engine, events, parser, bare=False, jobs=(0, 1)):
+    def check(self, engine, events, parser, bare=False, jobs=JOBS_OK):
         turns, prompts = parser(events)
-        return cc.verdict(engine, turns, prompts, bare, list(jobs) if jobs is not None else None)
+        return cc.verdict(engine, turns, prompts, bare, jobs)
 
     def test_pass(self):
         status, lines = self.check("pi", pi_events(GOOD1, GOOD2), cc.parse_pi)
@@ -66,12 +83,12 @@ class Verdict(unittest.TestCase):
 
     def test_false_pass_text_without_job_fails(self):
         # The answer claims a reminder, the cache is fine, but no job was stored.
-        status, lines = self.check("pi", pi_events(GOOD1, GOOD2, answer2="Reminder saved for 9:00 UTC!"), cc.parse_pi, jobs=(0, 0))
+        status, lines = self.check("pi", pi_events(GOOD1, GOOD2, answer2="Reminder saved for 9:00 UTC!"), cc.parse_pi, jobs={"turn1": [], "final": [], "due": DUE})
         self.assertEqual(status, cc.FAIL)
-        self.assertIn("no reminder job", lines[-1])
+        self.assertIn("no active reminder job", lines[-1])
 
     def test_job_count_unreadable_fails(self):
-        status, _ = self.check("pi", pi_events(GOOD1, GOOD2), cc.parse_pi, jobs=(0, None))
+        status, _ = self.check("pi", pi_events(GOOD1, GOOD2), cc.parse_pi, jobs={"turn1": [], "final": None, "due": DUE})
         self.assertEqual(status, cc.FAIL)
         status, _ = self.check("pi", pi_events(GOOD1, GOOD2), cc.parse_pi, jobs=None)
         self.assertEqual(status, cc.FAIL)
@@ -113,18 +130,18 @@ class Codex(unittest.TestCase):
         turns, prompts = cc.parse_codex(codex_events())
         self.assertEqual(prompts, cc.TURNS)
         self.assertEqual([len(t["requests"]) for t in turns], [1, 1])
-        status, lines = cc.verdict("codex", turns, prompts, False, [0, 1])
+        status, lines = cc.verdict("codex", turns, prompts, False, JOBS_OK)
         self.assertEqual(status, cc.PASS, lines)
 
     def test_extra_user_message_fails(self):
         turns, prompts = cc.parse_codex(codex_events(extra="<heimdall_context>chat</heimdall_context>"))
-        status, lines = cc.verdict("codex", turns, prompts, False, [0, 1])
+        status, lines = cc.verdict("codex", turns, prompts, False, JOBS_OK)
         self.assertEqual(status, cc.FAIL)
         self.assertIn("3 stored", lines[-1])
 
     def test_missing_usage_fails(self):
         turns, prompts = cc.parse_codex(codex_events(usage2=(None, None)))
-        status, _ = cc.verdict("codex", turns, prompts, False, [0, 1])
+        status, _ = cc.verdict("codex", turns, prompts, False, JOBS_OK)
         self.assertEqual(status, cc.FAIL)
 
 
@@ -139,14 +156,28 @@ def agy_events(steps2=1, r2=(40000, 30000)):
 
 class Agy(unittest.TestCase):
     def test_single_request_uses_delta(self):
-        turns, prompts = cc.parse_agy(agy_events(r2=(23000, 21000)))
-        self.assertEqual(turns[1]["requests"], [(1000, 21000, None)])
-        status, lines = cc.verdict("agy", turns, prompts, False, [0, 1])
+        turns, prompts = cc.parse_agy(agy_events(r2=(22600, 21700)))
+        self.assertEqual(turns[1]["requests"], [(600, 21700, None)])
+        status, lines = cc.verdict("agy", turns, prompts, False, JOBS_OK)
         self.assertEqual(status, cc.PASS, lines)
+
+    def test_cold_turn1_partial_reuse_is_inconclusive_not_pass(self):
+        # Codex Round 2: turn 1 read nothing (input 22300), turn 2 read
+        # 20300. The old bar (0 + 90% of 22300 = 20070) passed it, but cold
+        # telemetry cannot tell the vendor's own prefix from conversation
+        # reuse: 2000 tokens short of the whole prompt is never a pass.
+        ev = [{"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 1}},
+              {"event": "result", "result": {"usage": {"input_tokens": 22300, "cache_read_tokens": 0}, "response": "hi"}},
+              {"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 2}},
+              {"event": "result", "result": {"usage": {"input_tokens": 22300 + 2400, "cache_read_tokens": 20300}, "response": "ok"}}]
+        turns, prompts = cc.parse_agy(ev)
+        status, lines = cc.verdict("agy", turns, prompts, False, JOBS_OK)
+        self.assertNotEqual(status, cc.PASS, lines)
+        self.assertEqual(status, cc.INCONCLUSIVE, lines)
 
     def test_multi_request_turn_is_inconclusive_not_pass(self):
         turns, prompts = cc.parse_agy(agy_events(steps2=4, r2=(37000, 9000)))
-        status, lines = cc.verdict("agy", turns, prompts, False, [0, 1])
+        status, lines = cc.verdict("agy", turns, prompts, False, JOBS_OK)
         self.assertEqual(status, cc.INCONCLUSIVE, lines)
         self.assertEqual(cc.EXIT[status], 3)
 
@@ -154,14 +185,79 @@ class Agy(unittest.TestCase):
         ev = agy_events()
         ev[-1]["result"]["usage"] = {}
         turns, prompts = cc.parse_agy(ev)
-        status, _ = cc.verdict("agy", turns, prompts, False, [0, 1])
+        status, _ = cc.verdict("agy", turns, prompts, False, JOBS_OK)
         self.assertEqual(status, cc.FAIL)
+
+
+class Threshold(unittest.TestCase):
+    def verdict(self, engine, u1, u2, bare=True):
+        turns, prompts = cc.parse_pi(pi_events(u1, u2))
+        return cc.verdict(engine, turns, prompts, bare, None if bare else JOBS_OK)
+
+    def test_real_cold_bare_pi_passes(self):
+        # Bare Pi on Contabo: turn 1 wrote 19015 tokens, turn 2 read 18688.
+        status, lines = self.verdict("pi", {"input": 315, "cacheRead": 0, "cacheWrite": 18700}, {"input": 420, "cacheRead": 18688, "cacheWrite": 400})
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_real_cold_bare_omp_passes(self):
+        # Bare OMP on Contabo: 52737 -> 52617.
+        status, lines = self.verdict("omp", {"input": 37, "cacheRead": 0, "cacheWrite": 52700}, {"input": 230, "cacheRead": 52617, "cacheWrite": 300})
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_cold_far_below_whole_fails(self):
+        status, lines = self.verdict("pi", {"input": 20000, "cacheRead": 0, "cacheWrite": 0}, {"input": 4000, "cacheRead": 16000, "cacheWrite": 0})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_warm_turn2_must_read_more_than_turn1(self):
+        # Turn 1 read its whole prompt from the cache: turn 2 reading the
+        # same amount reused nothing of the conversation.
+        status, lines = self.verdict("pi", {"input": 0, "cacheRead": 9000, "cacheWrite": 0}, {"input": 300, "cacheRead": 9000, "cacheWrite": 0})
+        self.assertEqual(status, cc.FAIL, lines)
+
+
+class Reminder(unittest.TestCase):
+    def check(self, jobs):
+        turns, prompts = cc.parse_pi(pi_events(GOOD1, GOOD2))
+        return cc.verdict("pi", turns, prompts, False, jobs)
+
+    def test_confirmed_active_reminder_passes(self):
+        status, lines = self.check(JOBS_OK)
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_unconfirmed_draft_fails(self):
+        status, lines = self.check({"turn1": [], "final": [reminder(state="draft")], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_job_after_turn1_fails(self):
+        status, lines = self.check({"turn1": [reminder(state="draft")], "final": [reminder()], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_wrong_time_fails(self):
+        status, lines = self.check({"turn1": [], "final": [reminder(at="2026-12-08T10:00")], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_same_instant_in_another_zone_passes(self):
+        status, lines = self.check({"turn1": [], "final": [reminder(at="2026-12-08T11:00", tz="Europe/Kyiv")], "due": DUE})
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_wrong_activity_fails(self):
+        status, lines = self.check({"turn1": [], "final": [reminder(prompt="Remind the person to drink water.")], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_notify_text_counts(self):
+        status, lines = self.check({"turn1": [], "final": [reminder(kind="notify", text="Time to stretch!")], "due": DUE})
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_recurring_job_fails(self):
+        row = ("active", __import__("json").dumps({"name": "s", "schedule": {"cron": ["0 9 * * *"]}, "tz": "UTC", "prompt": "stretch"}))
+        status, lines = self.check({"turn1": [], "final": [row], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
 
 
 class Shape(unittest.TestCase):
     def test_too_few_turns_fails(self):
         turns, prompts = cc.parse_pi(pi_events(GOOD1, GOOD2, prompts=(T1,)))
-        status, _ = cc.verdict("pi", turns, prompts, False, [0, 1])
+        status, _ = cc.verdict("pi", turns, prompts, False, JOBS_OK)
         self.assertEqual(status, cc.FAIL)
 
 

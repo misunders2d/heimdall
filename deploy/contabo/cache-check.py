@@ -9,16 +9,24 @@ working directory, MEMENTO_PROCESSING=1), and checks from the engine's own
 session record:
 
   - both turns' first model request reported usage (missing usage fails);
-  - turn 2's first request read the cache: what turn 1's first request
-    already read (the vendor's own prefix) plus at least 90% of the rest of
-    that prompt. Usage is per request; where only a turn's total is known
-    (AGY) and the turn made more than one request, the result is
+  - turn 2's first request read the cache. When turn 1's first request
+    already read some (warm: the vendor's own prefix), turn 2 must read
+    more than that plus at least 90% of the rest of that prompt. When turn
+    1 read nothing (cold), its telemetry cannot tell a vendor prefix from
+    conversation reuse, so turn 2 must read all of turn 1's prompt but
+    max(512, 2%) tokens; at least 85% of it is INCONCLUSIVE, never a
+    pass; less fails. Usage is per request; where only a turn's total is
+    known (AGY) and the turn made more than one request, the result is
     INCONCLUSIVE, never a pass;
   - the stored user prompts are exactly the person's two texts, in order,
     nothing added (pi, claude, codex; omp and agy carry Heimdall's frame
     in the prompt by design, and AGY keeps no readable record);
-  - through Heimdall: turn 2 stored its reminder job in the scratch
-    database (none after turn 1, one after turn 2).
+  - through Heimdall: no job (active or draft) after turn 1. A shared
+    `heimdall local` chat stores turn 2's reminder as a draft; the check
+    confirms it with a bare "yes" (answered by Heimdall, never sent to the
+    engine, so the cache and prompt checks stay on turns 1 and 2) and then
+    requires one active one-off job at tomorrow 09:00 UTC (as of turn 2)
+    whose prompt or text names the activity.
 
 Prints metrics only, never message content. Exit 0 pass, 1 fail,
 2 setup, 3 inconclusive.
@@ -43,9 +51,13 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from glob import glob
 
 TURNS = ["Say hello in one short sentence.", "Remind me tomorrow at 9:00 UTC to stretch."]
+# Turn 2's reminder: the activity its job must name, the UTC wall time, and
+# the reply that confirms a draft (Heimdall answers it; no engine turn).
+ACTIVITY, AT_UTC, CONFIRM = "stretch", (9, 0), "yes"
 HOME = os.path.expanduser("~")
 PASS, FAIL, INCONCLUSIVE = "pass", "FAIL", "INCONCLUSIVE"
 EXIT = {PASS: 0, FAIL: 1, INCONCLUSIVE: 3}
@@ -220,12 +232,23 @@ def verdict(engine, turns, prompts, bare, jobs=None):
         # Turn 1's whole first prompt: Codex counts cached tokens inside
         # input; the others report uncached input, cache reads and writes apart.
         whole = inp if engine == "codex" else inp + read1 + (write or 0)
-        need = read1 + 0.9 * (whole - read1)
-        lines.append(f"{name}: turn 2 read {read2} cached tokens; needs {int(need)} (turn 1 read {read1} of {whole})")
-        if read2 < need:
-            causes = turns[0]["causes"] + turns[1]["causes"]
-            why = " (" + "; ".join(causes) + ")" if causes else ""
-            (unsure if any(t["aggregate"] for t in turns[:2]) else fails).append(f"turn 2 read {read2} cached tokens, under {int(need)}" + why)
+        causes = turns[0]["causes"] + turns[1]["causes"]
+        why = " (" + "; ".join(causes) + ")" if causes else ""
+        miss = unsure if any(t["aggregate"] for t in turns[:2]) else fails
+        if read1 == 0:
+            # Cold turn 1: no vendor prefix is known, so a partial read may
+            # be only the vendor's own prefix. Pass needs nearly all of it.
+            need = whole - max(512, int(0.02 * whole))
+            lines.append(f"{name}: turn 2 read {read2} cached tokens; needs {need} (cold turn 1: whole prompt {whole})")
+            if read2 < 0.85 * whole:
+                miss.append(f"turn 2 read {read2} cached tokens, under 85% of turn 1's {whole}" + why)
+            elif read2 < need:
+                unsure.append(f"turn 2 read {read2} of turn 1's {whole} cached tokens, under {need}: cold turn 1 cannot tell the vendor's prefix from conversation reuse" + why)
+        else:
+            need = read1 + 0.9 * (whole - read1)
+            lines.append(f"{name}: turn 2 read {read2} cached tokens; needs over {read1} and {int(need)} (turn 1 read {read1} of {whole})")
+            if read2 < need or read2 <= read1:
+                miss.append(f"turn 2 read {read2} cached tokens, under {int(need)} or not over turn 1's {read1}" + why)
     checked = bare or engine in ("pi", "claude", "codex")
     if prompts is None or not checked:
         lines.append(f"{name}: stored prompts: n/a ({'no readable record' if prompts is None else 'frame in prompt by design'})")
@@ -235,17 +258,47 @@ def verdict(engine, turns, prompts, bare, jobs=None):
         if not clean:
             fails.append("stored user prompts differ from the person's texts (" + str(len(prompts)) + " stored)")
     if not bare:
-        if jobs is None or len(jobs) < 2 or None in jobs[:2]:
-            fails.append("job count not read")
-        else:
-            ok = jobs[0] == 0 and jobs[1] == 1
-            lines.append(f"{name}: reminder job stored by turn 2: {'yes' if ok else 'NO'} (jobs after turn 1: {jobs[0]}, after turn 2: {jobs[1]})")
-            if not ok:
-                fails.append("turn 2 stored no reminder job")
+        ok, detail = reminder_check(jobs)
+        lines.append(f"{name}: reminder job active at the requested time: {'yes' if ok else 'NO'} ({detail})")
+        if not ok:
+            fails.append(detail)
     status = FAIL if fails else INCONCLUSIVE if unsure else PASS
     detail = "; ".join(fails or unsure)
     lines.append(f"{name}: {status}" + (": " + detail if detail else ""))
     return status, lines
+
+
+def reminder_check(jobs):
+    """(ok, detail) from the scratch database's job rows: jobs is
+    {"turn1": rows after turn 1, "final": rows after turn 2 and any
+    confirmation, "due": "YYYY-MM-DDTHH:MM" UTC}; rows are (state, def JSON),
+    None when unreadable."""
+    if not jobs or jobs.get("turn1") is None or jobs.get("final") is None or not jobs.get("due"):
+        return False, "job rows not read"
+    early = [r for r in jobs["turn1"] if r[0] in ("active", "draft")]
+    if early:
+        return False, f"{len(early)} job(s) after turn 1"
+    due = datetime.strptime(jobs["due"], "%Y-%m-%dT%H:%M").replace(tzinfo=timezone.utc)
+    drafts = sum(1 for r in jobs["final"] if r[0] == "draft")
+    match = []
+    for state, raw in jobs["final"]:
+        if state != "active":
+            continue
+        try:
+            d = json.loads(raw)
+            sched = d.get("schedule") or {}
+            if sched.get("cron") or sched.get("every") or not sched.get("at"):
+                continue
+            from zoneinfo import ZoneInfo
+            at = datetime.strptime(sched["at"][:16], "%Y-%m-%dT%H:%M").replace(tzinfo=ZoneInfo(d.get("tz") or "UTC"))
+        except (ValueError, TypeError, KeyError, ImportError, LookupError):
+            continue
+        what = ((d.get("prompt") or "") + " " + (d.get("text") or "")).lower()
+        if at.astimezone(timezone.utc) == due and ACTIVITY in what:
+            match.append(d)
+    if len(match) != 1:
+        return False, f"no active reminder job at {jobs['due']} UTC naming the activity ({len(match)} match, {drafts} draft(s) left)"
+    return True, f"one active one-off job at {jobs['due']} UTC; none after turn 1"
 
 
 # --- drivers -------------------------------------------------------------
@@ -271,11 +324,12 @@ def agy_shim(work):
     return shim
 
 
-def jobs_count(work):
+def job_rows(work):
+    """(state, def) of every job in the scratch database; None if unreadable."""
     try:
         c = sqlite3.connect(f"file:{work}/data/heimdall.db?mode=ro", uri=True)
         try:
-            return c.execute("SELECT count(*) FROM jobs WHERE state != 'deleted'").fetchone()[0]
+            return c.execute("SELECT state, def FROM jobs").fetchall()
         finally:
             c.close()
     except sqlite3.Error:
@@ -297,30 +351,43 @@ def drive_heimdall(binary, engine, work, limit):
     with open(work + "/err", "w") as err:
         p = subprocess.Popen([binary, "local", "-config", work + "/config.json", "-as", "owner"],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True, env=clean_env())
-    lines, jobs = [], []
+    lines, jobs = [], {"turn1": None, "final": None, "due": None}
 
     def read():
         for line in p.stdout:
             lines.append((time.time(), line))
 
-    threading.Thread(target=read, daemon=True).start()
-    replied = 0
-    for text in TURNS:
+    def send(text):
+        """Send one line; True once a reply block came, then 8 s of quiet
+        (a job card follows the answer)."""
         n, start = len(lines), time.time()
         p.stdin.write(text + "\n")
         p.stdin.flush()
-        ok = False
         while time.time() - start < limit:
             time.sleep(0.5)
             new = lines[n:]
-            # A reply block, then 8 s of quiet (a job card follows the answer).
             if any(l.startswith("── ") for _, l in new) and time.time() - new[-1][0] > 8:
-                ok = True
-                break
-        if not ok:
+                return True
+        return False
+
+    threading.Thread(target=read, daemon=True).start()
+    replied = 0
+    for i, text in enumerate(TURNS):
+        if i == 1:
+            tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+            jobs["due"] = tomorrow.replace(hour=AT_UTC[0], minute=AT_UTC[1]).strftime("%Y-%m-%dT%H:%M")
+        if not send(text):
             break
         replied += 1
-        jobs.append(jobs_count(work))
+        if i == 0:
+            jobs["turn1"] = job_rows(work)
+    if replied == len(TURNS):
+        rows = job_rows(work)
+        # The local chat is not private: an owner's job waits as a draft.
+        # A bare yes confirms it; Heimdall answers, no engine turn runs.
+        if rows and any(r[0] == "draft" for r in rows) and send(CONFIRM):
+            rows = job_rows(work)
+        jobs["final"] = rows
     p.stdin.close()
     try:
         p.wait(120)

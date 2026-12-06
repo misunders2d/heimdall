@@ -17,3 +17,6 @@ heimdall.json
 
 # private context lives outside the repository
 CONTEXT.md
+
+# Python bytecode (deploy script tests)
+__pycache__/
