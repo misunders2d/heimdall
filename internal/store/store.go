@@ -380,6 +380,10 @@ func readInbounds(rows *sql.Rows) ([]InboundRow, error) {
 			x.apply(&r.Inbound)
 		}
 		r.At = time.UnixMilli(at)
+		if r.Origin == core.OriginLive && core.SecretaryThread(r.Conv) {
+			// A Secretary draft stored before it had its own origin.
+			r.Origin = core.OriginSecretary
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()

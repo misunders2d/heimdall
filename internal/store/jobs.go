@@ -685,7 +685,7 @@ func (s *Store) SetMeta(key string, v int64) error {
 // PrivateChat is the newest private chat p wrote to the bot from, if any.
 func (s *Store) PrivateChat(p core.Principal) (core.ConvKey, bool, error) {
 	var k core.ConvKey
-	err := s.db.QueryRow(`SELECT iface,chat,thread FROM inbound WHERE platform=? AND user_id=? AND private=1 AND origin=? ORDER BY id DESC LIMIT 1`, p.Platform, p.ID, core.OriginLive).Scan(&k.Interface, &k.Chat, &k.Thread)
+	err := s.db.QueryRow(`SELECT iface,chat,thread FROM inbound WHERE platform=? AND user_id=? AND private=1 AND origin=? AND NOT (iface='telegram' AND thread LIKE 'biz%') ORDER BY id DESC LIMIT 1`, p.Platform, p.ID, core.OriginLive).Scan(&k.Interface, &k.Chat, &k.Thread)
 	if errors.Is(err, sql.ErrNoRows) {
 		return k, false, nil
 	}

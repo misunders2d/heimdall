@@ -120,7 +120,7 @@ func Main() {
 		data, _ := json.Marshal(map[string]any{"heimdall": inherited, "turn_dir": os.Getenv("HEIMDALL_TURN_DIR"), "capabilities": os.Getenv("HEIMDALL_CALLER_CAPABILITIES"), "args": os.Args[1:], "oauth": os.Getenv("MCP_OAUTH_DIR"), "servers": os.Getenv("PI_MCP_OAUTH_SERVERS"), "client": os.Getenv("SLACK_CLIENT_ID"), "secret": os.Getenv("SLACK_CLIENT_SECRET"), "memory": os.Getenv("MEMENTO_PROCESSING"), "restricted": os.Getenv("PI_RESTRICTED_EXTERNAL_USER")})
 		_ = os.WriteFile(capture, data, 0600)
 	}
-	f := &fake{name: name, state: os.Getenv(envState), in: bufio.NewScanner(os.Stdin), out: json.NewEncoder(os.Stdout)}
+	f := &fake{name: name, state: os.Getenv(envState), in: bufio.NewScanner(os.Stdin), out: json.NewEncoder(os.Stdout), instructions: arg("--append-system-prompt")}
 	f.in.Buffer(make([]byte, 1<<20), 8<<20)
 	if _, err := os.Stat(filepath.Join(f.state, "lingering")); err == nil {
 		_ = os.WriteFile(filepath.Join(f.state, "overlap"), nil, 0o600)
@@ -173,6 +173,7 @@ type fake struct {
 	prompt               string
 	metadata             string
 	inputContext         string
+	instructions         string // launch session instructions: --append-system-prompt or Codex developerInstructions
 	hookContextDelivered bool
 	turn                 int
 	resumed              bool
@@ -228,17 +229,18 @@ func (f *fake) record(kind, text string, images int) {
 		return
 	}
 	defer file.Close()
-	_ = json.NewEncoder(file).Encode(Input{Harness: f.name, Kind: kind, Text: text, Images: images, Context: f.inputContext, HookContext: f.hookContextDelivered})
+	_ = json.NewEncoder(file).Encode(Input{Harness: f.name, Kind: kind, Text: text, Images: images, Context: f.inputContext, Instructions: f.instructions, HookContext: f.hookContextDelivered})
 }
 
 // Input is one recorded harness input.
 type Input struct {
-	Harness     string `json:"harness"`
-	Kind        string `json:"kind"`
-	Text        string `json:"text"`
-	Images      int    `json:"images"`
-	Context     string `json:"context,omitempty"`
-	HookContext bool   `json:"hook_context,omitempty"`
+	Harness      string `json:"harness"`
+	Kind         string `json:"kind"`
+	Text         string `json:"text"`
+	Images       int    `json:"images"`
+	Context      string `json:"context,omitempty"`
+	Instructions string `json:"instructions,omitempty"`
+	HookContext  bool   `json:"hook_context,omitempty"`
 }
 
 // Inputs reads the inputs recorded in state, oldest first.
@@ -258,6 +260,10 @@ func (f *fake) read() (map[string]any, bool) {
 	for f.in.Scan() {
 		var m map[string]any
 		if json.Unmarshal(f.in.Bytes(), &m) == nil {
+			if m["method"] == "thread/start" || m["method"] == "thread/resume" {
+				params, _ := m["params"].(map[string]any)
+				f.instructions, _ = params["developerInstructions"].(string)
+			}
 			if m["method"] == "thread/inject_items" {
 				params, _ := m["params"].(map[string]any)
 				items, _ := params["items"].([]any)

@@ -242,7 +242,7 @@ func ownerIngress(tx interface {
 			continue
 		}
 		var found int
-		err = tx.QueryRow(`SELECT 1 FROM inbound WHERE iface=? AND chat=? AND thread=? AND platform=? AND user_id=? AND private=1 AND origin=? AND coalesce(json_extract(nullif(extra,''),'$.mcp_control'),0)=0 LIMIT 1`, k.Interface, k.Chat, k.Thread, p.Platform, p.ID, core.OriginLive).Scan(&found)
+		err = tx.QueryRow(`SELECT 1 FROM inbound WHERE iface=? AND chat=? AND thread=? AND platform=? AND user_id=? AND private=1 AND origin=? AND NOT (iface='telegram' AND thread LIKE 'biz%') AND coalesce(json_extract(nullif(extra,''),'$.mcp_control'),0)=0 LIMIT 1`, k.Interface, k.Chat, k.Thread, p.Platform, p.ID, core.OriginLive).Scan(&found)
 		if err == nil {
 			return nil
 		}
@@ -268,7 +268,7 @@ func (s *Store) ControlBinding(key string, source ...*core.ConvKey) (core.Princi
 		return p, core.ConvKey{}, err
 	}
 	var k core.ConvKey
-	query := `SELECT iface,chat,thread,user_email,user_team,user_key_id FROM inbound WHERE platform=? AND user_id=? AND private=1 AND origin=? AND coalesce(json_extract(nullif(extra,''),'$.mcp_control'),0)=0`
+	query := `SELECT iface,chat,thread,user_email,user_team,user_key_id FROM inbound WHERE platform=? AND user_id=? AND private=1 AND origin=? AND NOT (iface='telegram' AND thread LIKE 'biz%') AND coalesce(json_extract(nullif(extra,''),'$.mcp_control'),0)=0`
 	args := []any{p.Platform, p.ID, core.OriginLive}
 	if len(source) > 0 && source[0] != nil {
 		k := source[0]
@@ -322,7 +322,7 @@ func (s *Store) ControlOrigin(p core.Principal, k core.ConvKey, private bool) er
 		return errors.New("invalid platform request origin")
 	}
 	var found int
-	err := s.db.QueryRow(`SELECT 1 FROM inbound WHERE platform=? AND user_id=? AND iface=? AND chat=? AND thread=? AND private=? AND user_team=? AND origin=? AND coalesce(json_extract(nullif(extra,''),'$.mcp_control'),0)=0 LIMIT 1`, p.Platform, p.ID, k.Interface, k.Chat, k.Thread, private, p.Team, core.OriginLive).Scan(&found)
+	err := s.db.QueryRow(`SELECT 1 FROM inbound WHERE platform=? AND user_id=? AND iface=? AND chat=? AND thread=? AND private=? AND user_team=? AND origin=? AND NOT (iface='telegram' AND thread LIKE 'biz%') AND coalesce(json_extract(nullif(extra,''),'$.mcp_control'),0)=0 LIMIT 1`, p.Platform, p.ID, k.Interface, k.Chat, k.Thread, private, p.Team, core.OriginLive).Scan(&found)
 	if err != nil {
 		return errors.New("request origin has no matching live ingress")
 	}

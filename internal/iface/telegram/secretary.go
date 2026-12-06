@@ -86,6 +86,10 @@ type bizDraft struct {
 	Card        int64     `json:"card,omitempty"` // card message ID in the owner DM
 	Note        string    `json:"note,omitempty"`
 	Stale       string    `json:"stale,omitempty"` // set while drafting: the card starts stale
+	// Submitted is set once the router took the draft turn. A draft saved as
+	// drafting but never submitted (Heimdall stopped in between) is offered
+	// again under the same message ID, which the router deduplicates.
+	Submitted bool `json:"submitted,omitempty"`
 }
 
 type bizChat struct {
@@ -99,11 +103,38 @@ type bizChat struct {
 	Next   *bizDraft `json:"next,omitempty"` // the burst being collected or drafted
 }
 
+// chatKey is one contact chat of one owner: two approved owners can share
+// a contact, and each keeps its own history and cards.
+type chatKey struct{ Owner, Chat int64 }
+
+func (k chatKey) MarshalText() ([]byte, error) {
+	return []byte(strconv.FormatInt(k.Owner, 10) + ":" + strconv.FormatInt(k.Chat, 10)), nil
+}
+
+// UnmarshalText reads "owner:chat", or a bare chat ID from state written
+// before chats were keyed by owner (migrated on load from bizChat.Owner).
+func (k *chatKey) UnmarshalText(b []byte) error {
+	o, c, both := strings.Cut(string(b), ":")
+	if !both {
+		o, c = "0", o
+	}
+	owner, err := strconv.ParseInt(o, 10, 64)
+	if err != nil {
+		return err
+	}
+	chat, err := strconv.ParseInt(c, 10, 64)
+	if err != nil {
+		return err
+	}
+	*k = chatKey{owner, chat}
+	return nil
+}
+
 type secState struct {
-	Conns  map[string]*bizConn `json:"conns,omitempty"`
-	Latest map[int64]string    `json:"latest,omitempty"` // owner user ID → newest enabled connection
-	Chats  map[int64]*bizChat  `json:"chats,omitempty"`
-	Cards  map[string]int64    `json:"cards,omitempty"` // "ownerChat:cardMsg" → contact chat
+	Conns  map[string]*bizConn  `json:"conns,omitempty"`
+	Latest map[int64]string     `json:"latest,omitempty"` // owner user ID → newest enabled connection
+	Chats  map[chatKey]*bizChat `json:"chats,omitempty"`
+	Cards  map[string]int64     `json:"cards,omitempty"` // "ownerChat:cardMsg" → contact chat
 }
 
 type secretary struct {
@@ -130,7 +161,13 @@ func newSecretary(path string, logf func(string, ...any)) *secretary {
 		s.st.Latest = map[int64]string{}
 	}
 	if s.st.Chats == nil {
-		s.st.Chats = map[int64]*bizChat{}
+		s.st.Chats = map[chatKey]*bizChat{}
+	}
+	for k, ch := range s.st.Chats {
+		if k.Owner == 0 && ch.Owner != 0 {
+			delete(s.st.Chats, k)
+			s.st.Chats[chatKey{ch.Owner, k.Chat}] = ch
+		}
 	}
 	if s.st.Cards == nil {
 		s.st.Cards = map[string]int64{}
@@ -181,13 +218,13 @@ func (s *secretary) save() error {
 // bound keeps the state small: old idle chats and old card IDs go.
 func (s *secretary) bound() {
 	if len(s.st.Chats) > chatsKeep {
-		var idle []int64
+		var idle []chatKey
 		for id, ch := range s.st.Chats {
 			if ch.Next == nil && (ch.Card == nil || ch.Card.State == stClosed) {
 				idle = append(idle, id)
 			}
 		}
-		slices.SortFunc(idle, func(a, b int64) int { return s.st.Chats[a].Seen.Compare(s.st.Chats[b].Seen) })
+		slices.SortFunc(idle, func(a, b chatKey) int { return s.st.Chats[a].Seen.Compare(s.st.Chats[b].Seen) })
 		for _, id := range idle[:min(len(idle), len(s.st.Chats)-chatsKeep)] {
 			delete(s.st.Chats, id)
 		}
@@ -353,10 +390,11 @@ func (t *Interface) businessMessage(ctx context.Context, m *message, edited bool
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	ch := s.st.Chats[m.Chat.ID]
+	key := chatKey{conn.User, m.Chat.ID}
+	ch := s.st.Chats[key]
 	if ch == nil {
 		ch = &bizChat{}
-		s.st.Chats[m.Chat.ID] = ch
+		s.st.Chats[key] = ch
 	}
 	ch.Owner, ch.Conn, ch.Seen = conn.User, conn.ID, now
 	switch {
@@ -467,7 +505,7 @@ func (t *Interface) businessDeleted(ctx context.Context, d *businessDeleted) err
 	s := t.sec
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ch := s.st.Chats[d.Chat.ID]
+	ch := s.st.Chats[chatKey{conn.User, d.Chat.ID}]
 	if ch == nil {
 		return nil
 	}
@@ -500,14 +538,15 @@ func (t *Interface) secretaryTick(ctx context.Context, accept func(context.Conte
 	s.mu.Lock()
 	now := time.Now()
 	type fire struct {
-		chat int64
-		in   core.Inbound
-		id   string
-		gen  int
+		key chatKey
+		in  core.Inbound
+		id  string
+		gen int
 	}
 	var fires []fire
 	changed := false
-	for chatID, ch := range s.st.Chats {
+	for key, ch := range s.st.Chats {
+		chatID := key.Chat
 		if d := ch.Card; live(d) && d.State != stSending && now.After(d.Expires) {
 			d.State, d.Note = stClosed, "Expired"
 			t.editCard(ctx, chatID, ch)
@@ -535,8 +574,12 @@ func (t *Interface) secretaryTick(ctx context.Context, accept func(context.Conte
 				continue
 			}
 			n.Gen++
-			n.State, n.Started, changed = stDrafting, now, true
-			fires = append(fires, fire{chat: chatID, in: t.draftInbound(chatID, ch, n), id: n.ID, gen: n.Gen})
+			n.State, n.Started, n.Submitted, changed = stDrafting, now, false, true
+			fires = append(fires, fire{key: key, in: t.draftInbound(chatID, ch, n), id: n.ID, gen: n.Gen})
+		case n.State == stDrafting && !n.Submitted:
+			// Saved as drafting, then Heimdall stopped before the router took
+			// it: offered again with the same message ID (deduplicated).
+			fires = append(fires, fire{key: key, in: t.draftInbound(chatID, ch, n), id: n.ID, gen: n.Gen})
 		case n.State == stDrafting && now.Sub(n.Started) > draftWait:
 			t.finishDraft(ctx, chatID, ch, n.ID, n.Gen, "No draft: none arrived in time", true)
 			changed = true
@@ -549,17 +592,24 @@ func (t *Interface) secretaryTick(ctx context.Context, accept func(context.Conte
 	}
 	s.mu.Unlock()
 	for _, f := range fires {
-		if err := accept(ctx, f.in); err != nil {
+		err := accept(ctx, f.in)
+		if err != nil {
 			// Not taken (for example access files unreadable): the burst
 			// fires again on a later tick.
-			t.logf("secretary draft for chat %d not accepted yet: %v", f.chat, err)
-			s.mu.Lock()
-			if ch := s.st.Chats[f.chat]; ch != nil && ch.Next != nil && ch.Next.ID == f.id && ch.Next.Gen == f.gen && ch.Next.State == stDrafting {
-				ch.Next.State, ch.Next.Due = stCollecting, time.Now().Add(t.secTick)
-				_ = s.save()
-			}
-			s.mu.Unlock()
+			t.logf("secretary draft for chat %d not accepted yet: %v", f.key.Chat, err)
 		}
+		s.mu.Lock()
+		if ch := s.st.Chats[f.key]; ch != nil && ch.Next != nil && ch.Next.ID == f.id && ch.Next.Gen == f.gen && ch.Next.State == stDrafting {
+			if err != nil {
+				ch.Next.State, ch.Next.Due = stCollecting, time.Now().Add(t.secTick)
+			} else {
+				ch.Next.Submitted = true
+			}
+			if err := s.save(); err != nil {
+				t.logf("secretary state not saved: %v", err)
+			}
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -598,8 +648,11 @@ func (t *Interface) draftInbound(chatID int64, ch *bizChat, n *bizDraft) core.In
 	}
 	context := router.Untrusted("Telegram business chat history", "Contact: "+ch.Name+"\n"+strings.Join(hist, "\n")) + "\n" + router.Untrusted("Telegram business messages to answer", n.Incoming)
 	return core.Inbound{Conv: conv, MsgID: fmt.Sprintf("biz:%d:%s.%d", chatID, n.ID, n.Gen), From: core.Principal{Platform: core.PlatformTelegram, ID: owner},
-		Origin: core.OriginLive, At: time.Now(), Text: text, Context: context,
-		Private: true, // owner decision (MEL-897, 2026-12-04): drafts use his memory and data, same powers as his own DM
+		Origin: core.OriginSecretary, At: time.Now(), Text: text, Context: context,
+		// Owner decision (MEL-897, 2026-12-04): drafts read his memory and
+		// data like his own DM. OriginSecretary keeps them from acting: no
+		// jobs, scheduler control, task intake or private-ingress binding.
+		Private: true,
 	}
 }
 
@@ -607,10 +660,11 @@ func (t *Interface) draftInbound(chatID int64, ch *bizChat, n *bizDraft) core.In
 // answer or failure becomes the card; anything else is dropped.
 func (t *Interface) businessOutbound(ctx context.Context, out core.Outbound) error {
 	chatID, err := strconv.ParseInt(strings.TrimPrefix(out.Conv.Thread, "biz"), 10, 64)
+	owner, oerr := strconv.ParseInt(out.Conv.Chat, 10, 64)
 	rest, okRef := strings.CutPrefix(out.ReplyTo, fmt.Sprintf("biz:%d:", chatID))
 	id, genText, _ := strings.Cut(rest, ".")
 	gen, gerr := strconv.Atoi(genText)
-	if t.sec == nil || err != nil || !okRef || gerr != nil || out.File != nil {
+	if t.sec == nil || err != nil || oerr != nil || !okRef || gerr != nil || out.File != nil {
 		t.logf("secretary output in %s dropped", out.Conv)
 		return nil
 	}
@@ -624,28 +678,15 @@ func (t *Interface) businessOutbound(ctx context.Context, out core.Outbound) err
 		failed, text = true, "No draft: "+or(text, "no draft text came back")
 	case strings.HasPrefix(text, "⚠"):
 		failed, text = true, "No draft: "+text
-	case out.Formatted && text != "":
-		// A job card from a draft turn (drafts run as the owner's private
-		// turn, MEL-897; cards are the only Formatted notices): shown to the
-		// owner as a DM post naming the contact, so nothing is applied
-		// unseen. Plain Heimdall chatter ("Queued …") stays dropped.
-		name := "Telegram contact"
-		t.sec.mu.Lock()
-		if ch := t.sec.st.Chats[chatID]; ch != nil && ch.Name != "" {
-			name = ch.Name
-		}
-		t.sec.mu.Unlock()
-		notice := out
-		notice.Conv.Thread, notice.ReplyTo = "", ""
-		notice.Text = "Secretary · " + strings.NewReplacer("_", "\\_", "*", "\\*", "`", "\\`", "[", "\\[").Replace(name) + ":\n" + out.Text
-		return t.Send(ctx, notice)
 	default:
+		// Plain Heimdall chatter ("Queued …"). Draft turns never propose
+		// jobs (core.OriginSecretary), so no card can land here.
 		return nil
 	}
 	s := t.sec
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ch := s.st.Chats[chatID]
+	ch := s.st.Chats[chatKey{owner, chatID}]
 	if ch == nil {
 		return nil
 	}
@@ -823,7 +864,7 @@ func (t *Interface) businessCallback(ctx context.Context, q *callbackQuery) {
 	s := t.sec
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ch := s.st.Chats[chatID]
+	ch := s.st.Chats[chatKey{q.From.ID, chatID}]
 	if ch == nil || ch.Owner != q.From.ID || ch.Card == nil || ch.Card.ID != parts[2] || ch.Card.Card != q.Message.MessageID {
 		return
 	}
@@ -921,7 +962,7 @@ func (t *Interface) sendDraft(ctx context.Context, chatID int64, ch *bizChat) st
 		answer = "Not sent: " + clipRunes(api.desc, 150)
 	}
 	cur := ch.Card
-	if s.st.Chats[chatID] != ch || cur == nil || cur.ID != draftID {
+	if s.st.Chats[chatKey{ch.Owner, chatID}] != ch || cur == nil || cur.ID != draftID {
 		return answer
 	}
 	switch {
@@ -956,7 +997,7 @@ func (t *Interface) cardReply(ctx context.Context, m *message) bool {
 	if !t.secOwner(m.From.ID) {
 		return true
 	}
-	ch := s.st.Chats[chatID]
+	ch := s.st.Chats[chatKey{m.Chat.ID, chatID}]
 	if ch == nil || ch.Card == nil || ch.Card.Card != r.MessageID || !live(ch.Card) || ch.Card.State == stSending || time.Now().After(ch.Card.Expires) {
 		t.logf("reply to a closed secretary card ignored")
 		return true

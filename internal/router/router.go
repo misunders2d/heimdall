@@ -2006,7 +2006,8 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			}
 		}
 		note := ""
-		if c.r.opt.Jobs != nil && t.job == nil && t.review == nil && !t.detached && !batch[0].row.MCPControl {
+		secretary := batch[0].row.Origin == core.OriginSecretary
+		if c.r.opt.Jobs != nil && t.job == nil && t.review == nil && !t.detached && !batch[0].row.MCPControl && !secretary {
 			// A new native session learns once how to propose a job. Employees
 			// get it every turn: they have no scheduler tool, and employee Pi
 			// turns run in a fresh directory, so Pi's --continue starts a new
@@ -2030,7 +2031,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		if t.fallbackNote != "" {
 			note = strings.TrimSpace(note + "\n\n" + t.fallbackNote)
 		}
-		if t.role == core.RoleOwner && t.review == nil && !t.detached && !batch[0].row.MCPControl {
+		if t.role == core.RoleOwner && t.review == nil && !t.detached && !batch[0].row.MCPControl && !secretary {
 			// Every owner turn knows what else runs, on every engine.
 			if live := c.liveWork(t); live != "" {
 				note = strings.TrimSpace(note + "\n\n" + c.r.scrub(live))
@@ -2480,7 +2481,14 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		// shared chat other people's text reached the model, so a proposal
 		// there waits for the owner's confirmation card.
 		direct := t.private && t.job == nil && !t.batch[0].row.MCPControl && t.batch[0].row.Origin == core.OriginLive
-		if clean, draft, jobChange, card = j.Prepare(scheduler.Caller{Principal: t.from, Role: t.role, Conv: c.key, Private: t.private}, answers, direct); card != "" {
+		if t.batch[0].row.Origin == core.OriginSecretary {
+			// A Secretary draft never makes or proposes a job: contact text
+			// reached the model. Any block is cut so it cannot reach the card.
+			for i := range answers {
+				answers[i] = scheduler.WithoutProposals(answers[i])
+			}
+			res.Answers, res.Answer = answers, strings.Join(slices.DeleteFunc(slices.Clone(answers), func(a string) bool { return a == "" }), "\n\n")
+		} else if clean, draft, jobChange, card = j.Prepare(scheduler.Caller{Principal: t.from, Role: t.role, Conv: c.key, Private: t.private}, answers, direct); card != "" {
 			res.Answers, res.Answer = clean, strings.Join(slices.DeleteFunc(slices.Clone(clean), func(a string) bool { return a == "" }), "\n\n")
 		}
 	}

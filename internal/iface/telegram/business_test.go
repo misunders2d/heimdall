@@ -247,7 +247,7 @@ func cardMsgID(t *testing.T, i *Interface, chatID int64) int64 {
 	t.Helper()
 	i.sec.mu.Lock()
 	defer i.sec.mu.Unlock()
-	ch := i.sec.st.Chats[chatID]
+	ch := i.sec.st.Chats[chatKey{42, chatID}]
 	if ch == nil || ch.Card == nil {
 		t.Fatal("no card for chat")
 	}
@@ -257,7 +257,7 @@ func cardMsgID(t *testing.T, i *Interface, chatID int64) int64 {
 func cardState(i *Interface, chatID int64) string {
 	i.sec.mu.Lock()
 	defer i.sec.mu.Unlock()
-	if ch := i.sec.st.Chats[chatID]; ch != nil && ch.Card != nil {
+	if ch := i.sec.st.Chats[chatKey{42, chatID}]; ch != nil && ch.Card != nil {
 		return ch.Card.State
 	}
 	return ""
@@ -286,7 +286,7 @@ func TestSecretaryBurstMakesOneCard(t *testing.T) {
 	if n := len(d.list()); n != 1 {
 		t.Fatalf("a burst of 3 made %d draft turns", n)
 	}
-	if in.Conv != (core.ConvKey{Interface: "telegram", Chat: "42", Thread: "biz73"}) || in.From.Key() != "telegram:42" || !in.Private || in.Origin != core.OriginLive {
+	if in.Conv != (core.ConvKey{Interface: "telegram", Chat: "42", Thread: "biz73"}) || in.From.Key() != "telegram:42" || !in.Private || in.Origin != core.OriginSecretary {
 		t.Fatalf("wrong draft route: %+v", in)
 	}
 	if err := in.Validate(); err != nil {
@@ -355,7 +355,7 @@ func TestSecretarySendOnce(t *testing.T) {
 		t.Fatalf("sent draft missing from history: %q", in.Context)
 	}
 	i.sec.mu.Lock()
-	ch := i.sec.st.Chats[73]
+	ch := i.sec.st.Chats[chatKey{42, 73}]
 	paused, bots := !ch.Paused.IsZero(), 0
 	for _, m := range ch.Hist {
 		if m.Who == "bot" {
@@ -534,7 +534,7 @@ func TestSecretaryOwnerMessageStalesAndPauses(t *testing.T) {
 	}
 	// After the pause, a new burst carries the owner's message as context.
 	i.sec.mu.Lock()
-	i.sec.st.Chats[73].Paused = time.Time{}
+	i.sec.st.Chats[chatKey{42, 73}].Paused = time.Time{}
 	i.sec.mu.Unlock()
 	f.push(bizMsgUpd(5, 73, 73, "Alex", "still there?", "owner"))
 	in := d.await(t, 2)
@@ -689,7 +689,7 @@ func TestSecretaryDefaultsThroughNew(t *testing.T) {
 	if i.secQuiet != 60*time.Second || i.secPause != 30*time.Minute || i.secExpiry != 24*time.Hour || i.secTick != time.Second {
 		t.Fatalf("defaults: quiet=%s pause=%s expiry=%s tick=%s", i.secQuiet, i.secPause, i.secExpiry, i.secTick)
 	}
-	i.sec.st.Chats[73] = &bizChat{Owner: 42, Card: &bizDraft{ID: "d", State: stSending, Card: 5}}
+	i.sec.st.Chats[chatKey{42, 73}] = &bizChat{Owner: 42, Card: &bizDraft{ID: "d", State: stSending, Card: 5}}
 	if err := i.sec.save(); err != nil {
 		t.Fatal(err)
 	}
@@ -697,7 +697,7 @@ func TestSecretaryDefaultsThroughNew(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := j.sec.st.Chats[73].Card; d == nil || d.State != stUnknown || j.secQuiet != time.Second {
+	if d := j.sec.st.Chats[chatKey{42, 73}].Card; d == nil || d.State != stUnknown || j.secQuiet != time.Second {
 		t.Fatalf("restart did not keep the card or mark a mid-send unknown: %+v", d)
 	}
 }
@@ -734,9 +734,9 @@ func TestSecretaryBizThreadNeverPostsPlainly(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Only the job card reaches the owner, named for the contact (drafts are
-	// his private turns, MEL-897); queue chatter, files and strays stay out.
-	if cards, _, _, _ := f.snapshot(); len(cards) != 1 || cards[0]["text"] != "Secretary · Alex:\nJob draft card" || f.called("sendDocument") || f.called("sendPhoto") {
+	// Nothing reaches the owner as a plain post: drafts never propose jobs
+	// (core.OriginSecretary), and queue chatter, files and strays stay out.
+	if cards, _, _, _ := f.snapshot(); len(cards) != 0 || f.called("sendDocument") || f.called("sendPhoto") {
 		t.Fatalf("biz output posted plainly: %v", cards)
 	}
 	f.mu.Lock()
@@ -811,7 +811,7 @@ func TestSecretaryStateBounded(t *testing.T) {
 		t.Fatalf("history %d", len(ch.Hist))
 	}
 	for k := range chatsKeep + 10 {
-		s.st.Chats[int64(k)] = &bizChat{Seen: time.Unix(int64(k), 0)}
+		s.st.Chats[chatKey{42, int64(k)}] = &bizChat{Seen: time.Unix(int64(k), 0)}
 	}
 	for k := range cardsKeep + 10 {
 		s.st.Cards[cardKey(42, int64(k))] = 1
@@ -819,7 +819,7 @@ func TestSecretaryStateBounded(t *testing.T) {
 	if err := s.save(); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.st.Chats) != chatsKeep || len(s.st.Cards) != cardsKeep || s.st.Chats[0] != nil || s.st.Chats[chatsKeep+9] == nil {
+	if len(s.st.Chats) != chatsKeep || len(s.st.Cards) != cardsKeep || s.st.Chats[chatKey{42, 0}] != nil || s.st.Chats[chatKey{42, chatsKeep + 9}] == nil {
 		t.Fatalf("bounds: chats=%d cards=%d", len(s.st.Chats), len(s.st.Cards))
 	}
 	var back secState
@@ -848,10 +848,88 @@ func TestSecretaryBotNameFromOwnerDraftsNow(t *testing.T) {
 		t.Fatalf("draft lacks the contact's message: %q", in.Context)
 	}
 	i.sec.mu.Lock()
-	ch := i.sec.st.Chats[73]
+	ch := i.sec.st.Chats[chatKey{42, 73}]
 	paused, hist := ch.Paused, len(ch.Hist)
 	i.sec.mu.Unlock()
 	if !paused.IsZero() || hist != 1 {
 		t.Fatalf("bot name counted as the owner's reply: paused=%v history=%d", paused, hist)
+	}
+}
+
+// Two approved owners who share a contact keep separate chats and drafts.
+func TestSecretaryChatsKeyedByOwner(t *testing.T) {
+	i, f := bizFixture(t, "")
+	f.conns["owner2"] = bizConnJSON("owner2", 43, true, true)
+	i.opt.Access = &core.Access{Owners: map[string]bool{"telegram:42": true, "telegram:43": true}}
+	d := &drafter{}
+	run(t, i, d.accept)
+	f.push(bizMsgUpd(1, 73, 73, "Alex", "hi 42", "owner"))
+	f.push(bizMsgUpd(1, 73, 73, "Alex", "hi 43", "owner2"))
+	d.await(t, 2)
+	chats := map[string]bool{}
+	for _, in := range d.list() {
+		chats[in.Conv.Chat+"/"+in.Conv.Thread] = true
+		if in.Origin != core.OriginSecretary {
+			t.Fatalf("draft origin %q", in.Origin)
+		}
+	}
+	if !chats["42/biz73"] || !chats["43/biz73"] {
+		t.Fatalf("draft conversations %v", chats)
+	}
+	i.sec.mu.Lock()
+	a, b := i.sec.st.Chats[chatKey{42, 73}], i.sec.st.Chats[chatKey{43, 73}]
+	i.sec.mu.Unlock()
+	if a == nil || b == nil || a == b || a.Owner != 42 || b.Owner != 43 || a.Hist[0].Text != "hi 42" || b.Hist[0].Text != "hi 43" {
+		t.Fatalf("chats collided: %+v %+v", a, b)
+	}
+}
+
+// State written before chats were keyed by owner is migrated on load.
+func TestSecretaryLegacyStateMigrates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.json")
+	if err := os.WriteFile(path, []byte(`{"chats":{"73":{"owner":42,"name":"Alex","seen":"2026-12-01T00:00:00Z"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := newSecretary(path, func(string, ...any) {})
+	if ch := s.st.Chats[chatKey{42, 73}]; ch == nil || ch.Name != "Alex" || len(s.st.Chats) != 1 {
+		t.Fatalf("legacy chat not migrated: %+v", s.st.Chats)
+	}
+	if err := s.save(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), `"42:73"`) {
+		t.Fatalf("state not rewritten with owner keys: %s", b)
+	}
+}
+
+// A draft saved as drafting but never handed to the router (Heimdall
+// stopped in between) is offered again under the same message ID, which the
+// router deduplicates; a submitted one is not.
+func TestSecretaryResubmitsUnsubmittedDraft(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "telegram-secretary.json")
+	f := &bizAPI{fakeAPI: newFakeAPI(t)}
+	s := newSecretary(state, func(string, ...any) {})
+	now := time.Now()
+	hist := []bizMsg{{ID: 1, Who: "contact", Text: "hi"}}
+	s.st.Chats[chatKey{42, 73}] = &bizChat{Owner: 42, Conn: "owner", Name: "Alex", Seen: now, Hist: hist,
+		Next: &bizDraft{ID: "d1", Gen: 1, State: stDrafting, Started: now, Msgs: []int64{1}, Incoming: "hi"}}
+	s.st.Chats[chatKey{42, 74}] = &bizChat{Owner: 42, Conn: "owner", Name: "Sam", Seen: now, Hist: hist,
+		Next: &bizDraft{ID: "d2", Gen: 1, State: stDrafting, Started: now, Msgs: []int64{1}, Incoming: "hi", Submitted: true}}
+	if err := s.save(); err != nil {
+		t.Fatal(err)
+	}
+	i := bizIface(t, f, state)
+	d := &drafter{}
+	run(t, i, d.accept)
+	in := d.await(t, 1)
+	time.Sleep(10 * i.secTick)
+	if got := d.list(); len(got) != 1 || in.MsgID != "biz:73:d1.1" || in.Origin != core.OriginSecretary {
+		t.Fatalf("resubmitted drafts: %+v", got)
+	}
+	i.sec.mu.Lock()
+	n := i.sec.st.Chats[chatKey{42, 73}].Next
+	i.sec.mu.Unlock()
+	if n == nil || !n.Submitted || n.Gen != 1 || n.State != stDrafting {
+		t.Fatalf("resubmitted draft state: %+v", n)
 	}
 }

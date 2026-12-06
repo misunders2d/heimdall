@@ -66,3 +66,22 @@ func TestParsePrincipalKey(t *testing.T) {
 		}
 	}
 }
+
+func TestSecretaryOriginOnlyInItsThread(t *testing.T) {
+	p := Principal{Platform: PlatformTelegram, ID: "42"}
+	biz := ConvKey{Interface: PlatformTelegram, Chat: "42", Thread: "biz73"}
+	dm := ConvKey{Interface: PlatformTelegram, Chat: "42"}
+	for _, c := range []struct {
+		in Inbound
+		ok bool
+	}{
+		{Inbound{Conv: biz, MsgID: "m", From: p, Origin: OriginSecretary}, true},
+		{Inbound{Conv: dm, MsgID: "m", From: p, Origin: OriginSecretary}, false},
+		{Inbound{Conv: biz, MsgID: "m", From: p, Origin: OriginLive}, false},
+		{Inbound{Conv: ConvKey{Interface: "slack", Chat: "D1", Thread: "biz1"}, MsgID: "m", From: p, Origin: OriginLive}, true},
+	} {
+		if err := c.in.Validate(); (err == nil) != c.ok {
+			t.Fatalf("%+v: %v", c.in, err)
+		}
+	}
+}
