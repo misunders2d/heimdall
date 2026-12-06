@@ -240,9 +240,11 @@ def verdict(engine, turns, prompts, bare, jobs=None):
             # be only the vendor's own prefix. Pass needs nearly all of it.
             need = whole - max(512, int(0.02 * whole))
             lines.append(f"{name}: turn 2 read {read2} cached tokens; needs {need} (cold turn 1: whole prompt {whole})")
-            if read2 < 0.85 * whole:
+            if read2 >= need:
+                pass
+            elif read2 < 0.85 * whole:
                 miss.append(f"turn 2 read {read2} cached tokens, under 85% of turn 1's {whole}" + why)
-            elif read2 < need:
+            else:
                 unsure.append(f"turn 2 read {read2} of turn 1's {whole} cached tokens, under {need}: cold turn 1 cannot tell the vendor's prefix from conversation reuse" + why)
         else:
             need = read1 + 0.9 * (whole - read1)

@@ -33,11 +33,14 @@ DUE = "2026-12-08T09:00"
 
 
 def reminder(state="active", at="2026-12-08T09:00", tz="UTC", prompt="Remind the person to stretch.", kind="agent", text=None):
-    d = {"name": "stretch", "kind": kind, "schedule": {"at": at}, "tz": tz}
+    # The def as Heimdall stores it (printed from a stored one-off job):
+    # {"name","kind","schedule":{"at"},"tz","to","prompt"|"text","overlap","session"}.
+    d = {"name": "stretch", "kind": kind, "schedule": {"at": at}, "tz": tz, "to": "here"}
     if text is not None:
         d["text"] = text
     else:
         d["prompt"] = prompt
+    d.update({"overlap": "skip", "session": "fresh"})
     return (state, __import__("json").dumps(d))
 
 
@@ -252,6 +255,40 @@ class Reminder(unittest.TestCase):
         row = ("active", __import__("json").dumps({"name": "s", "schedule": {"cron": ["0 9 * * *"]}, "tz": "UTC", "prompt": "stretch"}))
         status, lines = self.check({"turn1": [], "final": [row], "due": DUE})
         self.assertEqual(status, cc.FAIL, lines)
+
+
+class JobRows(unittest.TestCase):
+    """job_rows reads the scratch database as Heimdall writes it."""
+
+    def db(self, rows):
+        import sqlite3
+        import tempfile
+        work = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, work)
+        os.makedirs(work + "/data")
+        c = sqlite3.connect(work + "/data/heimdall.db")
+        c.execute("CREATE TABLE jobs(id TEXT PRIMARY KEY, name TEXT NOT NULL, state TEXT NOT NULL, def TEXT NOT NULL)")
+        for i, (state, d) in enumerate(rows):
+            c.execute("INSERT INTO jobs(id,name,state,def) VALUES(?,?,?,?)", (f"j{i}", "stretch", state, d))
+        c.commit()
+        c.close()
+        return work
+
+    def test_confirmed_job_read_from_sqlite_passes(self):
+        work = self.db([reminder(), reminder(state="deleted", at="2026-12-08T10:00")])
+        ok, detail = cc.reminder_check({"turn1": [], "final": cc.job_rows(work), "due": DUE})
+        self.assertTrue(ok, detail)
+
+    def test_draft_read_from_sqlite_fails(self):
+        work = self.db([reminder(state="draft")])
+        ok, detail = cc.reminder_check({"turn1": [], "final": cc.job_rows(work), "due": DUE})
+        self.assertFalse(ok)
+        self.assertIn("1 draft", detail)
+
+    def test_missing_database_is_unreadable(self):
+        ok, detail = cc.reminder_check({"turn1": [], "final": cc.job_rows("/nonexistent/scratch"), "due": DUE})
+        self.assertFalse(ok)
+        self.assertIn("not read", detail)
 
 
 class Shape(unittest.TestCase):
