@@ -46,9 +46,14 @@ const (
 // native run, so it must not be sent again as a follow-up.
 func (o SteerOutcome) HandedOver() bool { return o == SteerAccepted || o == SteerUnknown }
 
+// MaxAnswer is the reply text Heimdall keeps from a turn (bytes); longer
+// answers are cut. Anything that must arrive whole, such as a checkpoint
+// result block, has to fit it.
+const MaxAnswer = 256 << 10
+
 const (
-	maxAnswer = 256 << 10 // reply text kept
-	lineMax   = 4 << 20   // one native protocol line
+	maxAnswer = MaxAnswer
+	lineMax   = 4 << 20 // one native protocol line
 )
 
 // ExitGrace bounds how long a harness process may keep running after its
@@ -824,7 +829,11 @@ func (r *Run) SteerContext(ctx context.Context, id, text string, images []Image,
 		return SteerUnsupported
 	}
 	result := r.Steer(ctx, id, text, images)
-	if result == SteerQueued || result == SteerUnsupported {
+	// Only an accepted steer keeps its handover. An unknown one is fenced
+	// too: left staged, a later steer with the same text (a bare "yes")
+	// would take this older context; if the native run did take the input
+	// late, it goes without its context (the sender was told it is unknown).
+	if result != SteerAccepted {
 		os.Remove(path)
 	}
 	return result

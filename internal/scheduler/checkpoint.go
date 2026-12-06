@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
+	"github.com/misunders2d/heimdall/internal/harness"
 	"github.com/misunders2d/heimdall/internal/store"
 )
 
@@ -20,8 +22,11 @@ func (s *Scheduler) checkpointResult(t *Turn, text string, files []core.File, to
 	if quiet {
 		text = strings.TrimSpace(strings.TrimPrefix(text, QuietToken+"\n"))
 	}
+	if len(text) > harness.MaxAnswer || strings.HasSuffix(text, "[answer truncated by Heimdall]") {
+		return nil, fmt.Errorf("result over the %d KiB answer cap; return a partial scan (cause overflow) next time; scan not committed", harness.MaxAnswer>>10)
+	}
 	m := checkpointBlock.FindStringSubmatch(strings.TrimSpace(text))
-	if len(m) != 2 || len(text) > 2200000 {
+	if len(m) != 2 {
 		return nil, errors.New("one bounded result block required; scan not committed")
 	}
 	var u store.CheckpointUpdate
