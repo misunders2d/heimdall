@@ -49,9 +49,17 @@ function session() {
       if (messages === transcript) last = structuredClone(sent);
       return sent;
     },
-    // Compaction rewrote the transcript: a new prefix starts here.
-    compacted() {
+    // Pi compacted: the dropped messages were summarized away (Pi names
+    // them in session_before_compact, then confirms with session_compact),
+    // the transcript now holds the kept ones, and a new prefix starts here.
+    compacted(dropped) {
+      handlers.session_before_compact?.({ preparation: { messagesToSummarize: dropped, turnPrefixMessages: [] } });
+      handlers.session_compact?.({ compactionEntry: {}, reason: "threshold" });
       last = null;
+    },
+    // A compaction another extension cancelled: nothing is confirmed.
+    compactionCancelled(dropped) {
+      handlers.session_before_compact?.({ preparation: { messagesToSummarize: dropped, turnPrefixMessages: [] } });
     },
     close() {
       rmSync(dir, { recursive: true, force: true });
@@ -82,10 +90,11 @@ const contextOf = (m) => {
   if (attached.length > 256 || total > 256 * 1024) fail("active-prefix", `caps exceeded: ${attached.length} entries, ${total} bytes`);
   // Compaction drops the oldest messages: their room is reused, and the
   // messages kept are unchanged.
+  const dropped = s.transcript.slice(1, 1 + 2 * 250);
   const kept = [s.transcript[0], ...s.transcript.slice(1 + 2 * 250)];
   s.transcript.length = 0;
   s.transcript.push(...kept);
-  s.compacted();
+  s.compacted(dropped);
   const first = s.request("compaction");
   if (contextOf(first[1]) === undefined) fail("compaction", "a kept message lost its context");
   s.say("after compaction", "fresh context");
@@ -138,6 +147,41 @@ const contextOf = (m) => {
   s.request("other-list", [{ role: "system", content: "SUMMARY" }]);
   sent = s.request("resumed");
   if (contextOf(sent[3]) !== "new context") fail("other-list", "a different request list lost a context");
+  s.close();
+}
+
+// 5. An extension's filtered request (only the newest message) between two
+// full ones, under byte pressure: the full transcript returns unchanged.
+// The older message keeps its context; the new one that does not fit is
+// refused, not made room for by evicting an attached context. Room comes
+// back only when Pi confirms a compaction (a cancelled one frees nothing).
+{
+  const s = session();
+  s.say("old", "o".repeat(200 * 1024));
+  s.request("filtered-then-full");
+  s.answer("ok");
+  s.say("mid", "m");
+  s.request("filtered-then-full", [s.transcript[0], s.transcript[s.transcript.length - 1]]);
+  s.answer("ok");
+  s.say("pressure", "p".repeat(100 * 1024));
+  let sent = s.request("filtered-then-full");
+  if (contextOf(sent[1]) === undefined) fail("filtered-then-full", "the older message lost its context after a filtered request");
+  if (contextOf(sent[sent.length - 1]) !== undefined) fail("filtered-then-full", "a context over the byte cap was attached");
+  s.answer("ok");
+  s.compactionCancelled(s.transcript.slice(1, 3));
+  s.say("after cancel", "c".repeat(100 * 1024));
+  sent = s.request("filtered-then-full");
+  if (contextOf(sent[1]) === undefined || contextOf(sent[sent.length - 1]) !== undefined) fail("filtered-then-full", "a cancelled compaction freed room");
+  s.answer("ok");
+  const dropped = s.transcript.slice(1, 3);
+  const kept = [s.transcript[0], ...s.transcript.slice(3)];
+  s.transcript.length = 0;
+  s.transcript.push(...kept);
+  s.compacted(dropped);
+  s.request("filtered-then-full");
+  s.say("after compaction", "a".repeat(100 * 1024));
+  sent = s.request("filtered-then-full");
+  if (contextOf(sent[sent.length - 1]) === undefined) fail("filtered-then-full", "room was not reclaimed after a confirmed compaction");
   s.close();
 }
 

@@ -17,9 +17,14 @@
 // identical messages never share a context. Messages from before this
 // process pair with nothing and go out as stored.
 // Caps (UTF-8 bytes, entries) are decided once, as a message ends: a context
-// that does not fit is never attached, on any request. Room is made only by
-// forgetting records the last live request no longer contained (compacted
-// away); a context still in the transcript is never forgotten.
+// that does not fit is never attached, on any request. An attached context
+// is kept for the worker's life: a request that holds fewer messages (an
+// extension's filtered or windowed list) never frees room, because the full
+// transcript returns on the next request and its earlier messages must not
+// change. Room is reclaimed only on Pi's confirmed compaction: the user
+// messages session_before_compact named for summarizing are forgotten when
+// session_compact reports that compaction saved (a cancelled or failed one
+// frees nothing).
 import { readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -49,19 +54,14 @@ export default function (pi: any) {
   let next = 0;
   let entries = 0;
   let bytes = 0;
-  // The last live request: the newest record it saw, and the records it held.
-  let seen = -1;
-  let active = new Set<number>();
+  // Keys of the user messages the pending compaction summarizes away.
+  let summarized: string[] = [];
 
-  const forgetInactive = () => {
-    records = records.filter((r) => {
-      if (r.seq > seen || active.has(r.seq)) return true;
-      if (r.context !== undefined) {
-        entries--;
-        bytes -= r.bytes;
-      }
-      return false;
-    });
+  const forget = (r: Entry) => {
+    if (r.context !== undefined) {
+      entries--;
+      bytes -= r.bytes;
+    }
   };
 
   pi.on("message_end", (event: any) => {
@@ -78,7 +78,7 @@ export default function (pi: any) {
       unlinkSync(path);
       if (entry.context) {
         const n = Buffer.byteLength(entry.context, "utf8");
-        if (entries + 1 > maxEntries || bytes + n > maxBytes) forgetInactive();
+        // At a cap the new context is refused; nothing attached is evicted.
         if (entries + 1 <= maxEntries && bytes + n <= maxBytes) {
           record.context = entry.context;
           record.bytes = n;
@@ -88,8 +88,38 @@ export default function (pi: any) {
       }
       break;
     }
-    if (records.length >= maxRecords) forgetInactive();
+    if (records.length >= maxRecords) {
+      // Only a record without context goes: it changes no request.
+      const i = records.findIndex((r) => r.context === undefined);
+      if (i < 0) return;
+      records.splice(i, 1);
+    }
     records.push(record);
+  });
+
+  pi.on("session_before_compact", (event: any) => {
+    const p = event?.preparation ?? {};
+    summarized = [...(p.messagesToSummarize ?? []), ...(p.turnPrefixMessages ?? [])].filter((m: any) => m?.role === "user").map(keyOf);
+  });
+
+  pi.on("session_compact", () => {
+    // Compaction saved: the summarized messages left the transcript. They
+    // are the oldest, so each pairs with the oldest unpaired record of its key.
+    const gone = new Set<number>();
+    let j = 0;
+    for (const key of summarized) {
+      let k = j;
+      while (k < records.length && records[k].key !== key) k++;
+      if (k >= records.length) continue; // from before this process
+      gone.add(k);
+      j = k + 1;
+    }
+    summarized = [];
+    records = records.filter((r, i) => {
+      if (!gone.has(i)) return true;
+      forget(r);
+      return false;
+    });
   });
 
   pi.on("context_with_system", (event: any) => {
@@ -97,22 +127,14 @@ export default function (pi: any) {
     const messages = event.messages;
     const pair: Entry[] = new Array(messages.length);
     let j = records.length - 1;
-    let newest = false;
     for (let i = messages.length - 1; i >= 0 && j >= 0; i--) {
       if (messages[i]?.role !== "user") continue;
       const key = keyOf(messages[i]);
       let k = j;
       while (k >= 0 && records[k].key !== key) k--;
       if (k < 0) continue; // from before this process
-      if (k === records.length - 1) newest = true;
       pair[i] = records[k];
       j = k - 1;
-    }
-    if (newest) {
-      // A live request (it holds the newest message): what it does not
-      // hold may be forgotten when room is needed.
-      seen = records[records.length - 1].seq;
-      active = new Set(pair.filter(Boolean).map((r) => r.seq));
     }
     let changed = false;
     const out = messages.map((message: any, i: number) => {
