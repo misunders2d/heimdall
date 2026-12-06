@@ -221,10 +221,9 @@ func TestScheduledNoteInNativeMessage(t *testing.T) {
 	want(t, e.reply(), `last="[Scheduled job: if there is nothing new to report, answer exactly NO_UPDATE`, frameSch[:len(`scheduled job \"`)])
 }
 
-// Pi gets the jobs note after the prompt in the first message of a fresh
-// native session, not as turn context (live Pi ignored it there); Claude
-// keeps it as turn context. Later messages and scheduled turns never carry it.
-func TestJobNoteInPiFirstMessage(t *testing.T) {
+// Native prompt hooks see only the human message. Job instructions still
+// reach the model through turn context on a fresh interactive session.
+func TestJobNoteInFirstTurnContext(t *testing.T) {
 	for _, h := range []string{"pi", "claude"} {
 		t.Run(h, func(t *testing.T) {
 			e := schedEnv(t, []string{h}, h)
@@ -234,18 +233,11 @@ func TestJobNoteInPiFirstMessage(t *testing.T) {
 			if len(in) != 2 {
 				t.Fatalf("inputs %+v", in)
 			}
-			inText, inContext := strings.Contains(in[0].Text, scheduler.OwnerNote), strings.Contains(in[0].Context, scheduler.OwnerNote)
-			if h == "pi" && (!inText || inContext || !strings.HasSuffix(in[0].Text, scheduler.OwnerNote) || !strings.Contains(in[0].Text, "hello")) {
-				t.Fatalf("pi first input text %q context %q", in[0].Text, in[0].Context)
+			if in[0].Text != "hello" || !strings.Contains(in[0].Context, scheduler.OwnerNote) {
+				t.Fatalf("%s first input text %q context %q", h, in[0].Text, in[0].Context)
 			}
-			if h == "claude" && (inText || !inContext) {
-				t.Fatalf("claude first input text %q context %q", in[0].Text, in[0].Context)
-			}
-			if in[0].Context == "" {
-				t.Fatalf("%s lost its turn context", h)
-			}
-			if strings.Contains(in[1].Text, "Heimdall jobs:") {
-				t.Fatalf("note repeated: %q", in[1].Text)
+			if strings.Contains(in[1].Text+in[1].Context, "Heimdall jobs:") {
+				t.Fatalf("note repeated: %q %q", in[1].Text, in[1].Context)
 			}
 			id := e.addJob(`{"name":"nightly","schedule":{"every":"1h"},"prompt":"check things"}`)
 			e.ask(ownerDM, "!job run "+id)

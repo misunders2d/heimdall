@@ -2036,20 +2036,17 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 				note = strings.TrimSpace(note + "\n\n" + c.r.scrub(live))
 			}
 		}
-		// Pi reads notes in the message itself.
+		// Native context keeps routing notes visible to the model without
+		// passing them to user-prompt hooks such as automatic recall.
 		switch {
 		case note == "":
-		case h == "pi":
-			nativePrompt = strings.TrimSpace(nativePrompt + "\n\n" + note)
-		case turnContext != "" || nativePrompt != prompt:
+		case h == "pi" || turnContext != "" || nativePrompt != prompt:
 			turnContext = strings.TrimSpace(note + "\n\n" + turnContext)
 		default:
 			nativePrompt = note + "\n\n" + nativePrompt
 		}
 		if sessionNote != "" {
-			if h == "pi" {
-				nativePrompt = strings.TrimSpace(nativePrompt + "\n\n" + sessionNote)
-			} else if h == "claude" || h == "codex" {
+			if h == "pi" || h == "claude" || h == "codex" {
 				turnContext = strings.TrimSpace(sessionNote + "\n\n" + turnContext)
 			} else {
 				nativePrompt = sessionNote + "\n\n" + nativePrompt
