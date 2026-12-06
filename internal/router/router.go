@@ -1996,7 +1996,8 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		// Session rules are launch instructions on every engine that takes
 		// them (identical every turn: warm fingerprint and provider cache);
 		// AGY has no such channel and reads them ahead of its prompt.
-		nativePrompt, instructions, turnContext := prompt, t.instructions, ""
+		nativePrompt, instructions, turnContext, inline := prompt, t.instructions, "", ""
+		takesContext := harness.TakesContext(h)
 		switch h {
 		case "codex", "claude", "pi":
 			nativePrompt, turnContext = t.nativeText, t.nativeContext
@@ -2005,9 +2006,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			}
 		case "omp":
 		default:
-			if instructions != "" {
-				nativePrompt, instructions = instructions+"\n\n"+nativePrompt, ""
-			}
+			inline, instructions = instructions, ""
 		}
 		note := ""
 		if t.fallbackNote != "" {
@@ -2021,22 +2020,29 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		}
 		// Native context keeps routing notes visible to the model without
 		// passing them to user-prompt hooks such as automatic recall.
+		// An engine without a turn-context channel (OMP, AGY) reads every
+		// note ahead of its prompt, never silently without it.
 		switch {
 		case note == "":
+		case !takesContext:
+			nativePrompt = note + "\n\n" + nativePrompt
 		case h == "pi" || turnContext != "" || nativePrompt != prompt:
 			turnContext = strings.TrimSpace(note + "\n\n" + turnContext)
 		default:
 			nativePrompt = note + "\n\n" + nativePrompt
 		}
-		if sessionNote != "" {
-			if h == "pi" || h == "claude" || h == "codex" {
-				turnContext = strings.TrimSpace(sessionNote + "\n\n" + turnContext)
-			} else {
-				nativePrompt = sessionNote + "\n\n" + nativePrompt
+		for _, n := range []string{sessionNote, ownerInputs} {
+			switch {
+			case n == "":
+			case takesContext:
+				turnContext = strings.TrimSpace(n + "\n\n" + turnContext)
+			default:
+				nativePrompt = n + "\n\n" + nativePrompt
 			}
 		}
-		if ownerInputs != "" {
-			turnContext = strings.TrimSpace(ownerInputs + "\n\n" + turnContext)
+		if inline != "" {
+			// The static rules first, then this turn's notes and prompt.
+			nativePrompt = inline + "\n\n" + nativePrompt
 		}
 		var notify func(string)
 		if t.job == nil && t.review == nil {

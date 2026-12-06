@@ -18,9 +18,18 @@ import (
 // Owner turns are told of every job run: by name in the owner's private
 // chat, as counts in a shared chat. Never message text; employees are told
 // nothing.
+// OMP and AGY have no turn-context channel: the note is in their prompt
+// (AGY: after its static rules), never dropped.
 func TestOwnerTurnsSeeLiveWork(t *testing.T) {
-	e := schedEnv(t, []string{"omp"}, "omp")
-	id := e.addJob(`{"name":"nightly-x","schedule":{"every":"1h"},"prompt":"SLEEP secret task"}`)
+	for _, h := range []string{"omp", "agy"} {
+		t.Run(h, func(t *testing.T) { ownerTurnsSeeLiveWork(t, h) })
+	}
+}
+
+func ownerTurnsSeeLiveWork(t *testing.T, h string) {
+	// The job itself runs on OMP (the fake AGY cannot stay busy).
+	e := schedEnv(t, []string{h, "omp"}, h, "omp")
+	id := e.addJob(`{"name":"nightly-x","schedule":{"every":"1h"},"harness":"omp","prompt":"SLEEP secret task"}`)
 	e.ask(ownerDM, "!job run "+id)
 	eventuallyTrue(t, "job running", func() bool {
 		jobs, _ := e.st.LiveJobs()
@@ -29,7 +38,7 @@ func TestOwnerTurnsSeeLiveWork(t *testing.T) {
 	prompt := func(marker string) string {
 		for _, in := range fakeharness.Inputs(e.state) {
 			if strings.Contains(in.Text, marker) {
-				return in.Text + "\n" + in.Context
+				return in.Text
 			}
 		}
 		t.Fatalf("no input with %q", marker)
@@ -38,6 +47,8 @@ func TestOwnerTurnsSeeLiveWork(t *testing.T) {
 	e.ask(ownerDM, "private hello")
 	if p := prompt("private hello"); !strings.Contains(p, "other live work") || !strings.Contains(p, `Job runs: "nightly-x" running.`) || strings.Contains(p, "secret task") {
 		t.Fatalf("private prompt:\n%s", p)
+	} else if h == "agy" && (!strings.HasPrefix(p, "[") || strings.Index(p, "other live work") < strings.Index(p, "heimdall-job")) {
+		t.Fatalf("agy prompt: static rules must come first:\n%s", p)
 	}
 	e.ask(group, "@bot shared hello")
 	if p := prompt("shared hello"); !strings.Contains(p, "Job runs: 1 running, 0 waiting.") || strings.Contains(p, "nightly-x") {

@@ -107,6 +107,11 @@ func Names() []string {
 // Binary is the executable a harness is launched with.
 func Binary(name string) string { return defs[name].bin }
 
+// TakesContext reports an engine with a request-local turn-context channel
+// (Spec.Context): Pi's context extension, Claude's prompt hook, Codex's
+// injected items. OMP and AGY have none: their notes go in the prompt.
+func TakesContext(name string) bool { return name == "pi" || name == "claude" || name == "codex" }
+
 // Steering reports whether the harness accepts input mid-turn.
 func Steering(name string) bool { return defs[name].steer }
 
