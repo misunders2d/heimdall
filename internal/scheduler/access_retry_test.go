@@ -41,22 +41,68 @@ func TestAccessUnavailableKeepsRunPending(t *testing.T) {
 	}
 }
 
-// The same at turn start (Admit): unreadable access files retry the run
-// (ErrTemporary) instead of refusing it and pausing the job.
-func TestAdmitAccessUnavailableRetries(t *testing.T) {
+// The same at turn start (Admit): unreadable access files are no denial.
+// The run goes back to pending as the same attempt, with no notice and no
+// failure counted, however often it happens (more than pause_after and
+// every retry backoff), and runs once the files read again.
+func TestAdmitAccessUnavailableWaits(t *testing.T) {
 	r := newRig(t)
-	r.add(asBoss, `{"name":"a","schedule":{"every":"1h"},"prompt":"p"}`)
+	id := r.add(asBoss, `{"name":"a","schedule":{"every":"1h"},"prompt":"p"}`)
+	good := r.s.access
+	r.now = r.now.Add(time.Hour)
+	for i := 0; i < 6; i++ {
+		r.s.access = good
+		r.tick()
+		if len(r.rows) != i+1 {
+			t.Fatalf("pass %d: run not handed over (%d rows) %+v", i, len(r.rows), r.runs(id))
+		}
+		row := r.rows[i]
+		turn, ok := r.s.Begin(row)
+		if !ok {
+			t.Fatalf("pass %d: run may not begin", i)
+		}
+		tid, err := r.st.StartTurn(row.Conv, core.RoleOwner, row.From.Key(), "", []int64{row.ID}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.s.access = core.Access{Dir: t.TempDir(), Mode: core.ModeCorporate}
+		_, err = r.s.Admit(context.Background(), turn)
+		if !errors.Is(err, core.ErrAccessUnavailable) {
+			t.Fatalf("admit with unreadable access files: %v", err)
+		}
+		e := r.s.End(Outcome{Turn: turn, Identity: err})
+		if _, err := r.st.EndTurn(tid, 1, row.Conv, row.From.Key(), e); err != nil {
+			t.Fatal(err)
+		}
+		runs, j := r.runs(id), r.job(id)
+		if len(e.Notices) != 0 || e.Reply != nil || len(runs) != 1 || runs[0].State != store.RunPending || runs[0].Attempt != 0 || j.State != store.JobActive || j.Fails != 0 {
+			t.Fatalf("pass %d: %+v; runs %+v; job %s fails %d", i, e, runs, j.State, j.Fails)
+		}
+		if out := r.sent(); len(out) != 0 {
+			t.Fatalf("pass %d: notices %s", i, texts(out))
+		}
+		r.now = r.now.Add(2 * time.Second)
+	}
+	r.s.access = good
+	r.tick()
+	r.finish("all good", Outcome{Harness: "pi"})
+	if runs := r.runs(id); runs[0].State != store.RunOK || runs[0].Attempt != 0 {
+		t.Fatalf("run after access returned: %+v", runs)
+	}
+	if out := r.sent(); len(out) != 1 || out[0].Text != "all good" {
+		t.Fatalf("delivered %s", texts(out))
+	}
+	// A real denial at turn start still refuses the run and pauses the job.
 	r.now = r.now.Add(time.Hour)
 	r.tick()
-	turn, ok := r.s.Begin(r.rows[0])
+	turn, ok := r.s.Begin(r.rows[len(r.rows)-1])
 	if !ok {
 		t.Fatal("not begun")
 	}
-	r.s.access = core.Access{Dir: t.TempDir(), Mode: core.ModeCorporate}
+	r.s.access = core.Access{Mode: core.ModeCorporate, Owners: map[string]bool{}}
 	_, err := r.s.Admit(context.Background(), turn)
-	e := r.s.End(Outcome{Turn: turn, Identity: err})
-	if !errors.Is(err, ErrTemporary) || !errors.Is(err, core.ErrAccessUnavailable) || e.Run.Retry.IsZero() || e.Run.JobState == store.JobPaused {
-		t.Fatalf("admit with unreadable access files: %v %+v", err, e.Run)
+	if e := r.s.End(Outcome{Turn: turn, Identity: err}); err == nil || errors.Is(err, ErrTemporary) || e.Run.JobState != store.JobPaused {
+		t.Fatalf("denied creator: %v %+v", err, e.Run)
 	}
 }
 

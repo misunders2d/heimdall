@@ -504,3 +504,42 @@ func TestWatchRestartHoldWindow(t *testing.T) {
 		t.Fatalf("one-off not done: %+v", j)
 	}
 }
+
+// A watch check whose creator cannot be checked because the access files
+// are unreadable is no denial: the checker does not run, the run goes back
+// to pending as the same attempt with no notice and no failure counted
+// (more often than pause_after), and it checks once the files read again.
+func TestWatchAccessUnavailableWaits(t *testing.T) {
+	r, dir := watchRig(t)
+	marker := filepath.Join(t.TempDir(), "ran")
+	script(t, dir, "deals", "touch '"+marker+"'; echo 'Deal'")
+	id := r.add(asBoss, watchDef("deals", ``))
+	good := r.s.access
+	r.s.access = core.Access{Dir: t.TempDir(), Mode: core.ModeCorporate}
+	r.check(id)
+	for i := 0; i < 5; i++ {
+		runs, j := r.runs(id), r.job(id)
+		if len(runs) != 1 || runs[0].State != store.RunPending || runs[0].Attempt != 0 || j.State != store.JobActive || j.Fails != 0 {
+			t.Fatalf("pass %d: runs %+v; job %s fails %d", i, runs, j.State, j.Fails)
+		}
+		if out := r.sent(); len(out) != 0 {
+			t.Fatalf("pass %d: notices %s", i, texts(out))
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatal("checker ran while access files were unreadable")
+		}
+		r.now = r.now.Add(2 * time.Second)
+		r.tick()
+		r.settle()
+	}
+	r.s.access = good
+	r.now = r.now.Add(2 * time.Second)
+	r.tick()
+	r.settle()
+	if runs := r.runs(id); runs[0].State != store.RunOK || runs[0].Attempt != 0 {
+		t.Fatalf("run after access returned: %+v", runs)
+	}
+	if out := r.sent(); len(out) != 1 || out[0].Text != "Deal" {
+		t.Fatalf("delivered %s", texts(out))
+	}
+}

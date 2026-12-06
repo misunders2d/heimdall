@@ -94,6 +94,11 @@ func (s *Scheduler) watch(parent, ctx context.Context, j store.Job, d Def, sched
 	case ctx.Err() != nil:
 		settle(store.RunEnd{ID: r.ID, Job: j.ID, State: store.RunCancelled, Cause: "stopped by command"})
 		return
+	case errors.Is(err, core.ErrAccessUnavailable):
+		// Unreadable access files are no denial (AGENTS.md: messages wait).
+		s.log.Printf("scheduler: run %d of job %s waits: access files unavailable", r.ID, j.ID)
+		settle(s.accessWait(j, r))
+		return
 	case errors.Is(err, ErrTemporary):
 		settle(s.retry(j, d, sched, r, now, err.Error()))
 		return

@@ -443,7 +443,7 @@ func (s *Scheduler) launch(ctx context.Context, j store.Job, d Def, sched *sched
 		}
 		return false
 	}
-	in := core.Inbound{Conv: core.ConvKey{Interface: tgt.Conv.Interface, Chat: core.SchedChat(j.ID)}, MsgID: fmt.Sprintf("run:%d:%d", r.ID, r.Attempt),
+	in := core.Inbound{Conv: core.ConvKey{Interface: tgt.Conv.Interface, Chat: core.SchedChat(j.ID)}, MsgID: runMsgID(r),
 		From: p, Origin: core.OriginScheduled, Text: d.Prompt, At: now, OAuthActor: v.OAuthActor, OAuthInstallation: v.OAuthInstallation,
 		Run: &core.ScheduledRun{Job: j.ID, Run: r.ID, Attempt: r.Attempt, Target: tgt.Conv}}
 	row, err := s.st.StartRun(r, in)
@@ -510,6 +510,28 @@ func (s *Scheduler) refusal(j store.Job, d Def, r store.Run, why string) (store.
 		}
 	}
 	return store.RunEnd{ID: r.ID, Job: j.ID, State: store.RunFailed, Cause: "identity", JobState: store.JobPaused, JobReason: "creator refused: " + why}, outs
+}
+
+// accessWait puts a run whose creator could not be checked because the
+// access files were unreadable back to pending as the same attempt, tried
+// again in 1 s (the router's hold uses the same interval): no attempt
+// spent, no failure counted toward pause_after, no notice. Its message, if
+// any, goes; the next start stores its own (runMsgID).
+func (s *Scheduler) accessWait(j store.Job, r store.Run) store.RunEnd {
+	return store.RunEnd{ID: r.ID, Job: j.ID, Retry: s.now().Add(time.Second), Held: true, Cause: accessWaitCause}
+}
+
+const accessWaitCause = "access files unavailable"
+
+// runMsgID is a run start's message ID: run:<run>:<attempt>. A start after
+// an access wait at turn start reuses the attempt while the earlier
+// message stays with its ended turn, so it is told apart by its wait.
+func runMsgID(r store.Run) string {
+	id := fmt.Sprintf("run:%d:%d", r.ID, r.Attempt)
+	if r.Cause == accessWaitCause {
+		id += fmt.Sprintf(".w%d", r.NotBefore.UnixMilli())
+	}
+	return id
 }
 
 // retry is a run's next attempt after a failure before its turn was ready,
@@ -912,6 +934,11 @@ func (s *Scheduler) End(o Outcome) store.TurnEnd {
 		run.State, run.Cause = store.RunCancelled, pausedCause
 	case o.GaveUp != "":
 		fail(o.GaveUp)
+	case errors.Is(o.Identity, core.ErrAccessUnavailable):
+		// Nobody was refused: the turn never reached a harness and the run
+		// waits for the access files.
+		e.State, e.ItemState, e.Detail = store.TurnCancelled, store.InCancelled, "access files unavailable; the run waits"
+		run = s.accessWait(j, r)
 	case errors.Is(o.Identity, ErrTemporary):
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, "creator not verified"
 		run = s.retry(j, t.Def, sched, r, s.now(), o.Identity.Error())
