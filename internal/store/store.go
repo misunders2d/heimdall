@@ -1117,14 +1117,15 @@ func retireSecretaryJobs(tx *sql.Tx) error {
 	if _, err := tx.Exec(`UPDATE jobs SET state=?,reason=?,updated_at=? WHERE state=? AND id IN (`+legacy+`)`, JobDeleted, why, at, JobDraft); err != nil {
 		return err
 	}
-	const turnsOf = `SELECT id FROM turns WHERE iface='telegram' AND chat IN (SELECT 'sched:'||id FROM jobs WHERE id IN (` + legacy + `))`
+	// A run's own conversation is sched:<job> on its target's interface.
+	const turnsOf = `SELECT id FROM turns WHERE chat IN (SELECT 'sched:'||id FROM jobs WHERE id IN (` + legacy + `))`
 	if _, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE state IN (?,?,?) AND extra<>'' AND json_extract(extra,'$.turn_id') IN (`+turnsOf+`)`, OutFailed, why, OutPending, OutHeld, OutSending); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE turns SET state=?,detail=?,ended_at=? WHERE state=? AND id IN (`+turnsOf+`)`, TurnCancelled, why, at, TurnRunning); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE inbound SET state=?,detail=? WHERE state IN (?,?,?,?) AND iface='telegram' AND chat IN (SELECT 'sched:'||id FROM jobs WHERE id IN (`+legacy+`))`, InCancelled, why, InPending, InRunning, InSteering, InSteered); err != nil {
+	if _, err := tx.Exec(`UPDATE inbound SET state=?,detail=? WHERE state IN (?,?,?,?) AND chat IN (SELECT 'sched:'||id FROM jobs WHERE id IN (`+legacy+`))`, InCancelled, why, InPending, InRunning, InSteering, InSteered); err != nil {
 		return err
 	}
 	_, err := tx.Exec(`UPDATE job_runs SET state=?,cause=?,ended_at=? WHERE state IN (?,?) AND job_id IN (`+legacy+`)`, RunCancelled, why, at, RunPending, RunRunning)

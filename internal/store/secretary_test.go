@@ -110,13 +110,19 @@ func TestLegacySecretaryJobsSettledAtStartup(t *testing.T) {
 	job("jbizthr", "42", "biz73", JobActive)
 	job("jbizcht", "biz73", "", JobActive)
 	job("jbizdft", "42", "biz73", JobDraft)
+	job("jbizslk", "42", "biz73", JobActive) // targets Slack
 	job("jplain1", "42", "", JobActive)
 	// Each active job: a pending run handed over (message pending) and a
 	// running one cut off by the restart (message and turn running, reply
 	// queued for its non-biz target).
 	turns := map[string]int64{}
-	for _, id := range []string{"jbizthr", "jbizcht", "jplain1"} {
-		conv := core.ConvKey{Interface: core.PlatformTelegram, Chat: core.SchedChat(id)}
+	for _, id := range []string{"jbizthr", "jbizcht", "jbizslk", "jplain1"} {
+		// A run's own conversation is on its target's interface.
+		target := core.ConvKey{Interface: core.PlatformTelegram, Chat: "-100"}
+		if id == "jbizslk" {
+			target = core.ConvKey{Interface: core.PlatformSlack, Chat: "C1"}
+		}
+		conv := core.ConvKey{Interface: target.Interface, Chat: core.SchedChat(id)}
 		for _, state := range []string{RunPending, RunRunning} {
 			if _, err := s.CreateRun(Run{Job: id, Version: 1, Slot: "manual:" + state, Due: time.Now(), Trigger: "manual", State: RunPending}, "", time.Time{}); err != nil {
 				t.Fatal(err)
@@ -130,7 +136,7 @@ func TestLegacySecretaryJobsSettledAtStartup(t *testing.T) {
 			}
 			msg := fmt.Sprintf("run:%d:0", run.ID)
 			row, err := s.StartRun(run, core.Inbound{Conv: conv, MsgID: msg, From: owner, Origin: core.OriginScheduled, Text: "check", At: time.Now(),
-				Run: &core.ScheduledRun{Job: id, Run: run.ID, Target: core.ConvKey{Interface: core.PlatformTelegram, Chat: "-100"}}})
+				Run: &core.ScheduledRun{Job: id, Run: run.ID, Target: target}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -147,7 +153,7 @@ func TestLegacySecretaryJobsSettledAtStartup(t *testing.T) {
 				t.Fatal(err)
 			}
 			turns[id] = tid
-			if _, err := s.Enqueue(core.Outbound{TurnID: tid, Conv: core.ConvKey{Interface: core.PlatformTelegram, Chat: "-100"}, Text: "job reply " + id}); err != nil {
+			if _, err := s.Enqueue(core.Outbound{TurnID: tid, Conv: target, Text: "job reply " + id}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -157,16 +163,16 @@ func TestLegacySecretaryJobsSettledAtStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range rec.Chat {
-		if c.Turn == turns["jbizthr"] || c.Turn == turns["jbizcht"] {
+		if c.Turn == turns["jbizthr"] || c.Turn == turns["jbizcht"] || c.Turn == turns["jbizslk"] {
 			t.Fatalf("legacy job's run continued as the owner's: %+v", c)
 		}
 	}
 	for _, it := range rec.Turns {
-		if it.Turn == turns["jbizthr"] || it.Turn == turns["jbizcht"] {
+		if it.Turn == turns["jbizthr"] || it.Turn == turns["jbizcht"] || it.Turn == turns["jbizslk"] {
 			t.Fatalf("legacy job's run interrupted with a notice: %+v", it)
 		}
 	}
-	for id, want := range map[string]string{"jbizthr": JobPaused, "jbizcht": JobPaused, "jplain1": JobActive} {
+	for id, want := range map[string]string{"jbizthr": JobPaused, "jbizcht": JobPaused, "jbizslk": JobPaused, "jplain1": JobActive} {
 		j, ok, err := s.Job(id)
 		if err != nil || !ok || j.State != want {
 			t.Fatalf("job %s: %s (%s) %v, want %s", id, j.State, j.Reason, err, want)
@@ -175,7 +181,7 @@ func TestLegacySecretaryJobsSettledAtStartup(t *testing.T) {
 	if j, ok, _ := s.Job("jbizdft"); ok && j.State != JobDeleted {
 		t.Fatalf("legacy draft %s", j.State)
 	}
-	for _, id := range []string{"jbizthr", "jbizcht"} {
+	for _, id := range []string{"jbizthr", "jbizcht", "jbizslk"} {
 		runs, _ := s.Runs(RunFilter{Job: id})
 		for _, r := range runs {
 			if r.State != RunCancelled {

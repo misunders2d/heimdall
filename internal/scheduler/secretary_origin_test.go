@@ -47,6 +47,9 @@ func TestLegacySecretaryJobNeverRuns(t *testing.T) {
 					t.Fatalf("pass %d: legacy job's run handed over: %+v", pass, r.rows)
 				}
 				for _, out := range r.sent() {
+					if core.RetiredSecretaryOrigin(out.Conv) {
+						t.Fatalf("pass %d: notice addressed to a Secretary conversation %+v", pass, out.Conv)
+					}
 					if out.Conv == team || strings.Contains(out.Text, "ping") {
 						t.Fatalf("pass %d: legacy job delivered to %+v: %q", pass, out.Conv, out.Text)
 					}

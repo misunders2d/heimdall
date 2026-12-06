@@ -1104,7 +1104,8 @@ func (s *Scheduler) noticeChat(j store.Job) (core.ConvKey, bool) {
 func (s *Scheduler) notices(j store.Job, d Def, toTarget bool, text string) []core.Outbound {
 	var outs []core.Outbound
 	add := func(k core.ConvKey) {
-		if k.Interface != "" && !slices.ContainsFunc(outs, func(o core.Outbound) bool { return o.Conv == k }) {
+		// Never to a removed Secretary conversation (a contact's chat).
+		if k.Interface != "" && !core.RetiredSecretaryOrigin(k) && !slices.ContainsFunc(outs, func(o core.Outbound) bool { return o.Conv == k }) {
 			body := text
 			privateKey, isPrivate := s.noticeChat(j)
 			private := isPrivate && privateKey == k
