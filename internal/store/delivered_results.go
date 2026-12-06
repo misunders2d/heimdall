@@ -37,7 +37,7 @@ func (s *Store) SentScheduledResults(in core.Inbound, after DeliveryCursor, owne
  JOIN jobs j ON j.id=r.job_id
  LEFT JOIN inbound b ON b.id=(SELECT MAX(v.id) FROM inbound v
  WHERE v.platform=i.platform AND v.user_id=i.user_id AND v.iface=v.platform
- AND v.private=1 AND v.origin='live' AND coalesce(json_extract(nullif(v.extra,''),'$.mcp_control'),0)=0
+ AND v.private=1 AND v.origin='live' AND NOT (v.iface='telegram' AND v.thread LIKE 'biz%') AND coalesce(json_extract(nullif(v.extra,''),'$.mcp_control'),0)=0
  AND json_extract(nullif(v.extra,''),'$.run') IS NULL)
  WHERE o.iface=? AND o.chat=? AND o.thread=? AND o.state=?
  AND t.role=? AND t.state=? AND j.creator=t.principal

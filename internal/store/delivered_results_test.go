@@ -166,3 +166,42 @@ func TestSentScheduledResultCrossPlatformSourceAccount(t *testing.T) {
 		})
 	}
 }
+
+// A Secretary draft (thread biz<chat> of the owner's Telegram DM) is the
+// contact's burst run as the owner: it never counts as the owner's private
+// source-account binding, whether stored with its own origin or, as legacy
+// rows were, as live.
+func TestSentScheduledResultBindingIgnoresSecretaryRows(t *testing.T) {
+	source := core.Principal{Platform: core.PlatformTelegram, ID: "101"}
+	recipient := core.SlackPrincipal("owner@example.test", "T1", "")
+	target := core.ConvKey{Interface: core.PlatformSlack, Chat: "Downer"}
+	for _, kind := range []string{"live dm", "secretary", "legacy biz"} {
+		t.Run(kind, func(t *testing.T) {
+			s := open(t)
+			scheduledReceipt(t, s, "review", source, target, "", "", source.Key(), OutSent, "Review delivered; historical data only.")
+			binding := core.Inbound{Conv: core.ConvKey{Interface: core.PlatformTelegram, Chat: "101"}, From: source, MsgID: "b", Origin: core.OriginLive, Private: true}
+			if kind != "live dm" {
+				binding.Conv.Thread = "biz777"
+				binding.Origin = core.OriginSecretary
+			}
+			row, _, err := s.AddInbound(binding)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "legacy biz" {
+				if _, err := s.db.Exec(`UPDATE inbound SET origin=? WHERE id=?`, core.OriginLive, row.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			in := core.Inbound{Conv: target, From: recipient, Private: true, At: time.UnixMilli(2000)}
+			allow := func(p core.Principal) bool { return p.Key() == source.Key() }
+			got, _, err := s.SentScheduledResults(in, DeliveryCursor{At: 1000}, allow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := map[bool]int{true: 1, false: 0}[kind == "live dm"]; len(got) != want {
+				t.Fatalf("%s binding: got %d results, want %d", kind, len(got), want)
+			}
+		})
+	}
+}
