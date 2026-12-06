@@ -23,7 +23,7 @@ callers are denied; missing/malformed snapshots fail closed. Owners config is
 ignored unless non-hub `standalone_access` is explicitly selected.
 Employee Memento is disabled in both modes. Native launch controls preserve
 skill readers, restrict file roots and remove owner MCPs; AGY employees are
-refused. AGY owner headless launch includes `-p --mode auto`. Default harness
+refused. AGY owner headless launch uses `--mode auto` with stream-json input (no `-p` since 2026-12-06: agy 1.5.25 reads `-p`'s next word as the prompt). Default harness
 order is Codex → Claude → Pi; staged live configuration needs a later approved
 migration.
 

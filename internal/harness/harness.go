@@ -88,7 +88,7 @@ var defs = map[string]def{
 	"pi":     {bin: "pi", args: []string{"--mode", "rpc"}, style: sessionDir, steer: true},
 	"claude": {bin: "claude", args: []string{"-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--replay-user-messages", "--permission-mode", "auto"}, style: sessionID, steer: true},
 	"codex":  {bin: "codex", args: []string{"app-server"}, style: sessionThread, steer: true},
-	"agy":    {bin: "agy", args: []string{"-p", "--mode", "auto", "--input-format", "stream-json", "--output-format", "stream-json"}, style: sessionConversation},
+	"agy":    {bin: "agy", args: []string{"--mode", "auto", "--input-format", "stream-json", "--output-format", "stream-json"}, style: sessionConversation},
 }
 
 // Known reports whether name is a supported harness.
