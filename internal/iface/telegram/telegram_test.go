@@ -1429,10 +1429,21 @@ func TestBusinessUpdatesIgnoredAndSecretaryRepliesDropped(t *testing.T) {
 		map[string]any{"update_id": 6, "callback_query": map[string]any{"id": "cb1", "from": map[string]any{"id": 42, "is_bot": false, "first_name": "Ann"}, "data": "send:1"}},
 		upd(7, msg(7, 42, "private", 42, "last")),
 	)
+	var allowed sync.Map
+	api.set("getUpdates", func(_ http.ResponseWriter, body map[string]any) bool {
+		allowed.Store(fmt.Sprint(body["allowed_updates"]), true)
+		return false
+	})
 	i := newIface(t, api.srv.URL, botName, &logs)
 	stop := run(t, i, c.accept)
 	eventually(t, "offset past every update", func() bool { return api.lastOffset() == 8 })
 	stop()
+	allowed.Range(func(k, _ any) bool {
+		if k != "[message]" {
+			t.Errorf("getUpdates asked for %v, want only ordinary messages", k)
+		}
+		return true
+	})
 	var texts []string
 	for _, in := range c.list() {
 		texts = append(texts, in.Text)
