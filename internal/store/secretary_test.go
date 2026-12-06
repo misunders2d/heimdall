@@ -1,8 +1,11 @@
 package store
 
 import (
+	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
 )
@@ -82,5 +85,124 @@ func TestLegacySecretaryRowsRetired(t *testing.T) {
 	}
 	if err := s.OwnerIngress(biz, []string{owner.Key()}); err == nil {
 		t.Fatal("a secretary thread counted as owner ingress")
+	}
+}
+
+// Finding R2-3: a job an older version created in a Secretary thread or
+// chat (biz<chat>) is fenced at startup, whatever destination it targets:
+// it is paused (a draft is dropped), its pending and running runs are
+// cancelled with their messages and turns, its queued replies are failed,
+// and a running run is never continued as the owner's. Other jobs keep
+// their state.
+func TestLegacySecretaryJobsSettledAtStartup(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "h.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	owner := core.Principal{Platform: core.PlatformTelegram, ID: "42"}
+	principal, _ := json.Marshal(owner)
+	job := func(id, chat, thread, state string) {
+		if _, err := s.db.Exec(`INSERT INTO jobs(id,name,kind,creator,principal,created_iface,created_chat,created_thread,created_private,def,state,created_at,updated_at) VALUES(?,?,'agent',?,?,'telegram',?,?,1,'{}',?,1,1)`, id, id, owner.Key(), string(principal), chat, thread, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	job("jbizthr", "42", "biz73", JobActive)
+	job("jbizcht", "biz73", "", JobActive)
+	job("jbizdft", "42", "biz73", JobDraft)
+	job("jplain1", "42", "", JobActive)
+	// Each active job: a pending run handed over (message pending) and a
+	// running one cut off by the restart (message and turn running, reply
+	// queued for its non-biz target).
+	turns := map[string]int64{}
+	for _, id := range []string{"jbizthr", "jbizcht", "jplain1"} {
+		conv := core.ConvKey{Interface: core.PlatformTelegram, Chat: core.SchedChat(id)}
+		for _, state := range []string{RunPending, RunRunning} {
+			if _, err := s.CreateRun(Run{Job: id, Version: 1, Slot: "manual:" + state, Due: time.Now(), Trigger: "manual", State: RunPending}, "", time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			runs, _ := s.Runs(RunFilter{Job: id})
+			var run Run
+			for _, r := range runs {
+				if r.Slot == "manual:"+state {
+					run = r
+				}
+			}
+			msg := fmt.Sprintf("run:%d:0", run.ID)
+			row, err := s.StartRun(run, core.Inbound{Conv: conv, MsgID: msg, From: owner, Origin: core.OriginScheduled, Text: "check", At: time.Now(),
+				Run: &core.ScheduledRun{Job: id, Run: run.ID, Target: core.ConvKey{Interface: core.PlatformTelegram, Chat: "-100"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state == RunPending {
+				// Handed over, not yet started: the run row is running, its
+				// message pending. Model the due loop's still-pending run too.
+				if _, err := s.db.Exec(`UPDATE job_runs SET state=? WHERE id=?`, RunPending, run.ID); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			tid, err := s.StartTurn(conv, core.RoleOwner, owner.Key(), msg, []int64{row.ID}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			turns[id] = tid
+			if _, err := s.Enqueue(core.Outbound{TurnID: tid, Conv: core.ConvKey{Interface: core.PlatformTelegram, Chat: "-100"}, Text: "job reply " + id}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	rec, err := s.RecoverRuns(func(Interrupted) core.Outbound { return core.Outbound{} }, func(InboundRow) core.Outbound { return core.Outbound{} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range rec.Chat {
+		if c.Turn == turns["jbizthr"] || c.Turn == turns["jbizcht"] {
+			t.Fatalf("legacy job's run continued as the owner's: %+v", c)
+		}
+	}
+	for _, it := range rec.Turns {
+		if it.Turn == turns["jbizthr"] || it.Turn == turns["jbizcht"] {
+			t.Fatalf("legacy job's run interrupted with a notice: %+v", it)
+		}
+	}
+	for id, want := range map[string]string{"jbizthr": JobPaused, "jbizcht": JobPaused, "jplain1": JobActive} {
+		j, ok, err := s.Job(id)
+		if err != nil || !ok || j.State != want {
+			t.Fatalf("job %s: %s (%s) %v, want %s", id, j.State, j.Reason, err, want)
+		}
+	}
+	if j, ok, _ := s.Job("jbizdft"); ok && j.State != JobDeleted {
+		t.Fatalf("legacy draft %s", j.State)
+	}
+	for _, id := range []string{"jbizthr", "jbizcht"} {
+		runs, _ := s.Runs(RunFilter{Job: id})
+		for _, r := range runs {
+			if r.State != RunCancelled {
+				t.Fatalf("legacy job %s run %+v", id, r)
+			}
+		}
+		var open int
+		if err := s.db.QueryRow(`SELECT count(*) FROM inbound WHERE chat=? AND state<>?`, core.SchedChat(id), InCancelled).Scan(&open); err != nil || open != 0 {
+			t.Fatalf("legacy job %s: %d messages not settled (%v)", id, open, err)
+		}
+		var state string
+		if err := s.db.QueryRow(`SELECT state FROM turns WHERE id=?`, turns[id]).Scan(&state); err != nil || state != TurnCancelled {
+			t.Fatalf("legacy job %s turn %q %v", id, state, err)
+		}
+		var queued int
+		if err := s.db.QueryRow(`SELECT count(*) FROM outbound WHERE text=? AND state IN (?,?,?)`, "job reply "+id, OutPending, OutHeld, OutSending).Scan(&queued); err != nil || queued != 0 {
+			t.Fatalf("legacy job %s: %d replies queued (%v)", id, queued, err)
+		}
+	}
+	runs, _ := s.Runs(RunFilter{Job: "jplain1"})
+	for _, r := range runs {
+		if r.State == RunCancelled {
+			t.Fatalf("ordinary job's run cancelled: %+v", r)
+		}
+	}
+	var queued int
+	if err := s.db.QueryRow(`SELECT count(*) FROM outbound WHERE text='job reply jplain1' AND state=?`, OutPending).Scan(&queued); err != nil || queued != 1 {
+		t.Fatalf("ordinary job's reply: %d queued (%v)", queued, err)
 	}
 }

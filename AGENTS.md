@@ -185,6 +185,8 @@ the `heimdall-live` unit.
   updates are polled; business messages and connections are ignored.
   Rows older versions left in Telegram `biz` threads are settled at
   startup without running or sending, and never count as private ingress.
+  Jobs created there are paused at startup (their runs cancelled) and
+  refused before every dispatch and turn start, whatever their target.
 - **Shared addressing** (owner, phase 2): one config list,
   `commands.unmentioned`, controls Slack channels/threads and Telegram groups.
   Default `["stop","cancel"]`: exact standalone `stop`, `cancel`, `/stop`,

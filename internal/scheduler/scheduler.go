@@ -358,10 +358,20 @@ func (accessUnavailable) Is(target error) bool {
 
 var errAccessUnavailable error = accessUnavailable{}
 
+// errSecretaryOrigin refuses a job created in a removed Telegram Secretary
+// thread (core.RetiredSecretaryOrigin).
+var errSecretaryOrigin = errors.New("created in a removed Telegram Secretary thread")
+
 // verify is the creator now (§4): a Slack creator re-verified live, then
 // admission and the job's role rules.
 func (s *Scheduler) verify(ctx context.Context, j store.Job, d Def, now time.Time) (Verified, Target, error) {
 	v := Verified{Principal: j.Creator}
+	if core.RetiredSecretaryOrigin(j.CreatedIn) {
+		// A contact's text that ran as the owner (owner, 2026-12-06:
+		// Secretary Mode removed): refused before every dispatch and turn
+		// start, whatever its target; the refusal pauses the job.
+		return v, Target{}, errSecretaryOrigin
+	}
 	if j.Creator.Platform == core.PlatformSlack {
 		if s.Reverify == nil {
 			return v, Target{}, errors.New("Slack is not configured, so the creator cannot be re-verified")

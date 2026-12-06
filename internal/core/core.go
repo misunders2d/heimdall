@@ -181,6 +181,14 @@ func RetiredSecretaryThread(k ConvKey) bool {
 	return k.Interface == PlatformTelegram && strings.HasPrefix(k.Thread, "biz")
 }
 
+// RetiredSecretaryOrigin reports where a job created by the removed
+// Secretary Mode was stored as created (its thread, or in some older rows
+// its chat, biz<chat>). Such a job never runs or delivers, to any
+// destination: it is fenced at startup and before every dispatch.
+func RetiredSecretaryOrigin(k ConvKey) bool {
+	return RetiredSecretaryThread(k) || k.Interface == PlatformTelegram && strings.HasPrefix(k.Chat, "biz")
+}
+
 // Inbound is one message from an interface.
 type Inbound struct {
 	// ConversationWork marks ordinary Slack text offered under a configured rule.

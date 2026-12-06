@@ -1095,7 +1095,39 @@ func retireSecretaryRows(tx *sql.Tx) error {
 	if _, err := tx.Exec(`UPDATE inbound SET state=?,detail=? WHERE state IN (?,?,?,?)`+where, InCancelled, why, InPending, InRunning, InSteering, InSteered); err != nil {
 		return err
 	}
-	_, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE state IN (?,?,?)`+where, OutFailed, why, OutPending, OutHeld, OutSending)
+	if _, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE state IN (?,?,?)`+where, OutFailed, why, OutPending, OutHeld, OutSending); err != nil {
+		return err
+	}
+	return retireSecretaryJobs(tx)
+}
+
+// retireSecretaryJobs fences jobs an older version created in a Secretary
+// thread or chat (core.RetiredSecretaryOrigin), whatever their target: an
+// active one is paused, a draft dropped, and their pending or running runs
+// are cancelled with their messages, turns (in sched:<job>, so the thread
+// rule above misses them, and never continued as the owner's) and queued
+// replies. Before runningTurns, in RecoverRuns's transaction.
+func retireSecretaryJobs(tx *sql.Tx) error {
+	const legacy = `SELECT id FROM jobs WHERE created_iface='telegram' AND (created_thread LIKE 'biz%' OR created_chat LIKE 'biz%')`
+	const why = "created in a removed Telegram Secretary thread; not run"
+	at := now()
+	if _, err := tx.Exec(`UPDATE jobs SET state=?,reason=?,updated_at=? WHERE state=? AND id IN (`+legacy+`)`, JobPaused, why, at, JobActive); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET state=?,reason=?,updated_at=? WHERE state=? AND id IN (`+legacy+`)`, JobDeleted, why, at, JobDraft); err != nil {
+		return err
+	}
+	const turnsOf = `SELECT id FROM turns WHERE iface='telegram' AND chat IN (SELECT 'sched:'||id FROM jobs WHERE id IN (` + legacy + `))`
+	if _, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE state IN (?,?,?) AND extra<>'' AND json_extract(extra,'$.turn_id') IN (`+turnsOf+`)`, OutFailed, why, OutPending, OutHeld, OutSending); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE turns SET state=?,detail=?,ended_at=? WHERE state=? AND id IN (`+turnsOf+`)`, TurnCancelled, why, at, TurnRunning); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE inbound SET state=?,detail=? WHERE state IN (?,?,?,?) AND iface='telegram' AND chat IN (SELECT 'sched:'||id FROM jobs WHERE id IN (`+legacy+`))`, InCancelled, why, InPending, InRunning, InSteering, InSteered); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE job_runs SET state=?,cause=?,ended_at=? WHERE state IN (?,?) AND job_id IN (`+legacy+`)`, RunCancelled, why, at, RunPending, RunRunning)
 	return err
 }
 
