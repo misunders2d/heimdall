@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Real-engine release check (not CI). Sends one trivial prompt through each
-# installed adapter (codex, claude, pi) with `heimdall local` and an explicit
-# `!<engine>` (so fallback cannot hide a failure), and reports pass, fail or
-# skipped per engine. It prints no message content: only whether the reply
+# installed adapter (codex, claude, pi, omp, agy) with `heimdall local` and an
+# explicit `!<engine>` (so fallback cannot hide a failure), then runs the
+# prompt-cache gate (cache-check.py: two warm turns; turn 2 must read the
+# cache, the stored prompt must be the person's text, turn 2 must still see
+# the scheduling rules), and reports pass, fail or skipped per engine. It prints no message content: only whether the reply
 # carried a random token. Run as the owner OS user of the release host, with
 # the candidate binary:
 #
@@ -12,6 +14,9 @@
 # and data live in a temporary directory removed on exit; each harness may
 # still keep its own native session record in the user's home.
 # MEMENTO_PROCESSING=1 keeps these turns out of memory capture.
+# The cache gate needs python3 (standard library). Native session records of
+# claude/codex outside CLAUDE_CONFIG_DIR/CODEX_HOME or ~/.claude/~/.codex:
+# CACHE_CHECK_ROOTS (colon-separated). CACHE_CHECK=0 skips the gate.
 # Not covered: owner_slack (Slack MCP) launches and their stderr checks.
 # Exit status: 0 when every installed engine passed, 1 otherwise.
 set -uo pipefail
@@ -19,7 +24,7 @@ set -uo pipefail
 bin=${1:-heimdall}
 shift || true
 engines=("$@")
-[ ${#engines[@]} -eq 0 ] && engines=(codex claude pi)
+[ ${#engines[@]} -eq 0 ] && engines=(codex claude pi omp agy)
 limit=${ENGINE_TIMEOUT:-300}
 
 if ! command -v "$bin" >/dev/null 2>&1; then
@@ -41,7 +46,7 @@ unset ADMIN_USER_IDS
 failed=0
 echo "heimdall: $("$bin" version 2>/dev/null | head -1)"
 for engine in "${engines[@]}"; do
-	case $engine in codex | claude | pi) ;; *)
+	case $engine in codex | claude | pi | omp | agy) ;; *)
 		echo "$engine: skipped (not a checked engine)"
 		continue
 		;;
@@ -66,6 +71,14 @@ EOF
 	took=$(($(date +%s) - start))
 	if grep -qF "$token" "$dir/out"; then
 		echo "$engine: pass (${took}s)"
+		if [ "${CACHE_CHECK:-1}" != 0 ]; then
+			if ! command -v python3 >/dev/null 2>&1; then
+				echo "$engine: cache gate fail (python3 not found)"
+				failed=1
+			elif ! python3 "$(dirname "$0")/cache-check.py" "$bin" "$engine" "$dir/cache" "$limit"; then
+				failed=1
+			fi
+		fi
 	elif [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
 		echo "$engine: fail (no reply within ${limit}s)"
 		failed=1

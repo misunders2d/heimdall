@@ -50,10 +50,15 @@ Owner rule, 2026-11-10: only the main branch may run in production. A release is
 static build) passed, and which passed the real-engine check on the host,
 as the owner OS user, with the candidate binary:
 `deploy/contabo/engine-check.sh "$RELEASE"`. It sends one trivial prompt per
-installed engine (`!codex`, `!claude`, `!pi`) through `heimdall local` with
-a scratch config and data dir and `MEMENTO_PROCESSING=1`, and prints only
-`pass`, `fail` or `skipped` per engine. CI uses fake harnesses only. The
-check does not cover owner_slack launches.
+installed engine (`!codex`, `!claude`, `!pi`, `!omp`, `!agy`) through
+`heimdall local` with a scratch config and data dir and
+`MEMENTO_PROCESSING=1`, then runs the prompt-cache gate
+(`cache-check.py`, python3): two warm turns, where turn 2 must read at least
+90% of turn 1's prompt from cache, the stored prompt must be the person's
+text, and turn 2 must still propose the reminder job. It prints only
+metrics and `pass`, `fail` (with the cause it found) or `skipped` per
+engine. CI uses fake harnesses only. The check does not cover owner_slack
+launches.
 
 Only `heimdall run` upgrades the database schema. `heimdall sched` and
 `heimdall drain` never migrate. They serve schemas from
