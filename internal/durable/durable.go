@@ -377,12 +377,17 @@ func Open(opt Options) (*Runtime, error) {
 		}
 		r.queues[name] = q
 	}
-	dbos.RegisterWorkflow(ctx, r.commitment, dbos.WithWorkflowName(workflowName))
-	dbos.RegisterWorkflow(ctx, r.dispatch, dbos.WithWorkflowName(dispatchName))
-	dbos.RegisterWorkflow(ctx, r.workTurn, dbos.WithWorkflowName(workTurnName))
-	dbos.RegisterWorkflow(ctx, r.probe, dbos.WithWorkflowName(intakeName))
-	dbos.RegisterWorkflow(ctx, r.watchChild, dbos.WithWorkflowName(childName))
-	dbos.RegisterWorkflow(ctx, r.reconcile, dbos.WithWorkflowName(reconcileName))
+	// A commitment lives across any number of restarts (owner: "Pi
+	// Durable" survives disruption). DBOS dead-letters a workflow after 100
+	// recoveries by default; a negative cap is unlimited (DBOS v1.8.0 checks
+	// MaxRetries > 0 before dead-lettering).
+	never := dbos.WithMaxRecoveryAttempts(unlimitedRecoveries)
+	dbos.RegisterWorkflow(ctx, r.commitment, dbos.WithWorkflowName(workflowName), never)
+	dbos.RegisterWorkflow(ctx, r.dispatch, dbos.WithWorkflowName(dispatchName), never)
+	dbos.RegisterWorkflow(ctx, r.workTurn, dbos.WithWorkflowName(workTurnName), never)
+	dbos.RegisterWorkflow(ctx, r.probe, dbos.WithWorkflowName(intakeName), never)
+	dbos.RegisterWorkflow(ctx, r.watchChild, dbos.WithWorkflowName(childName), never)
+	dbos.RegisterWorkflow(ctx, r.reconcile, dbos.WithWorkflowName(reconcileName), never)
 	return r, nil
 }
 
@@ -448,10 +453,33 @@ func (r *Runtime) Launch() error {
 	if err := dbos.Launch(r.ctx); err != nil {
 		return err
 	}
+	r.warnDeadLettered()
 	r.rearmChildren()
 	r.startReconcile(prev)
 	r.heartbeat()
 	return nil
+}
+
+// unlimitedRecoveries is DBOS's "no recovery cap" (WithMaxRecoveryAttempts).
+const unlimitedRecoveries = -1
+
+// warnDeadLettered names, in the service log, workflows an older version
+// let DBOS dead-letter at its default recovery cap: they no longer run
+// until an operator resumes them.
+func (r *Runtime) warnDeadLettered() {
+	ws, err := dbos.ListWorkflows(r.ctx, dbos.WithFilterStatus(dbos.WorkflowStatusMaxRecoveryAttemptsExceeded))
+	if err != nil {
+		r.opt.Log.Printf("durable: could not check for dead-lettered workflows: %v", err)
+		return
+	}
+	if len(ws) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(ws))
+	for _, w := range ws {
+		ids = append(ids, w.Name+" "+w.ID)
+	}
+	r.opt.Log.Printf("durable: WARNING: %d workflow(s) exceeded the old recovery cap (MAX_RECOVERY_ATTEMPTS_EXCEEDED) and no longer run until resumed: %s", len(ws), strings.Join(ids, ", "))
 }
 
 // Close stops the runtime; pending commitments resume at the next Launch.
