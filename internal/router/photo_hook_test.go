@@ -11,6 +11,7 @@ import (
 	"github.com/misunders2d/heimdall/internal/core"
 	"github.com/misunders2d/heimdall/internal/fakeharness"
 	"github.com/misunders2d/heimdall/internal/harness"
+	"github.com/misunders2d/heimdall/internal/store"
 )
 
 type photoHookAccounts struct{ Accounts }
@@ -72,14 +73,16 @@ func TestPhotoOnlyNativeContext(t *testing.T) {
 					t.Fatal("ordinary person text changed")
 				}
 				if images > 0 {
-					prefix := "[File saved]\n"
-					if person != "" {
-						prefix = person + "\n" + prefix
+					// The native prompt is the person's text alone; the
+					// descriptor is turn context.
+					want := person
+					if person == "" {
+						want = "(attached: photo.png)"
 					}
-					if !strings.HasPrefix(got.Text, prefix) || !strings.HasSuffix(got.Text, "[Image attached inline where the harness takes images; otherwise open the file at path.]") {
-						t.Fatalf("descriptor/person text changed: %q", got.Text)
+					if got.Text != want || !strings.Contains(got.Context, "[Image attached inline where the harness takes images; otherwise open the file at path.]") {
+						t.Fatalf("descriptor/person text changed: %q context %q", got.Text, got.Context)
 					}
-					if !strings.Contains(got.Text, "mime: image/png\nkind: photo\nbytes:") {
+					if !strings.Contains(got.Context, "mime: image/png\nkind: photo\nbytes:") {
 						t.Fatal("descriptor missing")
 					}
 				}
@@ -107,17 +110,19 @@ func TestPhotoOnlyNativeContext(t *testing.T) {
 	}
 }
 
-func TestHumanTextAttachmentSeparator(t *testing.T) {
+// The native prompt is the person's own text, unaltered; attachments are
+// turn context. Attachment-only input names its files (engines need text).
+func TestHumanTextIsPersonText(t *testing.T) {
 	for _, person := range []string{"", "\n", "  exact 多行\ntext  "} {
+		withFile := item{text: person, row: store.InboundRow{Inbound: core.Inbound{Attachments: []core.Attachment{{Name: "a.pdf"}}}}}
 		want := person
-		if person != "" {
-			want += "\n"
+		if person == "" {
+			want = "(attached: a.pdf)"
 		}
-		want += "[File saved]\nmetadata"
-		if got := humanText(item{text: person}, []string{"[File saved]\nmetadata"}); got != want {
+		if got := humanText(withFile); got != want {
 			t.Fatalf("got %q want %q", got, want)
 		}
-		if got := humanText(item{text: person}, nil); got != person {
+		if got := humanText(item{text: person}); got != person {
 			t.Fatal("person text altered")
 		}
 	}

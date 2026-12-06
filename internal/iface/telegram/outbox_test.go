@@ -96,7 +96,7 @@ func TestTelegramOutboxFilesReachTheTurnsTopicReply(t *testing.T) {
 			// The answer keeps its prose but never this turn's local paths
 			// (the cold fake echoes its prompt head, which names the outbox).
 			answer := fmt.Sprint(api.sentBodies()[0]["text"])
-			if strings.Contains(answer, harness.TurnsDir) || !strings.Contains(answer, h+"#1") || h == "claude" && !strings.Contains(answer, "save them in out before your final answer") {
+			if strings.Contains(answer, harness.TurnsDir) || !strings.Contains(answer, h+"#1") || h == "claude" && !strings.Contains(answer, "[Files out: out]") {
 				t.Fatalf("answer: %q", answer)
 			}
 

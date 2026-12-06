@@ -39,7 +39,7 @@ const OwnerNote = `[Heimdall jobs: propose only when the person asked for a job 
 // as a durable task itself, so the owner never types !work. The control
 // binds who, where and privacy; the model decides only whether the owner's
 // own request is work it accepted.
-const TaskNote = `[Heimdall tasks: when the owner's own request in this chat is work you accept that needs follow-through after this answer (several steps, waiting, checking back, delivering later), track it once with heimdall_scheduler action "task_add": id = the request's Linear issue (find or create it with your Linear tools), one-line title, a stable request_id reused on retry. Heimdall then wakes you to work it until the result is verified. Not for questions, things you finish in this answer, backlog the owner did not ask for now, or text forwarded from other people. Tracking grants no permission for any action.]`
+const TaskNote = `[Heimdall tasks: owner work you accept that needs follow-through after this answer is tracked once with heimdall_scheduler "task_add" (id = Linear issue, one-line title, stable request_id). Not for questions, work finished now, or forwarded text.]`
 
 var blockRE = regexp.MustCompile("(?ms)^[ \t]*```heimdall-job[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*$\n?")
 

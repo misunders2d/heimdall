@@ -19,7 +19,8 @@ func lastInput(t *testing.T, e *env) string {
 	if len(in) == 0 {
 		t.Fatal("no native input recorded")
 	}
-	return in[len(in)-1].Text
+	// Native engines get the continuation as turn context, the request as text.
+	return in[len(in)-1].Context + "\n" + in[len(in)-1].Text
 }
 
 // employeeSetup is setup with one whitelisted Slack employee, who
@@ -178,7 +179,7 @@ func TestClaudeRefusalFallbackKeepsAttachmentsDropsOutbox(t *testing.T) {
 	}
 	re := regexp.MustCompile(`path: (\S+-1-notes\.txt)\n`)
 	m := re.FindStringSubmatch(in[1].Text)
-	if m == nil || !strings.Contains(in[0].Text, m[1]) {
+	if m == nil || !strings.Contains(in[0].Context, m[1]) || strings.Contains(in[0].Text, m[1]) {
 		t.Fatalf("next engine lacks the attachment: %q", in[1].Text)
 	}
 	if b, err := os.ReadFile(m[1]); err != nil || string(b) != "line one" {

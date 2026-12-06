@@ -36,11 +36,11 @@ func TestOwnerTurnsSeeLiveWork(t *testing.T) {
 		return ""
 	}
 	e.ask(ownerDM, "private hello")
-	if p := prompt("private hello"); !strings.Contains(p, "other live work right now") || !strings.Contains(p, `Job runs (1 running, 0 waiting to start): "nightly-x" running`) || strings.Contains(p, "secret task") {
+	if p := prompt("private hello"); !strings.Contains(p, "other live work") || !strings.Contains(p, `Job runs: "nightly-x" running.`) || strings.Contains(p, "secret task") {
 		t.Fatalf("private prompt:\n%s", p)
 	}
 	e.ask(group, "@bot shared hello")
-	if p := prompt("shared hello"); !strings.Contains(p, "Job runs: 1 running, 0 waiting to start.") || strings.Contains(p, "nightly-x") {
+	if p := prompt("shared hello"); !strings.Contains(p, "Job runs: 1 running, 0 waiting.") || strings.Contains(p, "nightly-x") {
 		t.Fatalf("shared prompt:\n%s", p)
 	}
 	e.sendIn(core.Principal{Platform: "fake", ID: "employee", Name: "employee"}, core.ConvKey{Interface: "telegram", Chat: "5"}, "employee hello")
@@ -81,8 +81,9 @@ func TestStopFailsWhenItsFenceCannotBeRecorded(t *testing.T) {
 }
 
 // A continued attempt on Claude passes Heimdall's real input hook: the
-// continuation carries the caller's frame as its turn context, as a first
-// attempt does (a hook without staged context blocks the prompt).
+// native prompt is the original request; the continuation header and the
+// caller's frame are its turn context (a hook without staged context blocks
+// the prompt).
 func TestOwnerContinuationOnClaudeHasHookContext(t *testing.T) {
 	e := setup(t, core.ModeCorporate, []string{"omp", "claude"}, "omp", "claude")
 	e.stop()
@@ -93,13 +94,14 @@ func TestOwnerContinuationOnClaudeHasHookContext(t *testing.T) {
 	want(t, e.reply(), "claude#1")
 	in := fakeharness.Inputs(e.state)
 	last := in[len(in)-1]
-	if last.Harness != "claude" || !last.HookContext || !strings.Contains(last.Context, "[Heimdall | from") || !strings.Contains(last.Text, "Heimdall continues this request") {
+	if last.Harness != "claude" || !last.HookContext || !strings.Contains(last.Context, "[Heimdall | from") || !strings.Contains(last.Context, "Heimdall continues this request") || last.Text != "x STREAMERR=omp" {
 		t.Fatalf("continued Claude input %+v", last)
 	}
 }
 
 // The owner's tasks are part of live work in the owner's private chat, as
-// !work list shows them; a shared chat gets no task lines.
+// a count and their issues (task_list / !work list has the rest); a shared
+// chat gets no task lines.
 func TestOwnerTurnsSeeOpenTasks(t *testing.T) {
 	e, rt := workEnv(t)
 	ownerP := core.Principal{Platform: "fake", ID: "owner", Name: "owner"}
@@ -122,7 +124,7 @@ func TestOwnerTurnsSeeOpenTasks(t *testing.T) {
 	}
 	e.f.in <- core.Inbound{Conv: core.ConvKey{Interface: "fake", Chat: "c2"}, MsgID: "p1", From: ownerP, Origin: core.OriginLive, Text: "private hello", Private: true}
 	e.reply()
-	if p := seen("private hello"); !strings.Contains(p, "Tasks (!work list):\nMEL-9 Confirm the supplier PO — ") {
+	if p := seen("private hello"); !strings.Contains(p, "Tasks (1): MEL-9; details via task_list or !work list.") || strings.Contains(p, "supplier PO") {
 		t.Fatalf("private prompt:\n%s", p)
 	}
 	e.send(owner, "c3", "shared hello")
@@ -146,7 +148,7 @@ func TestOwnerContinuationCarriesSteerImages(t *testing.T) {
 	want(t, e.reply(), "pi#1")
 	in := fakeharness.Inputs(e.state)
 	last := in[len(in)-1]
-	if last.Harness != "pi" || last.Images != 1 || !strings.Contains(last.Text, "Steer accepted during the request:") || !strings.Contains(last.Text, "look FINISH") {
+	if last.Harness != "pi" || last.Images != 1 || !strings.Contains(last.Context, "Steer accepted during the request") || last.Text != "x WAIT_STEER STEERFAIL=omp\n\nlook FINISH" {
 		t.Fatalf("next engine input %+v", last)
 	}
 }

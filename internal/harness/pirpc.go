@@ -306,8 +306,14 @@ func (b *piRPCBridge) event(raw []byte) {
 			b.failLocked(why)
 			return
 		}
-		if e.ID == initialID && e.Success && e.Data.Disposition == "handled" && b.mcpNotify != nil {
-			b.answer = "Native MCP command completed."
+		if e.ID == initialID && e.Success && e.Data.Disposition == "handled" {
+			// An extension command (/name) ran its handler and no model
+			// turn follows: end now, for every caller, instead of waiting
+			// for an agent run that never starts (run timeout).
+			b.answer = "Native command handled."
+			if b.mcpNotify != nil {
+				b.answer = "Native MCP command completed."
+			}
 			b.ended = true
 			b.active = false
 			b.readyOnce.Do(func() { close(b.ready) })

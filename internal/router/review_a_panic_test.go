@@ -47,11 +47,11 @@ func (b *boomIface) Send(ctx context.Context, out core.Outbound) error {
 	return b.fakeIface.Send(ctx, out)
 }
 
-func (b *boomIface) ReactionNote(ref string) string {
+func (b *boomIface) ReactionRule() string {
 	if b.react.Load() {
 		panic("react " + secret)
 	}
-	return b.fakeIface.ReactionNote(ref)
+	return b.fakeIface.ReactionRule()
 }
 
 func (b *boomIface) GroupContext() bool {

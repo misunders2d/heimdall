@@ -509,7 +509,7 @@ func (f *fake) answer() string {
 	return f.react(answer)
 }
 
-var outbox = regexp.MustCompile(`save them in (\S+) before`)
+var outbox = regexp.MustCompile(`\[Files out: ([^\]\s]+)\]`)
 
 // writeOut saves WRITE=<name>:<content> files (no spaces) and
 // WRITE64=<name>:<base64> files into the outbox
@@ -537,7 +537,7 @@ func (f *fake) writeOut() {
 	}
 }
 
-var reactRef = regexp.MustCompile(`\[react: ([a-f0-9-]{36}) (?:<emoji>|emoji_name)\]`)
+var reactRef = regexp.MustCompile(`\[react ref: ([a-f0-9-]{36})\]`)
 
 // react ends the answer with a reaction directive for each message ref the
 // harness was given (REACT=<emoji>), or answers with the directives only
@@ -643,6 +643,12 @@ func (f *fake) piRPC() {
 		}
 		f.emit(map[string]any{"type": "ready"})
 		f.emit(map[string]any{"type": "extension_ui_request", "id": "x1", "method": "setStatus"})
+		if f.has("HANDLED") {
+			// An extension command ran its handler: Pi answers the prompt
+			// as handled and starts no agent run.
+			f.emit(map[string]any{"type": "response", "id": id, "command": "prompt", "success": true, "data": map[string]any{"disposition": "handled"}})
+			continue
+		}
 		f.emit(map[string]any{"type": "response", "id": id, "command": "prompt", "success": true})
 		f.emit(map[string]any{"type": "agent_start"})
 		if omp && f.has("TERMRESULT") {

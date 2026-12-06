@@ -268,7 +268,7 @@ People ask in plain language ("remind me every Monday at 9 to …"). The harness
    - A whole reply of `yes`, `ok`, `confirm`, `да` or `так` (surrounding whitespace and trailing Unicode punctuation ignored, any case; e.g. `yes.`, `Yes!`, `ok.`, `да.`, `no.`) from that caller in that conversation confirms when exactly one of their drafts waits there; `no`, `cancel`, `нет` or `ні` discards it. Longer replies such as "yes, but maybe in a separate folder" never confirm. An exact `Details` reply opens the one pending request through the existing show path (full content only in private). With no pending request, Details is ordinary text. With two or more, no word reply changes anything; `!jobs details` lists operator controls to choose explicitly. Questions such as `Yes?` never confirm. Heimdall matches these words itself; the model never confirms. In shared chats the reply needs addressing like any message.
 5. **Invalid block, multiple blocks or cap exceeded.** A short fixed notice names the validation error; nothing is stored.
 6. **Blocks from scheduled turns are ignored**, so scheduled jobs never propose creating, editing or removing jobs. `[job: done]` still works.
-7. **Telling the model.** A role-specific note goes into the frame of the first message of each native session (not into scheduled turns). It describes the block format. Owners are told to propose only when asked, that new jobs and edits apply at once, and that removal and `rerun_on_timeout` still ask. Non-owners retain the confirmation wording.
+7. **Telling the model.** A role-specific note is one of the live conversation's session rules (Instructions: `--append-system-prompt` for Pi, OMP and Claude, `developerInstructions` for Codex, ahead of the prompt for AGY), byte-identical on every live turn so the provider's prompt cache keeps the prefix; never in scheduled turns or Secretary drafts. It describes the block format. Owners are told to propose only when asked, that new jobs and edits apply at once, and that removal and `rerun_on_timeout` still ask. Non-owners retain the confirmation wording.
 
 This replaces Pi's model-called `schedule_*` tools. With those tools, a prompt-injected model could schedule directly (`extensions/scheduler.ts:1128-1170`).
 
@@ -636,7 +636,7 @@ All run with `go vet ./...` and `go test -race ./...`, using fake clocks and fak
 - An edit shows its diff.
 - Blocks from scheduled turns are ignored; at most one block per answer.
 - Employee role limits apply.
-- The first-message note appears only in the first message of a fresh session.
+- The note is in every live turn's session rules, identical turn to turn, never in the prompt or scheduled turns.
 - `[job: done]` ends the job.
 
 **CLI**
@@ -727,7 +727,7 @@ Built on `main` 4f3f7e8, rebased onto `main` fe58149 (employee Google sign-in, `
 - Identity variables: `PI_EXTERNAL_CHAT_ID` and `PI_EXTERNAL_DEFAULT_DELIVERY` follow the conversation's interface (the job's target), so a Telegram owner's job into a Slack channel gets the Slack chat. For live turns nothing changes. An `agentnet:` job runs with the conversation it was created in.
 - `notify` jobs cannot target `agentnet:` (only an agent delivers there).
 - `heimdall sched health` lists every paused job; only those the scheduler paused count as issues.
-- The first-message note goes into the turn context for Codex and Claude, after the prompt in the message for Pi, and at the top of the prompt for OMP and AGY. As turn context live Pi ignored it and never proposed a job (orchestrator decision, 2026-11-03: about 300 characters in the first message of a new native session only, never in scheduled turns).
+- The jobs note is a session rule (2026-12-06, replacing the 2026-11-03 first-message note): system-prompt level for Pi, OMP and Claude, developer instructions for Codex, ahead of the prompt for AGY. As turn context live Pi had ignored it; as a first-message note it was lost on resumed and compacted sessions and changed the prompt from turn to turn. The native prompt is the person's text only.
 - A harness that asks for interactive input in a scheduled run (Pi's pack `ask_user_question` tool reaches native UI because RPC mode has a UI; an approval; a sign-in, since scheduled turns relay none) ends the turn at once with nothing answered. The run is `failed` with the cause `needs_human: …` in `!job history` and the failure notice; it counts towards `pause_after` and is not retried.
 - A scheduled run's own notes (the quiet instruction, the AgentNet delivery instruction) follow its prompt in the native message on every harness. As turn context, live Pi ignored the quiet instruction.
 - Heimdall's own notice follows the answer; an answer that was only the block is replaced by the immediate status line or, where confirmation is required, the draft card.

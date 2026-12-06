@@ -1097,7 +1097,7 @@ func TestReactionEmoji(t *testing.T) {
 	if len(reactionEmoji) != 73 {
 		t.Fatalf("%d emoji, the hub has 73", len(reactionEmoji))
 	}
-	if n := i.ReactionNote("REF"); !strings.Contains(n, "Optional final line: [react: REF <emoji>].") {
+	if n := i.ReactionRule(); !strings.Contains(n, "[react: <ref> <emoji>]") || !strings.Contains(n, "[react ref: <ref>]") {
 		t.Fatalf("note %q", n)
 	}
 }
@@ -1397,5 +1397,14 @@ func TestForwardWindowIsPerTopicAndAnchored(t *testing.T) {
 	}
 	if !slices.Equal(ids, []string{"1", "2", "4"}) || !slices.Equal(ambient, []string{"3", "5"}) {
 		t.Fatalf("addressed %v, context %v", ids, ambient)
+	}
+}
+
+// Session rules stay small: the router's worst-case budget leaves 640 bytes
+// for an interface's prompt and reaction rules (router cache guard).
+func TestSessionRulesBudget(t *testing.T) {
+	tg := &Interface{}
+	if n := len(tg.PromptNote()) + len(tg.ReactionRule()); n > 640 {
+		t.Fatalf("telegram session rules %d bytes > 640", n)
 	}
 }
