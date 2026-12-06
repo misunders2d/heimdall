@@ -1408,3 +1408,53 @@ func TestSessionRulesBudget(t *testing.T) {
 		t.Fatalf("telegram session rules %d bytes > 640", n)
 	}
 }
+
+// Telegram Secretary Mode was removed (owner, 2026-12-06): only ordinary
+// messages are requested, and business messages, edits, connections and
+// button presses that still arrive are acknowledged and ignored: nothing is
+// accepted, answered or drafted. A reply queued for a retired Secretary
+// thread is dropped, never posted, and gets no typing indicator.
+func TestBusinessUpdatesIgnoredAndSecretaryRepliesDropped(t *testing.T) {
+	api := newFakeAPI(t)
+	var logs syncBuffer
+	c := &collector{}
+	business := msg(2, 77, "private", 77, "contact asks @heimdall_test_bot")
+	business["business_connection_id"] = "conn1"
+	api.push(
+		upd(1, msg(1, 42, "private", 42, "first")),
+		map[string]any{"update_id": 2, "business_message": business},
+		map[string]any{"update_id": 3, "edited_business_message": business},
+		map[string]any{"update_id": 4, "business_connection": map[string]any{"id": "conn1", "user": map[string]any{"id": 42, "is_bot": false, "first_name": "Ann"}, "user_chat_id": 42, "date": 1700000000, "is_enabled": true}},
+		map[string]any{"update_id": 5, "deleted_business_messages": map[string]any{"business_connection_id": "conn1", "chat": map[string]any{"id": 77, "type": "private"}, "message_ids": []int{2}}},
+		map[string]any{"update_id": 6, "callback_query": map[string]any{"id": "cb1", "from": map[string]any{"id": 42, "is_bot": false, "first_name": "Ann"}, "data": "send:1"}},
+		upd(7, msg(7, 42, "private", 42, "last")),
+	)
+	i := newIface(t, api.srv.URL, botName, &logs)
+	stop := run(t, i, c.accept)
+	eventually(t, "offset past every update", func() bool { return api.lastOffset() == 8 })
+	stop()
+	var texts []string
+	for _, in := range c.list() {
+		texts = append(texts, in.Text)
+	}
+	if !slices.Equal(texts, []string{"first", "last"}) {
+		t.Fatalf("accepted %v", texts)
+	}
+	api.mu.Lock()
+	for _, m := range api.calls {
+		if m != "getMe" && m != "getUpdates" {
+			t.Errorf("Bot API call %q for ignored updates", m)
+		}
+	}
+	api.mu.Unlock()
+	biz := core.ConvKey{Interface: "telegram", Chat: "42", Thread: "biz77"}
+	if err := i.Send(context.Background(), core.Outbound{Conv: biz, Text: "old draft"}); err != nil {
+		t.Fatal(err)
+	}
+	i.Typing(context.Background(), biz)
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.sent) != 0 || len(api.actions) != 0 {
+		t.Fatalf("retired thread reached Telegram: %v %v", api.sent, api.actions)
+	}
+}

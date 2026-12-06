@@ -181,6 +181,10 @@ the `heimdall-live` unit.
   `getMe` must report the configured `telegram.bot_username`; Heimdall never
   calls `deleteWebhook` or `setWebhook`. The token comes only from
   `HEIMDALL_TELEGRAM_TOKEN` and never appears in errors or logs.
+  Owner, 2026-12-06: "revert/remove secretary mode." Only `message`
+  updates are polled; business messages and connections are ignored.
+  Rows older versions left in Telegram `biz` threads are settled at
+  startup without running or sending, and never count as private ingress.
 - **Shared addressing** (owner, phase 2): one config list,
   `commands.unmentioned`, controls Slack channels/threads and Telegram groups.
   Default `["stop","cancel"]`: exact standalone `stop`, `cancel`, `/stop`,

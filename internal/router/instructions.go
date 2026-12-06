@@ -11,7 +11,7 @@ import (
 // --append-system-prompt, Codex as developerInstructions, AGY (no such
 // channel) ahead of its prompt. They depend only on what is fixed for a
 // conversation, its caller, role and privacy: the interface, the
-// conversation's class (live chat, scheduled job, review, Secretary draft)
+// conversation's class (live chat, scheduled job, review)
 // and static configuration. Never on the message, a resumed session, a
 // fallback, a continuation or an MCP control, so they stay byte-identical
 // turn after turn: a warm worker keeps its launch fingerprint and the
@@ -34,8 +34,7 @@ func (c *conv) instructions(t *turn) string {
 	if c.sendsFiles() && t.review == nil {
 		add(filesRule)
 	}
-	// A Secretary draft never schedules (core.OriginSecretary).
-	if !live || core.SecretaryThread(c.key) {
+	if !live {
 		return strings.Join(parts, "\n\n")
 	}
 	if c.r.opt.Jobs != nil {

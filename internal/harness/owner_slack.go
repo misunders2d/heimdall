@@ -78,7 +78,7 @@ func (c *OwnerSlack) Validate() error {
 	return nil
 }
 func SlackReadAllowed(c *OwnerSlack, in core.Inbound, role core.Role, harness, team string) bool {
-	if c == nil || !c.Enabled || role != core.RoleOwner || !in.Private || in.Ambient || in.Origin != core.OriginLive || core.SecretaryThread(in.Conv) || !slices.Contains([]string{"pi", "claude", "codex"}, harness) {
+	if c == nil || !c.Enabled || role != core.RoleOwner || !in.Private || in.Ambient || in.Origin != core.OriginLive || core.RetiredSecretaryThread(in.Conv) || !slices.Contains([]string{"pi", "claude", "codex"}, harness) {
 		return false
 	}
 	switch in.From.Platform {

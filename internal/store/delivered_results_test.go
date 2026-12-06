@@ -179,17 +179,15 @@ func TestSentScheduledResultBindingIgnoresSecretaryRows(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			s := open(t)
 			scheduledReceipt(t, s, "review", source, target, "", "", source.Key(), OutSent, "Review delivered; historical data only.")
-			binding := core.Inbound{Conv: core.ConvKey{Interface: core.PlatformTelegram, Chat: "101"}, From: source, MsgID: "b", Origin: core.OriginLive, Private: true}
-			if kind != "live dm" {
-				binding.Conv.Thread = "biz777"
-				binding.Origin = core.OriginSecretary
-			}
-			row, _, err := s.AddInbound(binding)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if kind == "legacy biz" {
-				if _, err := s.db.Exec(`UPDATE inbound SET origin=? WHERE id=?`, core.OriginLive, row.ID); err != nil {
+			if kind == "live dm" {
+				binding := core.Inbound{Conv: core.ConvKey{Interface: core.PlatformTelegram, Chat: "101"}, From: source, MsgID: "b", Origin: core.OriginLive, Private: true}
+				if _, _, err := s.AddInbound(binding); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// As older versions stored a Secretary draft.
+				origin := map[bool]string{true: "secretary", false: core.OriginLive}[kind == "secretary"]
+				if _, err := s.db.Exec(`INSERT INTO inbound(iface,chat,thread,msg_id,platform,user_id,user_name,user_email,user_team,user_key_id,origin,text,received_at,state,private,extra) VALUES('telegram','101','biz777','b','telegram','101','','','','',?,'draft',1500,?,1,'')`, origin, InDone); err != nil {
 					t.Fatal(err)
 				}
 			}

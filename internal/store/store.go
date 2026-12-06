@@ -380,10 +380,6 @@ func readInbounds(rows *sql.Rows) ([]InboundRow, error) {
 			x.apply(&r.Inbound)
 		}
 		r.At = time.UnixMilli(at)
-		if r.Origin == core.OriginLive && core.SecretaryThread(r.Conv) {
-			// A Secretary draft stored before it had its own origin.
-			r.Origin = core.OriginSecretary
-		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -997,6 +993,9 @@ func (s *Store) RecoverRuns(turnNotice func(Interrupted) core.Outbound, steerNot
 		return rec, err
 	}
 	defer tx.Rollback()
+	if err := retireSecretaryRows(tx); err != nil {
+		return rec, err
+	}
 	cut, err := runningTurns(tx, 0)
 	if err != nil {
 		return rec, err
@@ -1083,6 +1082,23 @@ func (s *Store) RecoverRuns(turnNotice func(Interrupted) core.Outbound, steerNot
 }
 
 // runningTurns are the running turns (only: that one), oldest first.
+// retireSecretaryRows settles what an older version left in removed
+// Telegram Secretary threads (core.RetiredSecretaryThread), whatever origin
+// it was stored with: a contact's text that ran as the owner. Nothing there
+// runs, resumes, is sent or gets a notice.
+func retireSecretaryRows(tx *sql.Tx) error {
+	const where = ` AND iface='telegram' AND thread LIKE 'biz%'`
+	const why = "Telegram Secretary Mode removed; not run"
+	if _, err := tx.Exec(`UPDATE turns SET state=?,detail=?,ended_at=? WHERE state=?`+where, TurnCancelled, why, now(), TurnRunning); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE inbound SET state=?,detail=? WHERE state IN (?,?,?,?)`+where, InCancelled, why, InPending, InRunning, InSteering, InSteered); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE state IN (?,?,?)`+where, OutFailed, why, OutPending, OutHeld, OutSending)
+	return err
+}
+
 func runningTurns(tx *sql.Tx, only int64) ([]Interrupted, error) {
 	rows, err := tx.Query(`SELECT t.id,t.iface,t.chat,t.thread,t.role,t.principal,t.harness,t.reply_to,(SELECT count(*) FROM inbound i WHERE i.turn_id=t.id AND i.state IN (?,?)),t.restart_count,t.no_resume FROM turns t WHERE t.state=? AND (?=0 OR t.id=?) ORDER BY t.id`, InRunning, InSteered, TurnRunning, only, only)
 	if err != nil {

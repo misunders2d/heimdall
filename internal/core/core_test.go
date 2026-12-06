@@ -67,7 +67,9 @@ func TestParsePrincipalKey(t *testing.T) {
 	}
 }
 
-func TestSecretaryOriginOnlyInItsThread(t *testing.T) {
+// Telegram Secretary Mode was removed (owner, 2026-12-06): nothing is
+// accepted in its threads, and its old origin is unknown.
+func TestRetiredSecretaryThreadRejected(t *testing.T) {
 	p := Principal{Platform: PlatformTelegram, ID: "42"}
 	biz := ConvKey{Interface: PlatformTelegram, Chat: "42", Thread: "biz73"}
 	dm := ConvKey{Interface: PlatformTelegram, Chat: "42"}
@@ -75,8 +77,9 @@ func TestSecretaryOriginOnlyInItsThread(t *testing.T) {
 		in Inbound
 		ok bool
 	}{
-		{Inbound{Conv: biz, MsgID: "m", From: p, Origin: OriginSecretary}, true},
-		{Inbound{Conv: dm, MsgID: "m", From: p, Origin: OriginSecretary}, false},
+		{Inbound{Conv: dm, MsgID: "m", From: p, Origin: OriginLive}, true},
+		{Inbound{Conv: biz, MsgID: "m", From: p, Origin: "secretary"}, false},
+		{Inbound{Conv: dm, MsgID: "m", From: p, Origin: "secretary"}, false},
 		{Inbound{Conv: biz, MsgID: "m", From: p, Origin: OriginLive}, false},
 		{Inbound{Conv: ConvKey{Interface: "slack", Chat: "D1", Thread: "biz1"}, MsgID: "m", From: p, Origin: OriginLive}, true},
 	} {

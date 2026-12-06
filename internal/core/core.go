@@ -170,16 +170,14 @@ const (
 	OriginLive       = "live"
 	OriginScheduled  = "scheduled"
 	OriginCommitment = "commitment"
-	// OriginSecretary is a Telegram Secretary draft (thread biz<chat> of the
-	// owner's DM): built only by the Telegram adapter from a contact's burst.
-	// It runs as the owner with read access, but never applies or proposes
-	// jobs, gets no scheduler control, task intake or watch notes, and never
-	// counts as the owner's live private ingress.
-	OriginSecretary = "secretary"
 )
 
-// SecretaryThread reports a Telegram Secretary draft conversation.
-func SecretaryThread(k ConvKey) bool {
+// RetiredSecretaryThread reports a conversation of the removed Telegram
+// Secretary Mode (owner, 2026-12-06): thread biz<chat> of the owner's DM,
+// where a contact's text ran as the owner. Rows older versions stored there
+// (origin live or secretary) are settled at startup without running, never
+// count as the owner's private ingress, and nothing new is accepted there.
+func RetiredSecretaryThread(k ConvKey) bool {
 	return k.Interface == PlatformTelegram && strings.HasPrefix(k.Thread, "biz")
 }
 
@@ -365,10 +363,10 @@ func (in Inbound) Validate() error {
 		return errors.New("inbound message without message ID")
 	case in.From.Platform == "" || in.From.ID == "":
 		return errors.New("inbound message without verified sender")
-	case in.Origin != OriginLive && in.Origin != OriginScheduled && in.Origin != OriginCommitment && in.Origin != OriginSecretary:
+	case in.Origin != OriginLive && in.Origin != OriginScheduled && in.Origin != OriginCommitment:
 		return fmt.Errorf("inbound message with unknown origin %q", in.Origin)
-	case (in.Origin == OriginSecretary) != SecretaryThread(in.Conv):
-		return errors.New("secretary draft outside its own conversation")
+	case RetiredSecretaryThread(in.Conv):
+		return errors.New("message in a retired Telegram Secretary conversation")
 	case (in.Origin == OriginCommitment) != (in.Review != nil):
 		return errors.New("commitment review without its binding")
 	case in.Review != nil && (in.Run != nil || in.Conv.Chat != ReviewChat(in.Review.Issue) || in.MsgID != in.Review.Key || in.Conv.Interface != in.Review.Target.Interface):
