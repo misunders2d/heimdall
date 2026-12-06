@@ -33,6 +33,10 @@ jobs:
       # The race detector needs cgo; the release binary below does not.
       - name: test
         run: go test -race -timeout 20m ./...
+      # The release check's cache gate (deploy/contabo/cache-check.py):
+      # parsers and verdicts only, no engine runs.
+      - name: deploy script tests
+        run: python3 -m unittest discover -s deploy/contabo -p '*_test.py'
       - name: static build
         env:
           CGO_ENABLED: "0"

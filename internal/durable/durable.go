@@ -467,7 +467,8 @@ const unlimitedRecoveries = -1
 // let DBOS dead-letter at its default recovery cap: they no longer run
 // until an operator resumes them.
 func (r *Runtime) warnDeadLettered() {
-	ws, err := dbos.ListWorkflows(r.ctx, dbos.WithFilterStatus(dbos.WorkflowStatusMaxRecoveryAttemptsExceeded))
+	// Only IDs and names are read: skip loading inputs and outputs.
+	ws, err := dbos.ListWorkflows(r.ctx, dbos.WithFilterStatus(dbos.WorkflowStatusMaxRecoveryAttemptsExceeded), dbos.WithFilterLoadInput(false), dbos.WithFilterLoadOutput(false))
 	if err != nil {
 		r.opt.Log.Printf("durable: could not check for dead-lettered workflows: %v", err)
 		return
