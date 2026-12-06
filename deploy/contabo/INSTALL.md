@@ -53,8 +53,8 @@ as the owner OS user, with the candidate binary:
 installed engine (`!codex`, `!claude`, `!pi`, `!omp`, `!agy`) through
 `heimdall local` with a scratch config and data dir and
 `MEMENTO_PROCESSING=1`, then runs the prompt-cache gate
-(`cache-check.py`, python3): two warm turns, where turn 2 must read at least
-90% of turn 1's prompt from cache, the stored prompt must be the person's
+(`cache-check.py`, python3): two warm turns, where turn 2 must read from cache what
+turn 1 read plus 90% of the rest of turn 1's prompt, the stored prompt must be the person's
 text, and turn 2 must still propose the reminder job. It prints only
 metrics and `pass`, `fail` (with the cause it found) or `skipped` per
 engine. CI uses fake harnesses only. The check does not cover owner_slack

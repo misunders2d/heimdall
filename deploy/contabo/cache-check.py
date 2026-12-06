@@ -6,9 +6,10 @@ Owner, 2026-12-06: "cache miss is unacceptable". Runs two warm turns through
 on, MEMENTO_PROCESSING=1) and checks, from the engine's own session record:
 
   - turn 2's first model request read the cache (cacheRead /
-    cache_read_input_tokens / cached_input_tokens / cache_read_tokens),
-    at least 90% of turn 1's whole prompt: the vendor's own prefix alone
-    (cached on any first turn) must not pass;
+    cache_read_input_tokens / cached_input_tokens / cache_read_tokens):
+    what turn 1 already read plus at least 90% of the rest of turn 1's
+    prompt. The vendor's own prefix (cached on any first turn) alone must
+    not pass;
   - the stored user prompt is the person's text only (pi, claude, codex;
     omp and agy carry Heimdall's frame in the prompt by design);
   - turn 2 still saw the scheduling rules (it proposed the reminder job).
@@ -205,8 +206,11 @@ def turns_codex(sid):
 
 
 def turns_agy(work):
-    """AGY's own result events, as the shim copied them (one per turn)."""
-    turns = []
+    """AGY's own result events, as the shim copied them (one per turn).
+
+    AGY's usage is cumulative for the conversation (num_turns counts up), so a
+    turn's own usage is the difference from the previous result."""
+    turns, prev = [], (0, 0)
     try:
         lines = open(work + "/agy-events.jsonl").read().splitlines()
     except OSError:
@@ -219,7 +223,9 @@ def turns_agy(work):
         if e.get("event") == "result":
             r = e.get("result") or {}
             u = r.get("usage") or {}
-            turns.append(["", [(u.get("input_tokens"), u.get("cache_read_tokens"), None)], r.get("response") or "", []])
+            cur = (u.get("input_tokens") or 0, u.get("cache_read_tokens") or 0)
+            turns.append(["", [(cur[0] - prev[0], cur[1] - prev[1], None)], r.get("response") or "", []])
+            prev = cur
     return turns
 
 
@@ -251,11 +257,13 @@ def main():
     # others report uncached input, cache reads and cache writes apart.
     inp, read, write = turns[0][1][0]
     whole = (inp or 0) if engine == "codex" else (inp or 0) + (read or 0) + (write or 0)
-    read2 = turns[1][1][0][1] or 0
-    if read2 < 0.9 * whole:
+    read1, read2 = read or 0, turns[1][1][0][1] or 0
+    need = read1 + 0.9 * (whole - read1)
+    if read2 < need:
         causes = turns[0][3] + turns[1][3]
         why = " (" + "; ".join(causes) + ")" if causes else ""
-        fails.append(f"turn 2 read {read2} cached tokens, under 90% of turn 1's {whole}" + why)
+        fails.append(f"turn 2 read {read2} cached tokens, under {int(need)} (turn 1 read {read1} of {whole}; "
+                     "turn 2 must also read 90% of the rest)" + why)
     if engine in ("pi", "claude"):
         clean = [t[0] for t in turns[:2]] == TURNS
     elif engine == "codex":
