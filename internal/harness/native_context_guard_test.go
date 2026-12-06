@@ -1,6 +1,8 @@
 package harness
 
 import (
+	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -32,5 +34,24 @@ func TestNativeContextKeepsCachePrefix(t *testing.T) {
 	}
 	if n := strings.Count(src, "pi.on("); n != 2 {
 		t.Fatalf("native-context.ts registers %d handlers, want 2", n)
+	}
+}
+
+// TestNativeContextBehaviour runs the extension under Node as Pi drives it
+// (testdata/native-context-check.mjs): contexts of messages still in the
+// transcript are never evicted, identical messages keep their own
+// contexts, and the caps are UTF-8 bytes, a single oversized context
+// included. CI installs Node for it; elsewhere it is skipped without one.
+func TestNativeContextBehaviour(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("node is required in CI for the Pi context extension check")
+		}
+		t.Skip("node not installed")
+	}
+	out, err := exec.Command(node, "--experimental-strip-types", "testdata/native-context-check.mjs", "native-context.ts").CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "ok") {
+		t.Fatalf("native-context.ts behaviour: %v\n%s", err, out)
 	}
 }

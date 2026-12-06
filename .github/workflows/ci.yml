@@ -23,6 +23,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      # The Pi context extension's behaviour check runs it under Node
+      # (type stripping needs Node 22.6 or later).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - name: vet
         run: go vet ./...
       # The race detector needs cgo; the release binary below does not.
