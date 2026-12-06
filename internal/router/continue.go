@@ -88,7 +88,11 @@ func (c *conv) next(t *turn, d *doneEvent) (why string, s step) {
 	case d.panicked:
 		why = "panic"
 	case d.identity != nil:
-		if !errors.Is(d.identity, scheduler.ErrTemporary) {
+		// Unreadable access files are both ErrTemporary and
+		// core.ErrAccessUnavailable: no denial and no cutoff. The turn ends
+		// and its run waits as the same attempt (Scheduler.End), spending
+		// none of the run's no-progress tries.
+		if errors.Is(d.identity, core.ErrAccessUnavailable) || !errors.Is(d.identity, scheduler.ErrTemporary) {
 			return "", s
 		}
 		why = "nostart"

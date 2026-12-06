@@ -1794,6 +1794,22 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		// the run was handed over (it may have waited, or been replayed
 		// after a restart).
 		v, err := c.r.opt.Jobs.Admit(ctx, t.job)
+		if errors.Is(err, core.ErrAccessUnavailable) && t.cont != nil {
+			// Unreadable access files are no denial and no cutoff. A run
+			// that is already continuing keeps its recovery state (stored
+			// with this turn) and waits here, before any harness, unless
+			// it is stopped. A first attempt ends instead (next) and the
+			// scheduler returns its run to pending (Scheduler.End).
+			c.r.log.Printf("turn %d in %s waits: %v", t.id, c.key, err)
+			wait := t.startCtx
+			if wait == nil {
+				wait = ctx
+			}
+			for errors.Is(err, core.ErrAccessUnavailable) && wait.Err() == nil && !t.stopped.Load() {
+				sleep(wait, c.r.accessRetry)
+				v, err = c.r.opt.Jobs.Admit(ctx, t.job)
+			}
+		}
 		if identity = err; err == nil {
 			from, actor, installation = v.Principal, v.OAuthActor, v.OAuthInstallation
 		}
