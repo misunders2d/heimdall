@@ -37,7 +37,11 @@ Never touch `heimdall-live` or `heimdall-slack-test`.
    `install -m 0644 heimdall.service /etc/systemd/system/heimdall.service`.
 7. Run `systemctl daemon-reload`. **Do not enable or start Heimdall.** Unit has
    no install target; it is intentionally static/disabled. Logs use journal.
-8. Run `/usr/local/bin/heimdall check-config -config /etc/heimdall/config.json`.
+8. Set `"policy_file"` to the owner's `APPEND_SYSTEM.md` (absolute path; a
+   regular UTF-8 file, symlinks followed, at most 3,500 bytes). Heimdall
+   injects it once ahead of the session rules on Pi, OMP, Claude and Codex
+   (never AGY); check-config and startup fail on an invalid file. Run
+   `/usr/local/bin/heimdall check-config -config /etc/heimdall/config.json`.
    No interfaces, stores or harnesses open. Missing employee account produces a
    warning and exit 0; malformed config or an employee aliasing root/owner fails.
    This does not validate tokens, logins, binaries or bot username ownership.
@@ -66,7 +70,15 @@ job after turn 1. It prints
 only metrics and `pass`, `FAIL` (with the cause it found), `INCONCLUSIVE`
 (a multi-request turn total, or a cold turn 1 whose partial reuse cannot be
 told from the vendor's prefix; never a pass) or `skipped` per engine. `cache-check.py --bare ENGINE DIR` runs the
-same two turns on the engine's own CLI, without Heimdall, for comparison. CI uses fake harnesses only. The check does not cover owner_slack
+same two turns on the engine's own CLI, without Heimdall, for comparison.
+Through Heimdall it also runs the owner-policy gate (engines but AGY):
+the policy text exactly once in the engine's system-prompt channel and
+nowhere else, a relaunch that resumes the session from cache, and a policy
+edit that reaches turn 4 (Codex in a fresh thread). Run it with
+`CACHE_CHECK_POLICY=<live APPEND_SYSTEM.md>` so a prompt hook's second copy
+fails the gate. For employee Claude, check a live employee turn's transcript
+with `cache-check.py --policy-record claude RECORD POLICY AGENTS`.
+CI uses fake harnesses only. The check does not cover owner_slack
 launches.
 
 Only `heimdall run` upgrades the database schema. `heimdall sched` and

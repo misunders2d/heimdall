@@ -28,6 +28,26 @@ session record:
     requires one active one-off job at tomorrow 09:00 UTC (as of turn 2)
     whose prompt or text names the activity.
 
+Through Heimdall, the owner's policy (APPEND_SYSTEM.md) gate runs too
+(engines but AGY; POLICY_CHECK=0 skips it). Heimdall gets policy_file = a
+scratch copy of CACHE_CHECK_POLICY (the live file: a prompt hook that still
+adds its own copy reads that file, so a second copy is caught) or of a
+synthetic policy. The canonical text (trimmed) must be in the engine's
+system-prompt channel exactly once, and nowhere else in the record: Pi's
+system message sections['addendum'], Claude's api-request-shape system
+blocks, Codex's developer items, OMP's one --append-system-prompt (read from
+the running process). Then two relaunches of `heimdall local` on the same
+data: turn 3 (same policy) must resume the same session and read from cache
+at least 90% of turn 2's last request; the policy is edited, and turn 4 must
+carry the new text once (Claude and Pi in the same session, Codex in a fresh
+thread, since thread/resume keeps its first instructions).
+
+    cache-check.py --policy-record ENGINE RECORD POLICY [AGENTS]
+
+checks one native record already on disk (for example a live employee
+Claude turn's transcript): POLICY's text once in the system channel, and,
+with AGENTS, that file's text once, ahead of the policy.
+
 Prints metrics only, never message content. Exit 0 pass, 1 fail,
 2 setup, 3 inconclusive.
 
@@ -309,6 +329,184 @@ def reminder_check(jobs):
     return True, f"one active one-off job at {jobs['due']} UTC; none after turn 1"
 
 
+# --- owner policy ----------------------------------------------------------
+
+POLICY_RELAUNCH = ["Reply with one word: ready.", "Reply with one word: again."]
+
+
+def canonical(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def make_policy(work):
+    """Writes the scratch policy file; returns its path."""
+    src = os.environ.get("CACHE_CHECK_POLICY")
+    if src:
+        text = canonical(src)
+    else:
+        tag = uuid.uuid4().hex[:12]
+        text = f"HEIMDALL-POLICY-START-{tag}\nSynthetic owner policy for the release gate.\nHEIMDALL-POLICY-END-{tag}"
+    path = work + "/policy.md"
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+    return path
+
+
+def edit_policy(path):
+    """A new line ahead of the last one, as an owner edit would; a new mtime."""
+    lines = canonical(path).splitlines()
+    lines.insert(len(lines) - 1, "HEIMDALL-POLICY-UPDATE-" + uuid.uuid4().hex[:12])
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    later = time.time() + 2
+    os.utime(path, (later, later))
+
+
+def count_in(obj, text):
+    """Occurrences of text in every string a decoded record entry holds."""
+    if isinstance(obj, str):
+        return obj.count(text)
+    if isinstance(obj, dict):
+        return sum(count_in(v, text) for v in obj.values())
+    if isinstance(obj, list):
+        return sum(count_in(v, text) for v in obj)
+    return 0
+
+
+def policy_counts(engine, events, text, rules=None):
+    """(in channel, elsewhere, channel copies seen) for the policy text in a
+    native record: the system-prompt channel of the newest launch, and every
+    other place the record holds (user prompts, hook output). rules: the
+    --append-system-prompt values of the running process (OMP, Pi)."""
+    channel, other, copies = 0, 0, 0
+    if engine in ("pi", "omp"):
+        system = None
+        for e in events:
+            m = e.get("message") or {}
+            if e.get("type") == "message" and m.get("role") == "system":
+                # The newest system message that carries the addendum (Pi
+                # records later changes as patches of changed sections).
+                if "addendum" in (m.get("sections") or {}):
+                    system = m
+            else:
+                other += count_in(e, text)
+        if engine == "pi" and system is not None:
+            channel, copies = str((system.get("sections") or {}).get("addendum") or "").count(text), 1
+        if rules is not None:
+            if engine == "omp" or system is None:
+                channel = sum(r.count(text) for r in rules)
+            copies = len(rules)
+    elif engine == "claude":
+        shapes = [e for e in events if e.get("type") == "api-request-shape"]
+        if shapes:
+            system = "".join(b.get("text", "") for b in (shapes[-1].get("shape") or {}).get("system") or [] if isinstance(b, dict))
+            channel, copies = system.count(text), len(shapes)
+        for e in events:
+            if e.get("type") != "api-request-shape":
+                other += count_in(e, text)
+        if rules is not None:
+            copies = len(rules)
+    elif engine == "codex":
+        for e in events:
+            p = e.get("payload") or {}
+            if e.get("type") == "response_item" and p.get("type") == "message":
+                n = text_of(p.get("content")).count(text)
+                if p.get("role") == "developer":
+                    channel += n
+                    copies += 1 if n else 0
+                else:
+                    other += n
+    return channel, other, copies
+
+
+def policy_lines(name, label, counts, flags=None):
+    """(fails, lines) for one policy check: exactly once in the channel and
+    nowhere else; flags: --append-system-prompt flags on the running process."""
+    channel, other, _ = counts
+    fails = []
+    line = f"{name}: policy {label}: in system channel {channel}, elsewhere {other}"
+    if flags is not None:
+        line += f", --append-system-prompt flags {flags}"
+        if flags != 1:
+            fails.append(f"policy {label}: {flags} --append-system-prompt flags")
+    if channel != 1:
+        fails.append(f"policy {label}: {channel} copies in the system channel, want 1")
+    if other:
+        fails.append(f"policy {label}: {other} copies outside the system channel (a prompt hook or the prompt)")
+    return fails, [line]
+
+
+def live_rules(engine, sid):
+    """--append-system-prompt values of the running Pi/OMP process of the
+    session; None when none is found."""
+    found = None
+    for d in glob("/proc/[0-9]*"):
+        try:
+            with open(d + "/cmdline", "rb") as f:
+                argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        except OSError:
+            continue
+        if not any(argv[i] == "--session-dir" and argv[i + 1].endswith(f"/{engine}/{sid}") for i in range(len(argv) - 1)):
+            continue
+        found = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--append-system-prompt"]
+    return found
+
+
+def bound_session(work, engine):
+    try:
+        c = sqlite3.connect(f"file:{work}/data/heimdall.db?mode=ro", uri=True)
+        try:
+            row = c.execute("SELECT native_id FROM sessions WHERE harness=?", (engine,)).fetchone()
+            return row[0] if row else None
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return None
+
+
+def events_of(engine, sid, work):
+    if engine in ("pi", "omp"):
+        d = f"{HOME}/.local/state/heimdall/sessions/{engine}/{sid}"
+        return [e for f in sorted(glob(d + "/*.jsonl")) for e in jsonl(f)], d
+    path = find(sid + ".jsonl", roots("CLAUDE_CONFIG_DIR" if engine == "claude" else "CODEX_HOME", HOME + ("/.claude" if engine == "claude" else "/.codex")))
+    return (jsonl(path) if path else []), path
+
+
+def relaunch_check(engine, turns):
+    """(fails, lines): turn 3, after a relaunch with the same policy, read
+    from cache at least 90% of turn 2's last request."""
+    if len(turns) < 3 or not turns[1]["requests"] or not turns[2]["requests"] or turns[1]["requests"][-1] is None or turns[2]["requests"][0] is None:
+        return ["relaunch: turn 3 or its usage missing"], []
+    inp, read, write = turns[1]["requests"][-1]
+    whole = inp if engine == "codex" else inp + read + (write or 0)
+    got = turns[2]["requests"][0][1]
+    need = int(0.9 * whole)
+    line = f"relaunch: turn 3 read {got} cached tokens; needs {need} (turn 2's last request {whole})"
+    return ([] if got >= need else [f"relaunch resume read {got} cached tokens, under {need}"]), [line]
+
+
+def policy_record(engine, path, policy, agents=None):
+    """--policy-record: one native record on disk."""
+    events = jsonl(path)
+    text = canonical(policy)
+    fails, lines = policy_lines(engine, "in the record", policy_counts(engine, events, text))
+    if agents:
+        a = canonical(agents)
+        ch, other, _ = policy_counts(engine, events, a)
+        lines.append(f"{engine}: AGENTS.md: in system channel {ch}, elsewhere {other}")
+        if ch != 1 or other:
+            fails.append(f"AGENTS.md {ch} copies in the system channel and {other} elsewhere, want 1 and 0")
+        if engine == "claude":
+            shapes = [e for e in events if e.get("type") == "api-request-shape"]
+            system = "".join(b.get("text", "") for b in (shapes[-1].get("shape") or {}).get("system") or []) if shapes else ""
+            if a in system and text in system and system.index(a) > system.index(text):
+                fails.append("AGENTS.md comes after the policy")
+    status = FAIL if fails else PASS
+    lines.append(f"{engine}: policy record: {status}" + (": " + "; ".join(fails) if fails else ""))
+    return status, lines
+
+
 # --- drivers -------------------------------------------------------------
 
 def clean_env():
@@ -344,7 +542,7 @@ def job_rows(work):
         return None
 
 
-def drive_heimdall(binary, engine, work, limit):
+def drive_heimdall(binary, engine, work, limit, policy=None):
     owner = {"user": os.environ.get("USER") or os.getlogin(), "dir": work}
     if engine == "agy":
         owner["path"] = agy_shim(work) + os.pathsep + os.environ.get("PATH", "")
@@ -354,6 +552,8 @@ def drive_heimdall(binary, engine, work, limit):
         "run_as": {"owner": owner, "employee": {"user": "nobody"}},
         "scheduler": {"enabled": True, "default_tz": "UTC", "max_concurrent": 1},
     }
+    if policy:
+        cfg["policy_file"] = policy
     with open(work + "/config.json", "w") as f:
         json.dump(cfg, f)
     with open(work + "/err", "w") as err:
@@ -396,6 +596,7 @@ def drive_heimdall(binary, engine, work, limit):
         if rows and any(r[0] == "draft" for r in rows) and send(CONFIRM):
             rows = job_rows(work)
         jobs["final"] = rows
+    rules = live_rules(engine, bound_session(work, engine)) if policy and engine in ("pi", "omp") else None
     p.stdin.close()
     try:
         p.wait(120)
@@ -409,7 +610,65 @@ def drive_heimdall(binary, engine, work, limit):
         c.close()
     except sqlite3.Error:
         pass
-    return replied, sid, jobs
+    return replied, sid, jobs, rules
+
+
+def relaunch(binary, engine, work, limit, text):
+    """One more `heimdall local` on the same config and data: one turn.
+    (replied, bound session, --append-system-prompt values of Pi/OMP)."""
+    with open(work + "/err", "a") as err:
+        p = subprocess.Popen([binary, "local", "-config", work + "/config.json", "-as", "owner"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True, env=clean_env())
+    lines = []
+    threading.Thread(target=lambda: [lines.append((time.time(), l)) for l in p.stdout], daemon=True).start()
+    p.stdin.write(text + "\n")
+    p.stdin.flush()
+    replied, start = False, time.time()
+    while time.time() - start < limit:
+        time.sleep(0.5)
+        if any(l.startswith("── ") for _, l in lines) and time.time() - lines[-1][0] > 4:
+            replied = True
+            break
+    rules = live_rules(engine, bound_session(work, engine)) if engine in ("pi", "omp") else None
+    p.stdin.close()
+    try:
+        p.wait(120)
+    except subprocess.TimeoutExpired:
+        p.kill()
+    return replied, bound_session(work, engine), rules
+
+
+def policy_gate(binary, engine, work, limit, policy, sid, rules):
+    """(status, lines) of the owner's policy gate after the two cache turns."""
+    name, fails, lines = engine, [], []
+    text = canonical(policy)
+    events, created = events_of(engine, sid, work)
+    flags = len(rules) if rules is not None else None
+    f, l = policy_lines(name, "turns 1-2", policy_counts(engine, events, text, rules), flags)
+    fails, lines = fails + f, lines + l
+    ok, sid3, rules3 = relaunch(binary, engine, work, limit, POLICY_RELAUNCH[0])
+    if not ok or sid3 != sid:
+        fails.append(f"relaunch: turn 3 {'got no reply' if not ok else 'did not resume the session'}")
+    else:
+        parse = {"pi": parse_pi, "omp": parse_pi, "claude": parse_claude, "codex": parse_codex}[engine]
+        f, l = relaunch_check(engine, parse(events_of(engine, sid, work)[0])[0])
+        fails, lines = fails + f, lines + [name + ": " + x for x in l]
+    edit_policy(policy)
+    text = canonical(policy)
+    ok, sid4, rules4 = relaunch(binary, engine, work, limit, POLICY_RELAUNCH[1])
+    want_new = engine == "codex"
+    if not ok or not sid4 or (sid4 != sid) != want_new:
+        fails.append(f"policy edit: turn 4 {'got no reply' if not ok else ('kept the stale Codex thread' if want_new else 'did not resume the session')}")
+    else:
+        ev4, path4 = events_of(engine, sid4, work)
+        if path4 and path4 != created:
+            with open(work + "/created.txt", "a") as fh:
+                fh.write(path4 + "\n")
+        f, l = policy_lines(name, "after the edit", policy_counts(engine, ev4, text, rules4), len(rules4) if rules4 is not None else None)
+        fails, lines = fails + f, lines + l
+    status = FAIL if fails else PASS
+    lines.append(f"{name}: policy gate: {status}" + (": " + "; ".join(fails) if fails else ""))
+    return status, lines
 
 
 def run(cmd, work, limit, stdin=None, cwd=None):
@@ -497,6 +756,13 @@ def record(engine, sid, work, bare):
 
 
 def main(argv):
+    if len(argv) > 1 and argv[1] == "--policy-record":
+        if len(argv) < 5:
+            print(__doc__.strip().splitlines()[0], file=sys.stderr)
+            return 2
+        status, lines = policy_record(argv[2], argv[3], argv[4], argv[5] if len(argv) > 5 else None)
+        print("\n".join(lines))
+        return EXIT[status]
     bare = len(argv) > 1 and argv[1] == "--bare"
     args = argv[2:] if bare else argv[1:]
     if len(args) < (2 if bare else 3):
@@ -509,7 +775,13 @@ def main(argv):
         print(f"{engine}: skipped (not installed)")
         return 2
     os.makedirs(work, mode=0o700, exist_ok=True)
-    replied, sid, jobs = drive_bare(engine, work, limit) if bare else drive_heimdall(binary, engine, work, limit)
+    gate = not bare and engine != "agy" and os.environ.get("POLICY_CHECK", "1") != "0"
+    policy = make_policy(work) if gate else None
+    if bare:
+        replied, sid, jobs = drive_bare(engine, work, limit)
+        rules = None
+    else:
+        replied, sid, jobs, rules = drive_heimdall(binary, engine, work, limit, policy)
     label = engine + (" (bare)" if bare else "")
     if replied < 2:
         print(f"{label}: FAIL (turn {replied + 1} got no reply within {limit}s)")
@@ -521,6 +793,11 @@ def main(argv):
     with open(work + "/created.txt", "w") as f:
         f.write("".join(p + "\n" for p in created))
     status, lines = verdict(engine, turns, prompts, bare, jobs)
+    if gate:
+        pstatus, plines = policy_gate(binary, engine, work, limit, policy, sid, rules)
+        lines += plines
+        if pstatus == FAIL:
+            status = FAIL
     print("\n".join(lines))
     return EXIT[status]
 
