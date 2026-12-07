@@ -53,7 +53,7 @@ func TestRunClaimSurvivesCrashBeforeLaunchAndCountsCutoffs(t *testing.T) {
 		if _, err := s.EndTurn(turn, attempt, conv, "x:u", TurnEnd{State: TurnDone, ItemState: InDone}); !errors.Is(err, ErrStaleAttempt) {
 			t.Fatalf("stale end: %v", err)
 		}
-		if err := s.BindTurn(turn, attempt, conv, "x:u", "omp", "zz"); !errors.Is(err, ErrStaleAttempt) {
+		if err := s.BindTurn(turn, attempt, conv, "x:u", "omp", "zz", ""); !errors.Is(err, ErrStaleAttempt) {
 			t.Fatalf("stale bind: %v", err)
 		}
 		attempt = got.Attempt
@@ -178,7 +178,7 @@ func recordChatCutoff(t *testing.T, s *Store, role core.Role, origin string, con
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.BindTurn(id, 1, in.Conv, "x:u", "claude", "aa11"); err != nil {
+	if err := s.BindTurn(id, 1, in.Conv, "x:u", "claude", "aa11", ""); err != nil {
 		t.Fatal(err)
 	}
 	if stop {
@@ -263,10 +263,10 @@ func TestJobRunClaimAndPauseStopFences(t *testing.T) {
 func TestLaunchTurnFenced(t *testing.T) {
 	s := open(t)
 	turn := recordChatCutoff(t, s, core.RoleOwner, core.OriginLive, false, true)
-	if err := s.LaunchTurn(turn, 1, conv, "x:u", "codex", "bb22"); !errors.Is(err, ErrFenced) {
+	if err := s.LaunchTurn(turn, 1, conv, "x:u", "codex", "bb22", ""); !errors.Is(err, ErrFenced) {
 		t.Fatalf("fenced launch: %v", err)
 	}
-	if err := s.BindTurn(turn, 1, conv, "x:u", "claude", "aa12"); err != nil {
+	if err := s.BindTurn(turn, 1, conv, "x:u", "claude", "aa12", ""); err != nil {
 		t.Fatalf("launched attempt's bind: %v", err)
 	}
 	if _, err := s.ContinueTurn(turn, 1, Continue{Next: "codex"}); !errors.Is(err, ErrFenced) {
@@ -396,7 +396,7 @@ func TestContinueTurnPassesAndWait(t *testing.T) {
 	if got, err = s.ContinueTurn(turn, got.Attempt, Continue{Next: "codex"}); err != nil || got.Cutoffs != 2 || !got.RetryAt.IsZero() {
 		t.Fatalf("cutoff before launch: %+v %v", got, err)
 	}
-	if err := s.LaunchTurn(turn, got.Attempt, conv, "x:u", "codex", "bb22"); err != nil {
+	if err := s.LaunchTurn(turn, got.Attempt, conv, "x:u", "codex", "bb22", ""); err != nil {
 		t.Fatal(err)
 	}
 	if got, err = s.ContinueTurn(turn, got.Attempt, Continue{Restart: true, Next: "codex"}); err != nil || got.Cutoffs != 3 || !got.RetryAt.IsZero() {
@@ -457,7 +457,7 @@ func TestLaunchTurnChecksJobAtLaunch(t *testing.T) {
 	for _, trigger := range []string{"schedule", "manual"} {
 		s := open(t)
 		turn, who, sched := startJobTurn(t, s, trigger)
-		err := s.LaunchTurn(turn, 1, sched, who, "claude", "aa11")
+		err := s.LaunchTurn(turn, 1, sched, who, "claude", "aa11", "")
 		if trigger == "manual" && err != nil || trigger != "manual" && !errors.Is(err, ErrFenced) {
 			t.Fatalf("%s run launch: %v", trigger, err)
 		}
@@ -496,7 +496,7 @@ func TestPauseThenResumeBeforeTurnStillFencesRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.LaunchTurn(turn, 1, sched, p.Key(), "claude", "aa11"); !errors.Is(err, ErrFenced) {
+	if err := s.LaunchTurn(turn, 1, sched, p.Key(), "claude", "aa11", ""); !errors.Is(err, ErrFenced) {
 		t.Fatalf("paused run launched after resume: %v", err)
 	}
 }
@@ -506,7 +506,7 @@ func TestPauseThenResumeBeforeTurnStillFencesRun(t *testing.T) {
 func TestGiveUpLosesToPauseAtSettlement(t *testing.T) {
 	s := open(t)
 	turn, who, sched := startJobTurn(t, s, "manual")
-	if err := s.LaunchTurn(turn, 1, sched, who, "claude", "aa11"); err != nil {
+	if err := s.LaunchTurn(turn, 1, sched, who, "claude", "aa11", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.AnswerCommand(0, sched, CommandEnd{Job: &JobChange{FenceJob: "jtest"}}); err != nil {

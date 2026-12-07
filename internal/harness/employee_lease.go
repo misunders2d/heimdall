@@ -152,10 +152,10 @@ func claudeLease(dir string, l Launch, sess Session, env []string, servers []emp
 			return nil, err
 		}
 	}
-	for name, target := range map[string]string{"CLAUDE.md": SharedRoot + "/AGENTS.md", "skills": SharedRoot + "/skills"} {
-		if err = linkEmployee(target, filepath.Join(dir, name), l); err != nil {
-			return nil, err
-		}
+	// No CLAUDE.md: settings sources are off, and Start always carries the
+	// shared AGENTS.md in the system prompt, once.
+	if err = linkEmployee(SharedRoot+"/skills", filepath.Join(dir, "skills"), l); err != nil {
+		return nil, err
 	}
 	// Transcripts outlive the lease: each turn's new cwd points at the
 	// session's persistent directory, so --resume finds it.

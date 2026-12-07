@@ -160,12 +160,16 @@ type Spec struct {
 
 	Harness      string
 	Prompt       string
-	Instructions string  // native session instructions
-	Context      string  // native per-input context, never user text
-	Images       []Image // pictures passed natively, besides their paths in Prompt
-	Session      Session
-	Launch       Launch
-	Caller       Caller // required: the process carries the caller's identity
+	Instructions string // native session instructions (the conversation's rules)
+	// Policy is the owner's policy file (APPEND_SYSTEM.md), separate from
+	// Instructions and injected ahead of them on every engine but AGY.
+	Policy  PolicySnapshot
+	agents  string  // employee Claude: the shared AGENTS.md (set by Start)
+	Context string  // native per-input context, never user text
+	Images  []Image // pictures passed natively, besides their paths in Prompt
+	Session Session
+	Launch  Launch
+	Caller  Caller // required: the process carries the caller's identity
 	// OneShot runs the turn in a process of its own that is never retained
 	// or reused (scheduled runs), so it never displaces a chat's warm one.
 	OneShot bool
@@ -233,6 +237,7 @@ type Result struct {
 
 // Run is one started native turn.
 type Run struct {
+	policy           PolicySnapshot // the owner's policy this process was launched with
 	contextTaken     func()
 	contextOnce      sync.Once
 	schedulerControl bool
@@ -457,6 +462,19 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 			extra = append(extra, disabled...)
 		}
 	}
+	if spec.Policy.Text != "" {
+		extra, env, err = policyLaunch(spec, extra, env)
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Employee Claude reads no CLAUDE.md (settings sources off): the shared
+	// AGENTS.md always goes in its system prompt, policy or not.
+	if spec.Harness == "claude" && spec.Caller.Role == core.RoleEmployee {
+		if spec.agents, err = employeeAgents(); err != nil {
+			return nil, err
+		}
+	}
 	if spec.SessionOpened != nil && spec.Harness != "codex" {
 		if err := spec.SessionOpened(spec.Session.ID); err != nil {
 			return nil, fmt.Errorf("%s session binding: %w", spec.Harness, err)
@@ -487,7 +505,7 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 	cmd.Dir, cmd.Env = spec.Launch.Dir, env
 	setProcAttr(cmd, spec.Launch.Cred)
 	cmd.WaitDelay = 5 * time.Second
-	r := &Run{schedulerControl: spec.SchedulerControl, scheduledJob: spec.ScheduledJob, scheduledRun: spec.ScheduledRun, contextDir: contextDir, caller: spec.Caller, harness: spec.Harness, cmd: cmd, ctx: runCtx, cancel: cancel, done: make(chan struct{}), exited: make(chan struct{}), grace: ExitGrace, term: TermGrace, log: spec.Log}
+	r := &Run{policy: spec.Policy, schedulerControl: spec.SchedulerControl, scheduledJob: spec.ScheduledJob, scheduledRun: spec.ScheduledRun, contextDir: contextDir, caller: spec.Caller, harness: spec.Harness, cmd: cmd, ctx: runCtx, cancel: cancel, done: make(chan struct{}), exited: make(chan struct{}), grace: ExitGrace, term: TermGrace, log: spec.Log}
 	r.stderr.max = 4 << 10
 	cmd.Stderr = &r.stderr
 	expected := ""
@@ -514,7 +532,7 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 	case sessionID:
 		r.bridge, err = newClaudeStreamBridge(bridgeCtx, cmd, spec.Prompt, spec.Images, spec.Session.ID)
 	case sessionThread:
-		r.bridge, err = newCodexBridge(bridgeCtx, cmd, spec.Prompt, spec.Images, spec.Session, spec.Instructions, spec.Context)
+		r.bridge, err = newCodexBridge(bridgeCtx, cmd, spec.Prompt, spec.Images, spec.Session, spec.sessionRules(), spec.Context)
 		if err == nil {
 			r.bridge.(*codexBridge).sessionOpened = spec.SessionOpened
 		}

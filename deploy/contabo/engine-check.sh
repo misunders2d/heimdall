@@ -17,6 +17,11 @@
 # The cache gate needs python3 (standard library). Native session records of
 # claude/codex outside CLAUDE_CONFIG_DIR/CODEX_HOME or ~/.claude/~/.codex:
 # CACHE_CHECK_ROOTS (colon-separated). CACHE_CHECK=0 skips the gate.
+# The gate also checks the owner's policy (APPEND_SYSTEM.md) once in each
+# engine's system prompt, a relaunch resume from cache and a policy edit:
+# set CACHE_CHECK_POLICY to the live policy file to use its text (so a prompt
+# hook still adding a copy fails); synthetic text otherwise. POLICY_CHECK=0
+# skips that part.
 # Not covered: owner_slack (Slack MCP) launches and their stderr checks.
 # Exit status: 0 when every installed engine passed, 1 otherwise.
 set -uo pipefail

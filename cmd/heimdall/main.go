@@ -164,6 +164,11 @@ func run(args []string) error {
 		return errors.New("no interface configured: add telegram or slack")
 	}
 	logger := log.New(os.Stderr, "heimdall: ", log.LstdFlags)
+	// The policy file fails closed before the store opens (or migrates).
+	policy, err := loadPolicy(cfg, logger)
+	if err != nil {
+		return err
+	}
 	st, err := openStore(cfg)
 	if err != nil {
 		return err
@@ -241,7 +246,7 @@ func run(args []string) error {
 	} else if n > 0 {
 		logger.Printf("employee lease sweep: removed=%d stale", n)
 	}
-	r := router.New(router.Options{Work: work, EmployeeHarnesses: cfg.EmployeeHarnesses, Harness: cfg.Harness, OwnerSlack: cfg.OwnerSlack, SlackTeam: slackTeam(cfg), SlackWatchCommand: watchCommand, Access: cfg.Access(), Order: cfg.HarnessOrder, MaxParallel: cfg.MaxParallel, Accounts: harness.Accounts{RunAs: cfg.RunAs, Log: logger}, Log: logger, OutboxDir: filepath.Join(cfg.DataDir, "outbox"), GuardLog: guardLog(cfg), GuardLogMax: cfg.GuardLogMax(), Jobs: jobs}, st, interfaces...)
+	r := router.New(router.Options{Policy: policy, Work: work, EmployeeHarnesses: cfg.EmployeeHarnesses, Harness: cfg.Harness, OwnerSlack: cfg.OwnerSlack, SlackTeam: slackTeam(cfg), SlackWatchCommand: watchCommand, Access: cfg.Access(), Order: cfg.HarnessOrder, MaxParallel: cfg.MaxParallel, Accounts: harness.Accounts{RunAs: cfg.RunAs, Log: logger}, Log: logger, OutboxDir: filepath.Join(cfg.DataDir, "outbox"), GuardLog: guardLog(cfg), GuardLogMax: cfg.GuardLogMax(), Jobs: jobs}, st, interfaces...)
 	if cfg.Scheduler.On() && cfg.Scheduler.Control != nil {
 		listener, err := func() (*net.UnixListener, error) {
 			u, err := user.Lookup(cfg.RunAs[core.RoleOwner].User)
@@ -360,6 +365,12 @@ func runLocal(args []string) error {
 	if err != nil {
 		return err
 	}
+	logger := log.New(os.Stderr, "heimdall: ", log.LstdFlags)
+	// The policy file fails closed before the store opens (or migrates).
+	policy, err := loadPolicy(cfg, logger)
+	if err != nil {
+		return err
+	}
 	st, err := openStore(cfg)
 	if err != nil {
 		return err
@@ -368,8 +379,7 @@ func runLocal(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	l := local.New(os.Stdin, os.Stdout, *as, *chat)
-	logger := log.New(os.Stderr, "heimdall: ", log.LstdFlags)
-	r := router.New(router.Options{EmployeeHarnesses: cfg.EmployeeHarnesses, Harness: cfg.Harness, OwnerSlack: cfg.OwnerSlack, SlackTeam: slackTeam(cfg), Access: cfg.Access(), Order: cfg.HarnessOrder, MaxParallel: cfg.MaxParallel, Accounts: harness.Accounts{RunAs: cfg.RunAs, Log: logger}, Log: logger, GuardLog: guardLog(cfg), GuardLogMax: cfg.GuardLogMax(), Jobs: newJobs(cfg, st, logger, []router.Interface{l})}, st, l)
+	r := router.New(router.Options{Policy: policy, EmployeeHarnesses: cfg.EmployeeHarnesses, Harness: cfg.Harness, OwnerSlack: cfg.OwnerSlack, SlackTeam: slackTeam(cfg), Access: cfg.Access(), Order: cfg.HarnessOrder, MaxParallel: cfg.MaxParallel, Accounts: harness.Accounts{RunAs: cfg.RunAs, Log: logger}, Log: logger, GuardLog: guardLog(cfg), GuardLogMax: cfg.GuardLogMax(), Jobs: newJobs(cfg, st, logger, []router.Interface{l})}, st, l)
 	go func() {
 		select {
 		case <-l.EOF():
@@ -524,6 +534,16 @@ func slackTeam(cfg *config.Config) string {
 		return cfg.Slack.TeamID
 	}
 	return ""
+}
+
+// loadPolicy opens the owner's policy file, if configured; an unreadable or
+// invalid one stops startup (fail closed). Later read failures keep the last
+// good copy and are logged.
+func loadPolicy(cfg *config.Config, logger *log.Logger) (*harness.Policy, error) {
+	if cfg.PolicyFile == "" {
+		return nil, nil
+	}
+	return harness.NewPolicy(cfg.PolicyFile, func(s string) { logger.Print(s) })
 }
 
 func checkConfig(args []string) error {

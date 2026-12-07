@@ -250,7 +250,7 @@ func (w *worker) next(spec Spec, deadline time.Time, born time.Time) (*Run, erro
 		return nil, err
 	}
 	cmd := &exec.Cmd{Env: []string{"HD_CONTEXT_DIR=" + w.root.contextDir}, Dir: spec.Launch.Dir, Stdin: &warmInput{WriteCloser: input.WriteCloser, thread: spec.Session.ID, gate: gate, start: spec.StartContext}}
-	r := &Run{contextTaken: consumed, schedulerControl: spec.SchedulerControl, scheduledJob: spec.ScheduledJob, scheduledRun: spec.ScheduledRun, contextDir: w.root.contextDir, worker: w, caller: spec.Caller, harness: spec.Harness, cmd: w.cmd, ctx: old.ctx, cancel: old.cancel, bridgeCancel: cancel, done: make(chan struct{}), exited: w.exited, term: old.term, log: spec.Log, continuation: spec.Continuation, progress: spec.Progress}
+	r := &Run{policy: spec.Policy, contextTaken: consumed, schedulerControl: spec.SchedulerControl, scheduledJob: spec.ScheduledJob, scheduledRun: spec.ScheduledRun, contextDir: w.root.contextDir, worker: w, caller: spec.Caller, harness: spec.Harness, cmd: w.cmd, ctx: old.ctx, cancel: old.cancel, bridgeCancel: cancel, done: make(chan struct{}), exited: w.exited, term: old.term, log: spec.Log, continuation: spec.Continuation, progress: spec.Progress}
 	var err error
 	switch spec.Harness {
 	case "pi", "omp":
@@ -258,7 +258,7 @@ func (w *worker) next(spec Spec, deadline time.Time, born time.Time) (*Run, erro
 	case "claude":
 		r.bridge, err = newClaudeStreamBridge(ctx, cmd, spec.Prompt, spec.Images, spec.Session.ID)
 	case "codex":
-		r.bridge, err = newCodexBridge(ctx, cmd, spec.Prompt, spec.Images, spec.Session, spec.Instructions, nativeContext)
+		r.bridge, err = newCodexBridge(ctx, cmd, spec.Prompt, spec.Images, spec.Session, spec.sessionRules(), nativeContext)
 	}
 	if err != nil {
 		cancel()
@@ -328,6 +328,7 @@ func launchFingerprint(s Spec) [32]byte {
 	b, _ := json.Marshal(struct {
 		Harness        string
 		Instructions   string
+		PolicyHash     string
 		ContextEnabled bool
 		Launch         Launch
 		Caller         Caller
@@ -336,7 +337,7 @@ func launchFingerprint(s Spec) [32]byte {
 		Telemetry      bool
 		RecordTools    bool
 		NativeSettings string
-	}{s.Harness, s.Instructions, s.Context != "" || s.Instructions != "" || s.WarmContext != nil, s.Launch, s.Caller, s.OwnerSlack, "", s.Progress != nil, s.RecordClaudeTools, nativeSettings(s)})
+	}{s.Harness, s.Instructions, s.Policy.Hash, s.Context != "" || s.Instructions != "" || s.Policy.Text != "" || s.WarmContext != nil, s.Launch, s.Caller, s.OwnerSlack, "", s.Progress != nil, s.RecordClaudeTools, nativeSettings(s)})
 	return sha256.Sum256(b)
 }
 func (p *Pool) Start(ctx context.Context, s Spec) (*Run, error) {
@@ -402,10 +403,10 @@ func (p *Pool) Start(ctx context.Context, s Spec) (*Run, error) {
 			p.watch(e.run, key, e.fingerprint, e.born, epoch, 0)
 			return nil, s.StartContext.Err()
 		}
-		// Only the intentional clean restricted OMP cwd rotation may retain
-		// its native session. Actual worker loss and all other mismatches
+		// Only the intentional clean restricted OMP cwd rotation and a clean
+		// policy-only change may retain its native session. Actual worker loss and all other mismatches
 		// remain fresh, independent of consumed background bookkeeping.
-		if !p.cleanEmployeeOMPRotation(e, s, epoch) {
+		if !p.cleanEmployeeOMPRotation(e, s, epoch) && !p.cleanPolicyRotation(e, s, epoch) {
 			freshAfterWorkerLoss(&s)
 		}
 		e.run.Stop("launch changed or expired")
@@ -743,6 +744,31 @@ func (p *Pool) cleanEmployeeOMPRotation(e *warmEntry, s Spec, epoch uint64) bool
 	if launchFingerprint(normalized) != e.fingerprint {
 		return false
 	}
+	return p.claimCleanRotation(e, s, epoch)
+}
+
+// cleanPolicyRotation keeps the caller's clean native session when only the
+// owner's policy changed since the worker launched: the worker (whose
+// launch carries the old policy) is replaced and the session resumed cold
+// with the new one. Claude reads an updated --append-system-prompt on
+// --resume (Plan A, proven on 2.1.337); Pi and OMP build their system prompt
+// at launch. A Codex thread never gets here with another policy: the router
+// starts it fresh, since thread/resume keeps its first instructions.
+func (p *Pool) cleanPolicyRotation(e *warmEntry, s Spec, epoch uint64) bool {
+	if s.LiveWorkerOnly != e.run || !s.Session.Resume || e.run.policy == s.Policy {
+		return false
+	}
+	normalized := s
+	normalized.Policy = e.run.policy
+	if launchFingerprint(normalized) != e.fingerprint {
+		return false
+	}
+	return p.claimCleanRotation(e, s, epoch)
+}
+
+// claimCleanRotation fences an intentional replacement of an idle, clean
+// worker whose session the next launch resumes.
+func (p *Pool) claimCleanRotation(e *warmEntry, s Spec, epoch uint64) bool {
 	w := e.run.worker
 	w.mu.Lock()
 	defer w.mu.Unlock()

@@ -42,7 +42,23 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	fakeharness.Main()
-	os.Exit(m.Run())
+	os.Exit(withSharedAgents(m))
+}
+
+// withSharedAgents runs the tests with a test shared AGENTS.md (employee
+// Claude always carries it; fake engines have no /opt/assistant).
+func withSharedAgents(m *testing.M) int {
+	dir, err := os.MkdirTemp("", "heimdall-agents-")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+	p := filepath.Join(dir, "AGENTS.md")
+	if err := os.WriteFile(p, []byte("Shared AGENTS.md (test).\n"), 0600); err != nil {
+		panic(err)
+	}
+	defer harness.SetSharedAgentsPath(p)()
+	return m.Run()
 }
 
 // fakeIface is a chat platform driven by the test.
@@ -2251,7 +2267,7 @@ func TestSessionPointerScopesAndUncleanPrevious(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.st.BindTurn(bound, 1, k, owner, "pi", id); err != nil {
+	if err := e.st.BindTurn(bound, 1, k, owner, "pi", id, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.sessionPointer(tr, "pi", harness.Session{}, l, false); !strings.Contains(got, dir) {
@@ -2273,7 +2289,7 @@ func TestSessionPointerScopesAndUncleanPrevious(t *testing.T) {
 	if err := os.WriteFile(newPath, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.st.BindTurn(bound, 1, k, owner, "codex", newID); err != nil {
+	if err := e.st.BindTurn(bound, 1, k, owner, "codex", newID, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.sessionPointer(tr, "pi", harness.Session{}, l, false); !strings.Contains(got, newPath) || strings.Contains(got, dir) {

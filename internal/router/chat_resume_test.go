@@ -76,7 +76,7 @@ func testOwnerChatRecovery(t *testing.T, tool, atCap, record bool) {
 		t.Fatal(err)
 	}
 	const id = "fa112233"
-	if err := st.BindTurn(turn, 1, conv, owner, "omp", id); err != nil {
+	if err := st.BindTurn(turn, 1, conv, owner, "omp", id, ""); err != nil {
 		t.Fatal(err)
 	}
 	in.MsgID, in.Text = "steer", "Use the corrected source."
@@ -206,7 +206,7 @@ func TestOwnerChatRecoveryResumedSendsOutboxFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	const id = "fa112244"
-	if err := st.BindTurn(turn, 1, conv, owner, "omp", id); err != nil {
+	if err := st.BindTurn(turn, 1, conv, owner, "omp", id, ""); err != nil {
 		t.Fatal(err)
 	}
 	// The cut steer is the resumed input's only request text: the fake acts

@@ -324,5 +324,229 @@ class Shape(unittest.TestCase):
         self.assertEqual(status, cc.FAIL)
 
 
+
+# Owner policy gate. Record shapes follow real local records: Pi's system
+# message with sections (addendum = --append-system-prompt), Claude's
+# api-request-shape entries with system text blocks (written by headless
+# -p sessions too), Codex response_item messages with a developer role.
+POLICY = "HEIMDALL-POLICY-START-x\nbe the owner's one assistant\nHEIMDALL-POLICY-END-x"
+RULES = "Heimdall jobs: synthetic."
+
+
+def pi_policy_events(addendum, user_extra=""):
+    return [
+        {"type": "message", "message": {"role": "system", "content": "S", "sections": {"preamble": "P", "addendum": addendum, "project_context": "AGENTS"}}},
+        {"type": "message", "message": {"role": "user", "content": T1 + user_extra}},
+        {"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi"}], "usage": GOOD1}},
+    ]
+
+
+def claude_policy_events(system_texts, hook=None):
+    ev = [{"type": "api-request-shape", "sessionId": "s", "shape": {"system": [{"type": "text", "text": t} for t in system_texts], "tools": []}}]
+    if hook:
+        ev.append({"type": "attachment", "attachment": {"type": "hook_additional_context", "content": [hook]}})
+    ev.append({"type": "user", "message": {"role": "user", "content": T1}})
+    return ev
+
+
+def codex_policy_events(developer, user_extra=""):
+    return [
+        {"type": "session_meta", "payload": {"base_instructions": {"text": "base"}}},
+        {"type": "response_item", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": developer}]}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": T1 + user_extra}]}},
+    ]
+
+
+class Policy(unittest.TestCase):
+    def check(self, engine, events, rules=None):
+        fails, _ = cc.policy_lines(engine, "t", cc.policy_counts(engine, events, POLICY, rules), len(rules) if rules is not None else None)
+        return fails
+
+    def test_pi_addendum_once_passes(self):
+        self.assertEqual(self.check("pi", pi_policy_events(POLICY + "\n\n" + RULES), [POLICY + "\n\n" + RULES]), [])
+
+    def test_pi_twice_fails(self):
+        self.assertTrue(self.check("pi", pi_policy_events(POLICY + "\n\n" + POLICY + "\n\n" + RULES)))
+
+    def test_pi_missing_fails(self):
+        self.assertTrue(self.check("pi", pi_policy_events(RULES)))
+
+    def test_pi_two_flags_fail(self):
+        self.assertTrue(self.check("pi", pi_policy_events(POLICY + "\n\n" + RULES), [POLICY, RULES]))
+
+    def test_pi_newest_addendum_counts(self):
+        ev = pi_policy_events("old policy\n\n" + RULES)
+        ev.append({"type": "message", "message": {"role": "system", "sections": {"addendum": POLICY + "\n\n" + RULES}}})
+        ev.append({"type": "message", "message": {"role": "system", "sections": {"cwd": "/x"}}})
+        self.assertEqual(self.check("pi", ev), [])
+
+    def test_prompt_copy_fails(self):
+        self.assertTrue(self.check("pi", pi_policy_events(POLICY, user_extra="\n" + POLICY)))
+
+    def test_claude_system_once_passes(self):
+        self.assertEqual(self.check("claude", claude_policy_events(["You are Claude Code.", "base", POLICY + "\n\n" + RULES])), [])
+
+    def test_claude_hook_copy_fails(self):
+        fails = self.check("claude", claude_policy_events(["base", POLICY + "\n\n" + RULES], hook="Pi APPEND_SYSTEM.md, always-on user policy:\n" + POLICY))
+        self.assertTrue(any("outside" in f for f in fails), fails)
+
+    def test_claude_no_shape_fails(self):
+        self.assertTrue(self.check("claude", claude_policy_events([])[1:]))
+
+    def test_codex_developer_once_passes(self):
+        self.assertEqual(self.check("codex", codex_policy_events(POLICY + "\n\n" + RULES)), [])
+
+    def test_codex_duplicate_fails(self):
+        ev = codex_policy_events(POLICY + "\n\n" + RULES)
+        ev.append({"type": "response_item", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": POLICY}]}})
+        self.assertTrue(self.check("codex", ev))
+
+    def test_codex_user_copy_fails(self):
+        self.assertTrue(self.check("codex", codex_policy_events(POLICY, user_extra=POLICY)))
+
+    def test_omp_cmdline(self):
+        self.assertEqual(self.check("omp", [], [POLICY + "\n\n" + RULES]), [])
+        self.assertTrue(self.check("omp", [], []))
+        self.assertTrue(self.check("omp", [], [POLICY, POLICY]))
+
+    def test_relaunch_cache(self):
+        turns = [cc.turn(), cc.turn(), cc.turn()]
+        turns[1]["requests"] = [(100, 5000, 50), (80, 6000, 100)]
+        turns[2]["requests"] = [(60, 6100, 30)]
+        self.assertEqual(cc.relaunch_check("claude", turns)[0], [])
+        turns[2]["requests"] = [(5000, 1000, 0)]
+        self.assertTrue(cc.relaunch_check("claude", turns)[0])
+        self.assertTrue(cc.relaunch_check("claude", turns[:2])[0])
+
+    def test_edit_policy_keeps_markers_and_adds_one_line(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "policy.md")
+            with open(path, "w") as f:
+                f.write(POLICY + "\n")
+            before = os.path.getmtime(path)
+            cc.edit_policy(path)
+            text = cc.canonical(path)
+            lines = text.splitlines()
+            self.assertEqual(lines[0], POLICY.splitlines()[0])
+            self.assertEqual(lines[-1], POLICY.splitlines()[-1])
+            self.assertTrue(lines[-2].startswith("HEIMDALL-POLICY-UPDATE-"))
+            self.assertGreater(os.path.getmtime(path), before)
+
+    def test_policy_record_employee_claude_agents_first(self):
+        import json
+        import tempfile
+        agents = "AGENTS-TOP\nshared\nAGENTS-BOTTOM"
+        with tempfile.TemporaryDirectory() as d:
+            files = {}
+            for name, body in (("policy.md", POLICY), ("AGENTS.md", agents)):
+                files[name] = os.path.join(d, name)
+                with open(files[name], "w") as f:
+                    f.write(body + "\n")
+            for system, want in (([agents + "\n\n" + POLICY + "\n\n" + RULES], cc.PASS), ([POLICY + "\n\n" + agents], cc.FAIL), ([POLICY], cc.FAIL), ([agents + agents + POLICY], cc.FAIL)):
+                rec = os.path.join(d, "rec.jsonl")
+                with open(rec, "w") as f:
+                    for e in claude_policy_events(system):
+                        f.write(json.dumps(e) + "\n")
+                status, lines = cc.policy_record("claude", rec, files["policy.md"], files["AGENTS.md"])
+                self.assertEqual(status, want, lines)
+
+    def test_claude_every_shape_counts(self):
+        ev = claude_policy_events(["base", POLICY + "\n\n" + RULES])
+        ev.insert(1, {"type": "api-request-shape", "shape": {"system": [{"type": "text", "text": "base"}]}})
+        self.assertTrue(self.check("claude", ev))
+        ev = claude_policy_events(["base", POLICY + "\n\n" + RULES])
+        ev.insert(1, {"type": "api-request-shape", "shape": {"system": [{"type": "text", "text": POLICY + POLICY}]}})
+        self.assertTrue(self.check("claude", ev))
+        ev = claude_policy_events(["base", POLICY + "\n\n" + RULES])
+        ev.insert(1, dict(ev[0]))
+        self.assertEqual(self.check("claude", ev), [])
+
+    def gate(self, engine, events, text=POLICY, since=0, stale=(), rules=None):
+        fails, _ = cc.policy_check(engine, "t", events, text, rules, since, stale)
+        return fails
+
+    def test_marker_only_hook_copy_fails_with_synthetic_policy(self):
+        hook = cc.HOOK_MARKER + ", always-on user policy:\nthe live owner policy, not the synthetic one"
+        self.assertEqual(self.gate("claude", claude_policy_events(["base", POLICY + "\n\n" + RULES])), [])
+        fails = self.gate("claude", claude_policy_events(["base", POLICY + "\n\n" + RULES], hook=hook))
+        self.assertTrue(any("prompt-hook" in f for f in fails), fails)
+        fails = self.gate("codex", codex_policy_events(POLICY + "\n\n" + RULES, user_extra=hook))
+        self.assertTrue(any("prompt-hook" in f for f in fails), fails)
+        ev = codex_policy_events(POLICY + "\n\n" + RULES)
+        ev.append({"type": "response_item", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": hook}]}})
+        self.assertTrue(any("prompt-hook" in f for f in self.gate("codex", ev)))
+        fails = self.gate("pi", pi_policy_events(POLICY + "\n\n" + RULES, user_extra=hook))
+        self.assertTrue(any("prompt-hook" in f for f in fails), fails)
+
+    def test_after_edit_stale_text_fails(self):
+        new = POLICY.replace("\nHEIMDALL-POLICY-END-x", "\nHEIMDALL-POLICY-UPDATE-1\nHEIMDALL-POLICY-END-x")
+        # Claude, same session: turn 4's shapes alone, after the earlier ones.
+        ev = claude_policy_events(["base", POLICY + "\n\n" + RULES])
+        since = len(ev)
+        ev += claude_policy_events(["base", new + "\n\n" + RULES])
+        self.assertEqual(self.gate("claude", ev, new, since, (POLICY,)), [])
+        self.assertTrue(self.gate("claude", ev, new, 0, (POLICY,)))
+        stale = ev[:since] + claude_policy_events(["base", new + "\n\n" + RULES], hook="hook:\n" + POLICY)
+        self.assertTrue(any("earlier policy" in f for f in self.gate("claude", stale, new, since, (POLICY,))))
+        resumed = ev[:since] + claude_policy_events(["base", POLICY + "\n\n" + RULES])
+        self.assertTrue(self.gate("claude", resumed, new, since, (POLICY,)))
+        # Codex: a resumed thread keeps the old developer text.
+        self.assertTrue(self.gate("codex", codex_policy_events(POLICY + "\n\n" + RULES), new, stale=(POLICY,)))
+        self.assertEqual(self.gate("codex", codex_policy_events(new + "\n\n" + RULES), new, stale=(POLICY,)), [])
+
+    def test_one_line_policy_edit_is_not_stale(self):
+        old, new = "one line policy", "HEIMDALL-POLICY-UPDATE-1\none line policy"
+        self.assertEqual(self.gate("codex", codex_policy_events(new + "\n\n" + RULES), new, stale=(old,)), [])
+
+    def test_claude_later_shape_with_stale_policy_fails(self):
+        new = POLICY.replace("\nHEIMDALL-POLICY-END-x", "\nHEIMDALL-POLICY-UPDATE-1\nHEIMDALL-POLICY-END-x")
+        ev = claude_policy_events(["base", new + "\n\n" + RULES])
+        # Second api-request-shape in the same turn carries both new and stale POLICY.
+        ev.append({"type": "api-request-shape", "shape": {"system": [{"type": "text", "text": new + "\n" + POLICY + "\n\n" + RULES}]}})
+        fails = self.gate("claude", ev, new, 0, (POLICY,))
+        self.assertTrue(any("earlier policy" in f for f in fails), fails)
+
+    def test_pi_live_flag_without_policy_fails_even_if_old_addendum_had_it(self):
+        ev = pi_policy_events(POLICY + "\n\n" + RULES)
+        fails = self.check("pi", ev, [RULES])
+        self.assertTrue(fails)
+
+    def test_hook_marker_detected_even_when_mentioned_in_canonical_policy(self):
+        pol = POLICY + "\nNote: " + cc.HOOK_MARKER + " is legacy."
+        hook = cc.HOOK_MARKER + " — always-on policy for this turn:\nbody"
+        # Clean run mentioning HOOK_MARKER inside canonical policy still passes.
+        self.assertEqual(self.gate("claude", claude_policy_events(["base", pol + "\n\n" + RULES]), pol), [])
+        self.assertEqual(self.gate("codex", codex_policy_events(pol + "\n\n" + RULES), pol), [])
+        # Hook attachment outside policy channel must still fail.
+        fails = self.gate("claude", claude_policy_events(["base", pol + "\n\n" + RULES], hook=hook), pol)
+        self.assertTrue(any("prompt-hook" in f for f in fails), fails)
+        ev = codex_policy_events(pol + "\n\n" + RULES)
+        ev.append({"type": "response_item", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": hook}]}})
+        fails = self.gate("codex", ev, pol)
+        self.assertTrue(any("prompt-hook" in f for f in fails), fails)
+
+    def test_claude_cached_relaunch_resolves_shape_by_hash(self):
+        ev = [
+            {"type": "api-request-shape", "shapeHash": "h1", "shape": {"system": [{"type": "text", "text": POLICY + "\n\n" + RULES}]}},
+            {"type": "api-request", "shapeHash": "h1"},
+        ]
+        since = len(ev)
+        # Turn 3 reuses shapeHash h1 without emitting a duplicate api-request-shape.
+        ev.append({"type": "api-request", "shapeHash": "h1"})
+        self.assertEqual(self.gate("claude", ev, POLICY, since), [])
+        # Unknown/missing shape still fails.
+        self.assertTrue(self.gate("claude", [{"type": "api-request", "shapeHash": "missing"}], POLICY, 0))
+
+    def test_pi_relaunch_checks_turn1_whole_prompt_prefix(self):
+        turns = [cc.turn(), cc.turn(), cc.turn()]
+        turns[0]["requests"] = [(43680, 0, 0)]
+        turns[1]["requests"] = [(220, 43520, 0), (5707, 43520, 0)]
+        turns[2]["requests"] = [(5700, 43520, 0)]
+        self.assertEqual(cc.relaunch_check("pi", turns)[0], [])
+        turns[2]["requests"] = [(40000, 1000, 0)]
+        self.assertTrue(cc.relaunch_check("pi", turns)[0])
+
+
 if __name__ == "__main__":
     unittest.main()
