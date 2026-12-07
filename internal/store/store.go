@@ -1157,40 +1157,81 @@ func retireSecretaryJobs(tx *sql.Tx) error {
 const untaggedRunWindow = 2000 // ms
 
 // retireUntaggedJobRows cancels rows an older version queued for a legacy
-// job before rows carried their job: queued, with neither a turn nor a
-// job tag, addressed to the job's target and enqueued as one of its runs
-// ended. Other rows of that conversation stay queued.
+// job before rows carried their job: queued, without reply_to, with neither a
+// turn nor a job tag, addressed to the job's target and enqueued as one of its
+// runs ended. If multiple turnless rows match in the window, job-specific
+// text evidence is required before cancelling. Other rows stay queued.
 func retireUntaggedJobRows(tx *sql.Tx, legacy, why string) error {
-	rows, err := tx.Query(`SELECT id,def,created_iface,created_chat,created_thread FROM jobs WHERE id IN (` + legacy + `)`)
+	rows, err := tx.Query(`SELECT id,kind,def,created_iface,created_chat,created_thread FROM jobs WHERE id IN (` + legacy + `)`)
 	if err != nil {
 		return err
 	}
 	type target struct {
-		job string
-		k   core.ConvKey
+		job  string
+		kind string
+		text string
+		k    core.ConvKey
 	}
 	var targets []target
 	for rows.Next() {
-		var id, def string
+		var id, kind, def string
 		var created core.ConvKey
-		if err := rows.Scan(&id, &def, &created.Interface, &created.Chat, &created.Thread); err != nil {
+		if err := rows.Scan(&id, &kind, &def, &created.Interface, &created.Chat, &created.Thread); err != nil {
 			rows.Close()
 			return err
 		}
-		if k, ok := legacyJobTarget(def, created); ok {
-			targets = append(targets, target{id, k})
+		if k, defKind, text, ok := legacyJobTarget(def, created); ok {
+			if defKind != "" {
+				kind = defKind
+			}
+			targets = append(targets, target{id, kind, text, k})
 		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	type cand struct {
+		id   int64
+		text string
+	}
 	for _, t := range targets {
-		if _, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE state IN (?,?,?) AND iface=? AND chat=? AND thread=?
+		cRows, err := tx.Query(`SELECT id,text FROM outbound WHERE state IN (?,?,?) AND iface=? AND chat=? AND thread=? AND reply_to=''
  AND json_extract(nullif(extra,''),'$.turn_id') IS NULL AND json_extract(nullif(extra,''),'$.job_id') IS NULL
  AND EXISTS (SELECT 1 FROM job_runs r WHERE r.job_id=? AND r.ended_at>0 AND outbound.created_at BETWEEN r.ended_at AND r.ended_at+?)`,
-			OutFailed, why, OutPending, OutHeld, OutSending, t.k.Interface, t.k.Chat, t.k.Thread, t.job, untaggedRunWindow); err != nil {
+			OutPending, OutHeld, OutSending, t.k.Interface, t.k.Chat, t.k.Thread, t.job, untaggedRunWindow)
+		if err != nil {
 			return err
+		}
+		var cands []cand
+		for cRows.Next() {
+			var c cand
+			if err := cRows.Scan(&c.id, &c.text); err != nil {
+				cRows.Close()
+				return err
+			}
+			cands = append(cands, c)
+		}
+		cRows.Close()
+		if err := cRows.Err(); err != nil {
+			return err
+		}
+		var cancel []int64
+		switch {
+		case len(cands) == 1:
+			cancel = []int64{cands[0].id}
+		case len(cands) > 1 && t.kind == "notify" && t.text != "":
+			for _, c := range cands {
+				if c.text == t.text {
+					cancel = append(cancel, c.id)
+				}
+			}
+		}
+		for _, id := range cancel {
+			if _, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE id=? AND state IN (?,?,?)`,
+				OutFailed, why, id, OutPending, OutHeld, OutSending); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1200,25 +1241,27 @@ func retireUntaggedJobRows(tx *sql.Tx, legacy, why string) error {
 // scheduler resolves its "to": here (or agentnet:, delivered by the agent
 // from there) is where it was created, tg:<chat>[/<topic>] and
 // slack:<channel>[/<thread>] name a conversation.
-func legacyJobTarget(def string, created core.ConvKey) (core.ConvKey, bool) {
+func legacyJobTarget(def string, created core.ConvKey) (core.ConvKey, string, string, bool) {
 	var d struct {
-		To string `json:"to"`
+		Kind string `json:"kind"`
+		To   string `json:"to"`
+		Text string `json:"text"`
 	}
 	if err := json.Unmarshal([]byte(def), &d); err != nil {
-		return core.ConvKey{}, false
+		return core.ConvKey{}, "", "", false
 	}
-	kind, rest, _ := strings.Cut(d.To, ":")
+	proto, rest, _ := strings.Cut(d.To, ":")
 	switch {
-	case d.To == "" || d.To == "here" || kind == "agentnet":
-		return created, true
-	case kind == "tg":
+	case d.To == "" || d.To == "here" || proto == "agentnet":
+		return created, d.Kind, d.Text, true
+	case proto == "tg":
 		chat, topic, _ := strings.Cut(rest, "/")
-		return core.ConvKey{Interface: core.PlatformTelegram, Chat: chat, Thread: topic}, chat != ""
-	case kind == "slack":
+		return core.ConvKey{Interface: core.PlatformTelegram, Chat: chat, Thread: topic}, d.Kind, d.Text, chat != ""
+	case proto == "slack":
 		ch, thread, _ := strings.Cut(rest, "/")
-		return core.ConvKey{Interface: core.PlatformSlack, Chat: ch, Thread: thread}, ch != ""
+		return core.ConvKey{Interface: core.PlatformSlack, Chat: ch, Thread: thread}, d.Kind, d.Text, ch != ""
 	}
-	return core.ConvKey{}, false
+	return core.ConvKey{}, "", "", false
 }
 
 func runningTurns(tx *sql.Tx, only int64) ([]Interrupted, error) {

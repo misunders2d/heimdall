@@ -221,6 +221,13 @@ class Threshold(unittest.TestCase):
         status, lines = self.verdict("pi", {"input": 300, "cacheRead": 0, "cacheWrite": 0}, {"input": 200, "cacheRead": 200, "cacheWrite": 0})
         self.assertEqual(status, cc.FAIL, lines)
 
+    def test_cold_small_prompt_floor_rounds_up(self):
+        # Codex Round 4: 255 / 301 is 84.72% (< 85%), so floor must round up to 256.
+        status, lines = self.verdict("pi", {"input": 301, "cacheRead": 0, "cacheWrite": 0}, {"input": 100, "cacheRead": 255, "cacheWrite": 0})
+        self.assertEqual(status, cc.FAIL, lines)
+        status, lines = self.verdict("pi", {"input": 301, "cacheRead": 0, "cacheWrite": 0}, {"input": 100, "cacheRead": 256, "cacheWrite": 0})
+        self.assertEqual(status, cc.PASS, lines)
+
     def test_warm_turn2_must_read_more_than_turn1(self):
         # Turn 1 read its whole prompt from the cache: turn 2 reading the
         # same amount reused nothing of the conversation.

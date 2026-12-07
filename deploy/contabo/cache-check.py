@@ -240,7 +240,7 @@ def verdict(engine, turns, prompts, bare, jobs=None):
             # be only the vendor's own prefix. Pass needs nearly all of it.
             # A small prompt makes the tight bar fall under the 85% floor
             # (or below zero): the floor and a nonzero read always hold.
-            floor = int(0.85 * whole)
+            floor = (85 * whole + 99) // 100
             need = max(floor, whole - max(512, int(0.02 * whole)))
             lines.append(f"{name}: turn 2 read {read2} cached tokens; needs {need} (cold turn 1: whole prompt {whole})")
             if read2 <= 0 or read2 < floor:

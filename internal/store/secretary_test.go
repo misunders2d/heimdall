@@ -279,6 +279,62 @@ func TestLegacySecretaryJobOutboundSettledAtStartup(t *testing.T) {
 	}
 }
 
+func TestLegacySecretaryUntaggedProtectsRepliesAndAmbiguousRows(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "h.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	owner := core.Principal{Platform: core.PlatformTelegram, ID: "42"}
+	principal, _ := json.Marshal(owner)
+	insertJob := func(id, kind, def string) {
+		if _, err := s.db.Exec(`INSERT INTO jobs(id,name,kind,creator,principal,created_iface,created_chat,created_thread,created_private,def,state,created_at,updated_at) VALUES(?,?,?,?,?,'telegram','42','biz73',1,?,?,1,1)`, id, id, kind, owner.Key(), string(principal), def, JobActive); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec(`INSERT INTO job_runs(job_id,version,slot,due_at,trigger,state,ended_at) VALUES(?,1,'old',4000,'schedule',?,5000)`, id, RunOK); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Case 1: notify job with multiple candidate rows in the 2s window + a !status reply (reply_to != '').
+	insertJob("jbizn2", "notify", `{"kind":"notify","to":"slack:C1","text":"scheduled ping"}`)
+	// Case 2: watch job with ambiguous multiple turnless rows in the 2s window (another chat).
+	insertJob("jbizw2", "watch", `{"kind":"watch","to":"slack:C2","prompt":"check"}`)
+	// Case 3: watch job with single matching untagged row (another chat).
+	insertJob("jbizw1", "watch", `{"kind":"watch","to":"slack:C3","prompt":"check"}`)
+
+	for _, r := range []struct {
+		chat, replyTo, text string
+	}{
+		{"C1", "msg1", "status ok"},
+		{"C1", "", "scheduled ping"},
+		{"C1", "", "unrelated turnless"},
+		{"C2", "", "watch alert a"},
+		{"C2", "", "watch alert b"},
+		{"C3", "", "single watch alert"},
+	} {
+		if _, err := s.db.Exec(`INSERT INTO outbound(iface,chat,thread,reply_to,text,extra,state,created_at) VALUES('slack',?,'',?,?,'',?,5002)`, r.chat, r.replyTo, r.text, OutPending); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := s.RecoverRuns(func(Interrupted) core.Outbound { return core.Outbound{} }, func(InboundRow) core.Outbound { return core.Outbound{} }); err != nil {
+		t.Fatal(err)
+	}
+	for text, want := range map[string]string{
+		"status ok":          OutPending,
+		"scheduled ping":     OutFailed,
+		"unrelated turnless": OutPending,
+		"watch alert a":      OutPending,
+		"watch alert b":      OutPending,
+		"single watch alert": OutFailed,
+	} {
+		var state string
+		if err := s.db.QueryRow(`SELECT state FROM outbound WHERE text=?`, text).Scan(&state); err != nil || state != want {
+			t.Fatalf("%q: %q %v, want %s", text, state, err, want)
+		}
+	}
+}
+
 // Finding R3-2: an older version stored some Secretary rows with the
 // biz<chat> in the chat column. They never count as the owner's private
 // chat, control binding, control origin or ingress.
