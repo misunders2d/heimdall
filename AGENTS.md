@@ -350,15 +350,18 @@ the `heimdall-live` unit.
   `!work list` for details. The note is turn context, capped at 400
   characters.
 - **Prompt, Instructions, Context** (owner, 2026-12-06: "cache miss is
-  unacceptable"). The native prompt is the person's own text. Static rules
-  (interface, files, reactions, jobs/tasks, Slack watches) are session
-  Instructions, byte-identical every turn of a conversation and caller
-  (`--append-system-prompt` for Pi/OMP/Claude, `developerInstructions` for
-  Codex), at most 2.5 KiB. Per-turn facts (frame, files, continuation) are
-  turn Context, request-local, never persisted to the native transcript;
-  ordinary trusted Context at most 1 KiB. Nothing ever edits the system
-  prompt or earlier messages (`cache_guard_test.go`,
-  `deploy/contabo/engine-check.sh` cache gate).
+  unacceptable"; owner, 2026-12-07: no unapproved prompt bloat). The native
+  prompt is the person's own text. Static rules (interface, files, reactions,
+  jobs/tasks, Slack watches) are session Instructions, byte-identical every
+  turn of a conversation and caller (`--append-system-prompt` for
+  Pi/OMP/Claude, `developerInstructions` for Codex), at most 2,176 bytes.
+  Per-turn facts (frame, files, continuation) are turn Context,
+  request-local, never persisted to the native transcript; ordinary trusted
+  Context at most 1 KiB. Adding any new always-on text to `Instructions` or
+  `Context`, or raising `maxInstructions`, `maxTurnContext`, or `ifaceRules`,
+  requires Sergey's explicit OK; manuals and procedures belong in shared skills
+  (`agent-skills`). Nothing ever edits the system prompt or earlier messages
+  (`cache_guard_test.go`, `deploy/contabo/engine-check.sh` cache gate).
 - **Commands** use the `!` prefix on every interface (Slack forbids `/` in
   threads): `!help`, `!status`, `!which`, `!stop`, `!cancel`, `!reset`, `!chatid`,
   `!use <harness>` (owner only; sticky per conversation: chat + thread), `!use default`,

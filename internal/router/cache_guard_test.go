@@ -18,8 +18,9 @@ import (
 // worker keeps its launch fingerprint; the native prompt must be the
 // person's own words (what the session journal and Memento capture see);
 // per-turn facts stay small and go in turn context.
+// HARD CAP (owner 2026-12-07): never raise these caps or add always-on text without Sergey's explicit OK; manuals belong in skills.
 const (
-	maxInstructions = 2560 // bytes
+	maxInstructions = 2176 // bytes (tight ceiling above worst 1488 + ifaceRules 640 = 2128)
 	maxTurnContext  = 1024 // bytes, ordinary trusted context (no history, no files)
 )
 
@@ -128,6 +129,7 @@ func TestPiHandledCommandEnds(t *testing.T) {
 	}
 }
 
+// HARD CAP (owner 2026-12-07): never raise these caps or add always-on text without Sergey's explicit OK; manuals belong in skills.
 // Interfaces keep their PromptNote and ReactionRule within ifaceRules bytes
 // (checked in their packages); the rest of the worst-case session rules (an
 // owner's private chat with task intake, Slack watches and files) must fit
