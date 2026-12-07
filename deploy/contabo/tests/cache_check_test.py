@@ -499,6 +499,33 @@ class Policy(unittest.TestCase):
         old, new = "one line policy", "HEIMDALL-POLICY-UPDATE-1\none line policy"
         self.assertEqual(self.gate("codex", codex_policy_events(new + "\n\n" + RULES), new, stale=(old,)), [])
 
+    def test_claude_later_shape_with_stale_policy_fails(self):
+        new = POLICY.replace("\nHEIMDALL-POLICY-END-x", "\nHEIMDALL-POLICY-UPDATE-1\nHEIMDALL-POLICY-END-x")
+        ev = claude_policy_events(["base", new + "\n\n" + RULES])
+        # Second api-request-shape in the same turn carries both new and stale POLICY.
+        ev.append({"type": "api-request-shape", "shape": {"system": [{"type": "text", "text": new + "\n" + POLICY + "\n\n" + RULES}]}})
+        fails = self.gate("claude", ev, new, 0, (POLICY,))
+        self.assertTrue(any("earlier policy" in f for f in fails), fails)
+
+    def test_pi_live_flag_without_policy_fails_even_if_old_addendum_had_it(self):
+        ev = pi_policy_events(POLICY + "\n\n" + RULES)
+        fails = self.check("pi", ev, [RULES])
+        self.assertTrue(fails)
+
+    def test_hook_marker_detected_even_when_mentioned_in_canonical_policy(self):
+        pol = POLICY + "\nNote: " + cc.HOOK_MARKER + " is legacy."
+        hook = cc.HOOK_MARKER + " — always-on policy for this turn:\nbody"
+        # Clean run mentioning HOOK_MARKER inside canonical policy still passes.
+        self.assertEqual(self.gate("claude", claude_policy_events(["base", pol + "\n\n" + RULES]), pol), [])
+        self.assertEqual(self.gate("codex", codex_policy_events(pol + "\n\n" + RULES), pol), [])
+        # Hook attachment outside policy channel must still fail.
+        fails = self.gate("claude", claude_policy_events(["base", pol + "\n\n" + RULES], hook=hook), pol)
+        self.assertTrue(any("prompt-hook" in f for f in fails), fails)
+        ev = codex_policy_events(pol + "\n\n" + RULES)
+        ev.append({"type": "response_item", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": hook}]}})
+        fails = self.gate("codex", ev, pol)
+        self.assertTrue(any("prompt-hook" in f for f in fails), fails)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -406,8 +406,9 @@ def policy_counts(engine, events, text, rules=None, since=0):
         if engine == "pi" and system is not None:
             channel, copies = str((system.get("sections") or {}).get("addendum") or "").count(text), 1
         if rules is not None:
-            if engine == "omp" or system is None:
-                channel = sum(r.count(text) for r in rules)
+            rule_n = sum(r.count(text) for r in rules)
+            if engine == "omp" or system is None or rule_n != 1:
+                channel = rule_n
             copies = len(rules)
     elif engine == "claude":
         events = events[since:]
@@ -438,26 +439,61 @@ def shape_system(e):
     return "".join(b.get("text", "") for b in (e.get("shape") or {}).get("system") or [] if isinstance(b, dict))
 
 
+def stale_count(engine, events, old, current, rules=None, since=0):
+    """Copies of earlier policy text outside copies of current policy text."""
+    inside = current.count(old)
+    if engine == "claude":
+        ev = events[since:]
+        shapes = [e for e in ev if e.get("type") == "api-request-shape"]
+        ch = sum(max(0, shape_system(e).count(old) - inside * shape_system(e).count(current)) for e in shapes)
+        rest = [e for e in ev if e.get("type") != "api-request-shape"]
+        other = max(0, sum(count_in(e, old) for e in rest) - inside * sum(count_in(e, current) for e in rest))
+        return ch + other
+    if engine in ("pi", "omp"):
+        system, other_old, other_cur = None, 0, 0
+        for e in events:
+            m = e.get("message") or {}
+            if e.get("type") == "message" and m.get("role") == "system":
+                if "addendum" in (m.get("sections") or {}):
+                    system = m
+            else:
+                other_old += count_in(e, old)
+                other_cur += count_in(e, current)
+        sys_n = 0
+        if engine == "pi" and system is not None:
+            add = str((system.get("sections") or {}).get("addendum") or "")
+            sys_n = max(0, add.count(old) - inside * add.count(current))
+        rule_n = sum(max(0, r.count(old) - inside * r.count(current)) for r in rules) if rules is not None else 0
+        return max(sys_n, rule_n) + max(0, other_old - inside * other_cur)
+    ch_old, other_old, _ = policy_counts(engine, events, old, rules, since)
+    ch_cur, other_cur, _ = policy_counts(engine, events, current, rules, since)
+    return max(0, ch_old - inside * ch_cur) + max(0, other_old - inside * other_cur)
+
+
+def hook_marker_count(engine, events, current, since=0):
+    """Copies of HOOK_MARKER outside the policy channel (plus extra Codex developer copies)."""
+    ch, other, _ = policy_counts(engine, events, HOOK_MARKER, None, since)
+    if engine == "codex":
+        cur_ch, _, _ = policy_counts(engine, events, current, None, since)
+        return other + max(0, ch - current.count(HOOK_MARKER) * cur_ch)
+    return other
+
+
 def policy_check(engine, label, events, text, rules=None, since=0, stale=()):
     """(fails, lines): the policy text once in the system channel and nowhere
     else; no stale text (an earlier policy, as a hook reading the live file
     or a resumed thread would carry it) anywhere; no prompt-hook header."""
     counts = policy_counts(engine, events, text, rules, since)
     fails, lines = policy_lines(engine, label, counts, len(rules) if rules is not None else None)
-    seen = counts[0] + counts[1]
     for old in stale:
-        ch, other, _ = policy_counts(engine, events, old, rules, since)
-        # Copies of the old text inside the current one are not stale.
-        n = ch + other - text.count(old) * seen
+        n = stale_count(engine, events, old, text, rules, since)
         lines.append(f"{engine}: policy {label}: earlier policy text {n}")
         if n > 0:
             fails.append(f"policy {label}: {n} copies of the earlier policy text (stale thread or hook)")
-    if HOOK_MARKER not in text:
-        ch, other, _ = policy_counts(engine, events, HOOK_MARKER, None, since)
-        n = other + (ch if engine == "codex" else 0)
-        lines.append(f"{engine}: policy {label}: prompt-hook headers {n}")
-        if n:
-            fails.append(f"policy {label}: {n} prompt-hook headers ({HOOK_MARKER!r})")
+    n = hook_marker_count(engine, events, text, since)
+    lines.append(f"{engine}: policy {label}: prompt-hook headers {n}")
+    if n:
+        fails.append(f"policy {label}: {n} prompt-hook headers ({HOOK_MARKER!r})")
     return fails, lines
 
 
