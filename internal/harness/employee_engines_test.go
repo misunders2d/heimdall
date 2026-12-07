@@ -187,7 +187,7 @@ func TestClaudeLeaseAccessOnly(t *testing.T) {
 		t.Fatal(env)
 	}
 	// No CLAUDE.md: AGENTS.md reaches employee Claude once, in its system
-	// prompt (policy launches), never also as a memory file.
+	// prompt (every launch), never also as a memory file.
 	if _, err := os.Lstat(filepath.Join(dir, "CLAUDE.md")); !os.IsNotExist(err) {
 		t.Fatal("lease carries CLAUDE.md", err)
 	}

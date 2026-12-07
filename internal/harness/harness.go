@@ -467,10 +467,12 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 		if err != nil {
 			return nil, err
 		}
-		if spec.Harness == "claude" && spec.Caller.Role == core.RoleEmployee {
-			if spec.agents, err = employeeAgents(); err != nil {
-				return nil, err
-			}
+	}
+	// Employee Claude reads no CLAUDE.md (settings sources off): the shared
+	// AGENTS.md always goes in its system prompt, policy or not.
+	if spec.Harness == "claude" && spec.Caller.Role == core.RoleEmployee {
+		if spec.agents, err = employeeAgents(); err != nil {
+			return nil, err
 		}
 	}
 	if spec.SessionOpened != nil && spec.Harness != "codex" {

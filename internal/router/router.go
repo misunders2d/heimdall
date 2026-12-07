@@ -1918,9 +1918,10 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		if err == nil && prev != "" {
 			prevPolicy, err = c.r.store.SessionPolicy(c.key, t.who, h)
 			// Codex keeps a thread's first developer instructions on
-			// thread/resume: a thread launched with another policy (or
-			// before one was configured) starts fresh, with the pointer.
-			stale = h == "codex" && policy.Hash != "" && prevPolicy != policy.Hash
+			// thread/resume: a thread launched with another policy (before
+			// one was configured, or after it was removed) starts fresh,
+			// with the pointer.
+			stale = h == "codex" && prevPolicy != policy.Hash
 		}
 		liveID := ""
 		var liveWorker *harness.Run

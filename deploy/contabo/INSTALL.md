@@ -40,7 +40,10 @@ Never touch `heimdall-live` or `heimdall-slack-test`.
 8. Set `"policy_file"` to the owner's `APPEND_SYSTEM.md` (absolute path; a
    regular UTF-8 file, symlinks followed, at most 3,500 bytes). Heimdall
    injects it once ahead of the session rules on Pi, OMP, Claude and Codex
-   (never AGY); check-config and startup fail on an invalid file. Run
+   (never AGY); check-config and startup fail on an invalid file (`drain`
+   and `sched` never read it). Codex needs no prompt hook: its
+   `developerInstructions` replace config.toml's `developer_instructions`
+   (keep that static there for direct Codex use). Run
    `/usr/local/bin/heimdall check-config -config /etc/heimdall/config.json`.
    No interfaces, stores or harnesses open. Missing employee account produces a
    warning and exit 0; malformed config or an employee aliasing root/owner fails.

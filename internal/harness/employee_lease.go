@@ -152,8 +152,8 @@ func claudeLease(dir string, l Launch, sess Session, env []string, servers []emp
 			return nil, err
 		}
 	}
-	// No CLAUDE.md: settings sources are off, and with the owner's policy
-	// on, Start carries the shared AGENTS.md in the system prompt, once.
+	// No CLAUDE.md: settings sources are off, and Start always carries the
+	// shared AGENTS.md in the system prompt, once.
 	if err = linkEmployee(SharedRoot+"/skills", filepath.Join(dir, "skills"), l); err != nil {
 		return nil, err
 	}

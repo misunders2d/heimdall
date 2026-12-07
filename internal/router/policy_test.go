@@ -122,6 +122,33 @@ func TestPolicyCodexPreCutoverThreadRotates(t *testing.T) {
 	}
 }
 
+// Removing policy_file starts a fresh Codex thread too: a resumed thread
+// would keep the removed policy in its developer instructions.
+func TestPolicyCodexRemovalRotates(t *testing.T) {
+	e, _ := policyEnv(t, "codex", policyBody("1"))
+	e.ask(ownerDM, "with policy")
+	old, stored := codexBinding(t, e)
+	if old == "" || stored == "" {
+		t.Fatalf("binding %q %q", old, stored)
+	}
+	e.stop()
+	e.opt.Policy = nil
+	e.start()
+	e.ask(ownerDM, "policy removed")
+	fresh, stored := codexBinding(t, e)
+	if fresh == old || stored != "" {
+		t.Fatalf("removed policy resumed thread %q -> %q (%q)", old, fresh, stored)
+	}
+	in := fakeharness.Inputs(e.state)
+	if last := in[len(in)-1].Instructions; strings.Contains(last, routerPolicyStart) {
+		t.Fatalf("removed policy still sent: %q", last)
+	}
+	e.ask(ownerDM, "next")
+	if id, _ := codexBinding(t, e); id != fresh {
+		t.Fatalf("policy-free thread not resumed: %q -> %q", fresh, id)
+	}
+}
+
 // Claude sees an updated --append-system-prompt on --resume (Plan A,
 // proven on 2.1.337); Pi and OMP build their system prompt at launch. A
 // policy edit replaces the warm worker but keeps the clean session.

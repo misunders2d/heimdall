@@ -363,12 +363,13 @@ the `heimdall-live` unit.
   (`agent-skills`). Nothing ever edits the system prompt or earlier messages
   (`cache_guard_test.go`, `deploy/contabo/engine-check.sh` cache gate).
   Owner policy (`policy_file`, his `APPEND_SYSTEM.md`, at most 3,500 bytes,
-  fail-closed) is `Spec.Policy`, separate from `Spec.Instructions`: one
+  fail-closed in check-config, run and local; drain and sched never read
+  it) is `Spec.Policy`, separate from `Spec.Instructions`: one
   string `Policy + "\n\n" + Instructions` in the single
   `--append-system-prompt`/`developerInstructions` of Pi, OMP, Claude, Codex
-  (employee Claude: shared `AGENTS.md` first); never AGY. Claude uses
+  (employee Claude always has shared `AGENTS.md` first); never AGY. Claude uses
   `--system-prompt-snapshot off --exclude-dynamic-system-prompt-sections`;
-  a Codex thread with another policy hash starts fresh.
+  a Codex thread with another policy hash (or none) starts fresh.
 - **Commands** use the `!` prefix on every interface (Slack forbids `/` in
   threads): `!help`, `!status`, `!which`, `!stop`, `!cancel`, `!reset`, `!chatid`,
   `!use <harness>` (owner only; sticky per conversation: chat + thread), `!use default`,

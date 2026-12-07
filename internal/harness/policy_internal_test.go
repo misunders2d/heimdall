@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -55,6 +56,30 @@ func appendFlags(args []string) []string {
 		}
 	}
 	return out
+}
+
+// A FIFO fails at once instead of blocking the open until a writer comes.
+func TestReadPolicyFIFOFailsFast(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "APPEND_SYSTEM.md")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Skip("mkfifo:", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := ReadPolicy(fifo)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("fifo: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReadPolicy blocked on a FIFO")
+	}
+	if _, err := NewPolicy(fifo, nil); err == nil {
+		t.Fatal("FIFO accepted at startup")
+	}
 }
 
 func TestReadPolicyRejects(t *testing.T) {
@@ -267,7 +292,9 @@ func TestPolicyLaunchFlagsAndMarkers(t *testing.T) {
 	}{
 		{"claude", core.RoleOwner, []string{"--system-prompt-snapshot", "off", "--exclude-dynamic-system-prompt-sections"}, []string{"HEIMDALL_POLICY_SESSION=" + sid}},
 		{"claude", core.RoleEmployee, []string{"--system-prompt-snapshot", "off", "--exclude-dynamic-system-prompt-sections"}, nil},
-		{"codex", core.RoleOwner, []string{"-c", `shell_environment_policy.exclude=["HEIMDALL_POLICY*"]`}, []string{"HEIMDALL_POLICY_CODEX=1"}},
+		// Codex: developerInstructions replace config.toml's; no marker, no
+		// shell_environment_policy override (it would clobber the owner's).
+		{"codex", core.RoleOwner, nil, nil},
 		{"codex", core.RoleEmployee, nil, nil},
 		{"pi", core.RoleOwner, nil, nil},
 		{"omp", core.RoleOwner, nil, nil},

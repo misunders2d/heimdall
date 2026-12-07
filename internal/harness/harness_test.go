@@ -29,7 +29,23 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	fakeharness.Main()
-	os.Exit(m.Run())
+	os.Exit(withSharedAgents(m))
+}
+
+// withSharedAgents runs the tests with a test shared AGENTS.md (employee
+// Claude always carries it; fake engines have no /opt/assistant).
+func withSharedAgents(m *testing.M) int {
+	dir, err := os.MkdirTemp("", "heimdall-agents-")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+	p := filepath.Join(dir, "AGENTS.md")
+	if err := os.WriteFile(p, []byte("Shared AGENTS.md (test).\n"), 0600); err != nil {
+		panic(err)
+	}
+	defer harness.SetSharedAgentsPath(p)()
+	return m.Run()
 }
 
 func self(t *testing.T) string {

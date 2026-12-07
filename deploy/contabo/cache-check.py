@@ -34,13 +34,16 @@ scratch copy of CACHE_CHECK_POLICY (the live file: a prompt hook that still
 adds its own copy reads that file, so a second copy is caught) or of a
 synthetic policy. The canonical text (trimmed) must be in the engine's
 system-prompt channel exactly once, and nowhere else in the record: Pi's
-system message sections['addendum'], Claude's api-request-shape system
-blocks, Codex's developer items, OMP's one --append-system-prompt (read from
-the running process). Then two relaunches of `heimdall local` on the same
-data: turn 3 (same policy) must resume the same session and read from cache
-at least 90% of turn 2's last request; the policy is edited, and turn 4 must
-carry the new text once (Claude and Pi in the same session, Codex in a fresh
-thread, since thread/resume keeps its first instructions).
+system message sections['addendum'], the system blocks of every Claude
+api-request-shape, Codex's developer items, OMP's one --append-system-prompt
+(read from the running process). No prompt-hook header ("Hub
+APPEND_SYSTEM.md") may appear in user or developer messages, so a hook copy
+fails with a synthetic policy too. Then two relaunches of `heimdall local`
+on the same data: turn 3 (same policy) must resume the same session, carry
+the policy the same way and read from cache at least 90% of turn 2's last
+request; the policy is edited, and turn 4 must carry the new text once and
+the pre-edit text nowhere (Claude and Pi in the same session, Codex in a
+fresh thread, since thread/resume keeps its first instructions).
 
     cache-check.py --policy-record ENGINE RECORD POLICY [AGENTS]
 
@@ -333,6 +336,12 @@ def reminder_check(jobs):
 
 POLICY_RELAUNCH = ["Reply with one word: ready.", "Reply with one word: again."]
 
+# The header the owner's prompt hook puts on its own policy copy. Counted in
+# user/developer messages (outside the system channel; Codex: anywhere) so a
+# hook copy fails even when the gate uses a synthetic policy whose text the
+# hook does not carry.
+HOOK_MARKER = "Hub APPEND_SYSTEM.md"
+
 
 def canonical(path):
     with open(path, encoding="utf-8") as f:
@@ -374,11 +383,14 @@ def count_in(obj, text):
     return 0
 
 
-def policy_counts(engine, events, text, rules=None):
+def policy_counts(engine, events, text, rules=None, since=0):
     """(in channel, elsewhere, channel copies seen) for the policy text in a
     native record: the system-prompt channel of the newest launch, and every
     other place the record holds (user prompts, hook output). rules: the
-    --append-system-prompt values of the running process (OMP, Pi)."""
+    --append-system-prompt values of the running process (OMP, Pi). Claude:
+    every api-request-shape from event index since on must carry the text
+    exactly once (channel is 1 only then; else the first other count), and
+    only events from since on count elsewhere."""
     channel, other, copies = 0, 0, 0
     if engine in ("pi", "omp"):
         system = None
@@ -398,10 +410,11 @@ def policy_counts(engine, events, text, rules=None):
                 channel = sum(r.count(text) for r in rules)
             copies = len(rules)
     elif engine == "claude":
+        events = events[since:]
         shapes = [e for e in events if e.get("type") == "api-request-shape"]
         if shapes:
-            system = "".join(b.get("text", "") for b in (shapes[-1].get("shape") or {}).get("system") or [] if isinstance(b, dict))
-            channel, copies = system.count(text), len(shapes)
+            counts = [shape_system(e).count(text) for e in shapes]
+            channel, copies = next((c for c in counts if c != 1), 1), len(shapes)
         for e in events:
             if e.get("type") != "api-request-shape":
                 other += count_in(e, text)
@@ -418,6 +431,34 @@ def policy_counts(engine, events, text, rules=None):
                 else:
                     other += n
     return channel, other, copies
+
+
+def shape_system(e):
+    """The system text of one Claude api-request-shape entry."""
+    return "".join(b.get("text", "") for b in (e.get("shape") or {}).get("system") or [] if isinstance(b, dict))
+
+
+def policy_check(engine, label, events, text, rules=None, since=0, stale=()):
+    """(fails, lines): the policy text once in the system channel and nowhere
+    else; no stale text (an earlier policy, as a hook reading the live file
+    or a resumed thread would carry it) anywhere; no prompt-hook header."""
+    counts = policy_counts(engine, events, text, rules, since)
+    fails, lines = policy_lines(engine, label, counts, len(rules) if rules is not None else None)
+    seen = counts[0] + counts[1]
+    for old in stale:
+        ch, other, _ = policy_counts(engine, events, old, rules, since)
+        # Copies of the old text inside the current one are not stale.
+        n = ch + other - text.count(old) * seen
+        lines.append(f"{engine}: policy {label}: earlier policy text {n}")
+        if n > 0:
+            fails.append(f"policy {label}: {n} copies of the earlier policy text (stale thread or hook)")
+    if HOOK_MARKER not in text:
+        ch, other, _ = policy_counts(engine, events, HOOK_MARKER, None, since)
+        n = other + (ch if engine == "codex" else 0)
+        lines.append(f"{engine}: policy {label}: prompt-hook headers {n}")
+        if n:
+            fails.append(f"policy {label}: {n} prompt-hook headers ({HOOK_MARKER!r})")
+    return fails, lines
 
 
 def policy_lines(name, label, counts, flags=None):
@@ -490,7 +531,7 @@ def policy_record(engine, path, policy, agents=None):
     """--policy-record: one native record on disk."""
     events = jsonl(path)
     text = canonical(policy)
-    fails, lines = policy_lines(engine, "in the record", policy_counts(engine, events, text))
+    fails, lines = policy_check(engine, "in the record", events, text)
     if agents:
         a = canonical(agents)
         ch, other, _ = policy_counts(engine, events, a)
@@ -498,10 +539,13 @@ def policy_record(engine, path, policy, agents=None):
         if ch != 1 or other:
             fails.append(f"AGENTS.md {ch} copies in the system channel and {other} elsewhere, want 1 and 0")
         if engine == "claude":
-            shapes = [e for e in events if e.get("type") == "api-request-shape"]
-            system = "".join(b.get("text", "") for b in (shapes[-1].get("shape") or {}).get("system") or []) if shapes else ""
-            if a in system and text in system and system.index(a) > system.index(text):
-                fails.append("AGENTS.md comes after the policy")
+            for e in events:
+                if e.get("type") != "api-request-shape":
+                    continue
+                system = shape_system(e)
+                if a in system and text in system and system.index(a) > system.index(text):
+                    fails.append("AGENTS.md comes after the policy")
+                    break
     status = FAIL if fails else PASS
     lines.append(f"{engine}: policy record: {status}" + (": " + "; ".join(fails) if fails else ""))
     return status, lines
@@ -643,16 +687,21 @@ def policy_gate(binary, engine, work, limit, policy, sid, rules):
     name, fails, lines = engine, [], []
     text = canonical(policy)
     events, created = events_of(engine, sid, work)
-    flags = len(rules) if rules is not None else None
-    f, l = policy_lines(name, "turns 1-2", policy_counts(engine, events, text, rules), flags)
+    f, l = policy_check(name, "turns 1-2", events, text, rules)
     fails, lines = fails + f, lines + l
+    seen = len(events)
     ok, sid3, rules3 = relaunch(binary, engine, work, limit, POLICY_RELAUNCH[0])
     if not ok or sid3 != sid:
         fails.append(f"relaunch: turn 3 {'got no reply' if not ok else 'did not resume the session'}")
     else:
+        events = events_of(engine, sid, work)[0]
         parse = {"pi": parse_pi, "omp": parse_pi, "claude": parse_claude, "codex": parse_codex}[engine]
-        f, l = relaunch_check(engine, parse(events_of(engine, sid, work)[0])[0])
+        f, l = relaunch_check(engine, parse(events)[0])
         fails, lines = fails + f, lines + [name + ": " + x for x in l]
+        f, l = policy_check(name, "turn 3", events, text, rules3, since=seen)
+        fails, lines = fails + f, lines + l
+        seen = len(events)
+    before = text
     edit_policy(policy)
     text = canonical(policy)
     ok, sid4, rules4 = relaunch(binary, engine, work, limit, POLICY_RELAUNCH[1])
@@ -664,7 +713,10 @@ def policy_gate(binary, engine, work, limit, policy, sid, rules):
         if path4 and path4 != created:
             with open(work + "/created.txt", "a") as fh:
                 fh.write(path4 + "\n")
-        f, l = policy_lines(name, "after the edit", policy_counts(engine, ev4, text, rules4), len(rules4) if rules4 is not None else None)
+        # Turn 4 alone (a fresh Codex thread is a new record), with the
+        # pre-edit text as stale: a resumed old thread or a hook copy of the
+        # unedited live file fails.
+        f, l = policy_check(name, "after the edit", ev4, text, rules4, since=seen if sid4 == sid else 0, stale=(before,))
         fails, lines = fails + f, lines + l
     status = FAIL if fails else PASS
     lines.append(f"{name}: policy gate: {status}" + (": " + "; ".join(fails) if fails else ""))

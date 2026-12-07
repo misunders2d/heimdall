@@ -25,9 +25,18 @@ const MaxPolicy = 3500
 // in its system prompt (the owner's hard AGENTS.md size rule).
 const maxSharedAgents = 20000
 
-// sharedAgentsPath is the canonical AGENTS.md employee Claude reads; a
-// variable for tests only.
+// sharedAgentsPath is the canonical AGENTS.md employee Claude reads; only
+// tests change it (SetSharedAgentsPath).
 var sharedAgentsPath = SharedRoot + "/AGENTS.md"
+
+// SetSharedAgentsPath points employee Claude at another AGENTS.md and returns
+// the restore function. Tests only (fake engines need no /opt/assistant);
+// production never calls it.
+func SetSharedAgentsPath(p string) func() {
+	old := sharedAgentsPath
+	sharedAgentsPath = p
+	return func() { sharedAgentsPath = old }
+}
 
 // PolicySnapshot is the policy one launch carries: the canonical text
 // (trimmed file contents, exactly the bytes injected) and its SHA-256.
@@ -58,10 +67,11 @@ func readPolicy(path string) (PolicySnapshot, policyKey, error) {
 }
 
 // readBounded reads a small UTF-8 text file, following symlinks, and returns
-// its trimmed text and its identity (device, inode, mtime, size).
+// its trimmed text and its identity (device, inode, mtime, size). It opens
+// non-blocking so a FIFO fails the regular-file check instead of hanging.
 func readBounded(path string, max int64) (string, policyKey, error) {
 	var key policyKey
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", key, err
 	}
@@ -180,8 +190,9 @@ func (s Spec) sessionRules() string {
 // so a relaunch with --resume reads the whole cached prefix and still sees an
 // updated --append-system-prompt. Owner launches also get the markers that
 // tell the owner's own prompt hook the policy is already in the system
-// prompt, so it never adds a second copy: Claude per session, Codex per
-// process, kept out of Codex's tool shells.
+// prompt, so it never adds a second copy (Claude, per session). Codex needs
+// nothing: its developerInstructions replace config.toml's
+// developer_instructions, and it runs no policy prompt hook.
 func policyLaunch(s Spec, args, env []string) ([]string, []string, error) {
 	switch s.Harness {
 	case "claude":
@@ -191,11 +202,6 @@ func policyLaunch(s Spec, args, env []string) ([]string, []string, error) {
 				return nil, nil, errors.New("claude session needs an ID")
 			}
 			env = setEnv(env, "HEIMDALL_POLICY_SESSION", s.Session.ID)
-		}
-	case "codex":
-		if s.Caller.Role == core.RoleOwner {
-			env = setEnv(env, "HEIMDALL_POLICY_CODEX", "1")
-			args = append(args, "-c", `shell_environment_policy.exclude=["HEIMDALL_POLICY*"]`)
 		}
 	}
 	return args, env, nil

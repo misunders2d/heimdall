@@ -164,6 +164,11 @@ func run(args []string) error {
 		return errors.New("no interface configured: add telegram or slack")
 	}
 	logger := log.New(os.Stderr, "heimdall: ", log.LstdFlags)
+	// The policy file fails closed before the store opens (or migrates).
+	policy, err := loadPolicy(cfg, logger)
+	if err != nil {
+		return err
+	}
 	st, err := openStore(cfg)
 	if err != nil {
 		return err
@@ -240,10 +245,6 @@ func run(args []string) error {
 		logger.Printf("employee lease sweep: %v (removed=%d)", err, n)
 	} else if n > 0 {
 		logger.Printf("employee lease sweep: removed=%d stale", n)
-	}
-	policy, err := loadPolicy(cfg, logger)
-	if err != nil {
-		return err
 	}
 	r := router.New(router.Options{Policy: policy, Work: work, EmployeeHarnesses: cfg.EmployeeHarnesses, Harness: cfg.Harness, OwnerSlack: cfg.OwnerSlack, SlackTeam: slackTeam(cfg), SlackWatchCommand: watchCommand, Access: cfg.Access(), Order: cfg.HarnessOrder, MaxParallel: cfg.MaxParallel, Accounts: harness.Accounts{RunAs: cfg.RunAs, Log: logger}, Log: logger, OutboxDir: filepath.Join(cfg.DataDir, "outbox"), GuardLog: guardLog(cfg), GuardLogMax: cfg.GuardLogMax(), Jobs: jobs}, st, interfaces...)
 	if cfg.Scheduler.On() && cfg.Scheduler.Control != nil {
@@ -364,6 +365,12 @@ func runLocal(args []string) error {
 	if err != nil {
 		return err
 	}
+	logger := log.New(os.Stderr, "heimdall: ", log.LstdFlags)
+	// The policy file fails closed before the store opens (or migrates).
+	policy, err := loadPolicy(cfg, logger)
+	if err != nil {
+		return err
+	}
 	st, err := openStore(cfg)
 	if err != nil {
 		return err
@@ -372,11 +379,6 @@ func runLocal(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	l := local.New(os.Stdin, os.Stdout, *as, *chat)
-	logger := log.New(os.Stderr, "heimdall: ", log.LstdFlags)
-	policy, err := loadPolicy(cfg, logger)
-	if err != nil {
-		return err
-	}
 	r := router.New(router.Options{Policy: policy, EmployeeHarnesses: cfg.EmployeeHarnesses, Harness: cfg.Harness, OwnerSlack: cfg.OwnerSlack, SlackTeam: slackTeam(cfg), Access: cfg.Access(), Order: cfg.HarnessOrder, MaxParallel: cfg.MaxParallel, Accounts: harness.Accounts{RunAs: cfg.RunAs, Log: logger}, Log: logger, GuardLog: guardLog(cfg), GuardLogMax: cfg.GuardLogMax(), Jobs: newJobs(cfg, st, logger, []router.Interface{l})}, st, l)
 	go func() {
 		select {

@@ -90,9 +90,10 @@ func TestPolicyReachesEveryEngineOnce(t *testing.T) {
 					if flags != 0 || strings.Contains(args, pStart) {
 						t.Fatalf("codex policy outside developerInstructions: %q", args)
 					}
-					exclude := strings.Contains(args, `shell_environment_policy.exclude=["HEIMDALL_POLICY*"]`)
-					if c.role == core.RoleOwner && (got.PolicyCodex != "1" || !exclude) || c.role == core.RoleEmployee && (got.PolicyCodex != "" || exclude) {
-						t.Fatalf("codex marker %q exclude %v", got.PolicyCodex, exclude)
+					// No marker and no shell_environment_policy override:
+					// developerInstructions replace config.toml's own.
+					if got.PolicyCodex != "" || strings.Contains(args, "shell_environment_policy") {
+						t.Fatalf("codex marker %q or shell_environment_policy override: %q", got.PolicyCodex, args)
 					}
 				default:
 					if flags != 1 {
@@ -118,17 +119,41 @@ func TestPolicyReachesEveryEngineOnce(t *testing.T) {
 	}
 }
 
-// Employee Claude fails closed without a readable shared AGENTS.md when the
-// owner's policy is on.
+// Employee Claude always carries the shared AGENTS.md (it reads no
+// CLAUDE.md), with or without the owner's policy, and fails closed without
+// a readable one.
 func TestPolicyEmployeeClaudeNeedsAgents(t *testing.T) {
-	defer harness.SetSharedAgentsPath(filepath.Join(t.TempDir(), "missing"))()
-	bin, _ := fakeharness.Install(t, "claude")
-	l := launch(t, bin, "claude", true)
-	who := protocolCaller
-	who.Role = core.RoleEmployee
-	r, err := harness.Start(context.Background(), harness.Spec{Harness: "claude", Prompt: "synthetic", Policy: harness.PolicySnapshot{Text: "p", Hash: "h"}, Session: harness.Session{ID: harness.NewSessionID("claude")}, Launch: l, Caller: who})
-	if err == nil {
-		r.Cancel()
-		t.Fatal("employee Claude launched without AGENTS.md")
+	for name, pol := range map[string]harness.PolicySnapshot{"policy": {Text: "p", Hash: "h"}, "no policy": {}} {
+		t.Run(name, func(t *testing.T) {
+			restore := harness.SetSharedAgentsPath(filepath.Join(t.TempDir(), "missing"))
+			bin, state := fakeharness.Install(t, "claude")
+			l := launch(t, bin, "claude", true)
+			who := protocolCaller
+			who.Role = core.RoleEmployee
+			spec := harness.Spec{Harness: "claude", Prompt: "synthetic", Policy: pol, Session: harness.Session{ID: harness.NewSessionID("claude")}, Launch: l, Caller: who}
+			r, err := harness.Start(context.Background(), spec)
+			restore()
+			if err == nil {
+				r.Cancel()
+				t.Fatal("employee Claude launched without AGENTS.md")
+			}
+			agents := filepath.Join(t.TempDir(), "AGENTS.md")
+			if err := os.WriteFile(agents, []byte("A-TOP-91d2\nshared\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			defer harness.SetSharedAgentsPath(agents)()
+			if r, err = harness.Start(context.Background(), spec); err != nil {
+				t.Fatal(err)
+			}
+			res := r.Result()
+			<-r.Exited()
+			if res.Failure != "" {
+				t.Fatal(res)
+			}
+			in := fakeharness.Inputs(state)
+			if len(in) == 0 || !strings.HasPrefix(in[len(in)-1].Instructions, "A-TOP-91d2\nshared") {
+				t.Fatalf("employee Claude rules without AGENTS.md: %+v", in)
+			}
+		})
 	}
 }

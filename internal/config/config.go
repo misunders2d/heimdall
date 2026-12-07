@@ -226,9 +226,9 @@ func Load(path string) (*Config, error) {
 	if err = c.validateAuthority(); err != nil {
 		return nil, err
 	}
-	if err = c.validatePolicy(); err != nil {
-		return nil, err
-	}
+	// policy_file is not read here: drain and sched must reach the database
+	// even when the policy file is broken. check-config validates it, and
+	// run/local load it fail-closed at startup.
 	for _, w := range c.warnings {
 		log.Print("config: " + w)
 	}
