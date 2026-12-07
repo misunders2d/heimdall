@@ -140,6 +140,11 @@ func TestPolicyEditKeepsSession(t *testing.T) {
 			if id, _, _ := e.st.Session(ownerDM, tgOwner.Key(), h); id != first {
 				t.Fatalf("session rotated on a policy edit: %q -> %q", first, id)
 			}
+			// The replaced worker's exit leaves the session clean and resumable.
+			e.ask(ownerDM, "next turn")
+			if id, clean, _ := e.st.Session(ownerDM, tgOwner.Key(), h); id != first || !clean {
+				t.Fatalf("session after the edit's next turn: %q clean=%v, want %q", id, clean, first)
+			}
 			in := fakeharness.Inputs(e.state)
 			if got := in[len(in)-1].Instructions; !strings.HasPrefix(got, routerPolicyStart) || !strings.Contains(got, "policy version 2") || strings.Count(got, routerPolicyStart) != 1 || strings.Count(got, routerPolicyEnd) != 1 {
 				t.Fatalf("rules after the edit %q", got)
