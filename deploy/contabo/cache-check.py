@@ -238,13 +238,14 @@ def verdict(engine, turns, prompts, bare, jobs=None):
         if read1 == 0:
             # Cold turn 1: no vendor prefix is known, so a partial read may
             # be only the vendor's own prefix. Pass needs nearly all of it.
-            need = whole - max(512, int(0.02 * whole))
+            # A small prompt makes the tight bar fall under the 85% floor
+            # (or below zero): the floor and a nonzero read always hold.
+            floor = int(0.85 * whole)
+            need = max(floor, whole - max(512, int(0.02 * whole)))
             lines.append(f"{name}: turn 2 read {read2} cached tokens; needs {need} (cold turn 1: whole prompt {whole})")
-            if read2 >= need:
-                pass
-            elif read2 < 0.85 * whole:
+            if read2 <= 0 or read2 < floor:
                 miss.append(f"turn 2 read {read2} cached tokens, under 85% of turn 1's {whole}" + why)
-            else:
+            elif read2 < need:
                 unsure.append(f"turn 2 read {read2} of turn 1's {whole} cached tokens, under {need}: cold turn 1 cannot tell the vendor's prefix from conversation reuse" + why)
         else:
             need = read1 + 0.9 * (whole - read1)
@@ -300,6 +301,11 @@ def reminder_check(jobs):
             match.append(d)
     if len(match) != 1:
         return False, f"no active reminder job at {jobs['due']} UTC naming the activity ({len(match)} match, {drafts} draft(s) left)"
+    # The reminder must be the only job: an extra active one or a leftover
+    # draft means the turn did more (or less) than set one reminder.
+    active = sum(1 for r in jobs["final"] if r[0] == "active")
+    if active != 1 or drafts:
+        return False, f"want exactly one active job and no draft after turn 2 ({active} active, {drafts} draft(s))"
     return True, f"one active one-off job at {jobs['due']} UTC; none after turn 1"
 
 

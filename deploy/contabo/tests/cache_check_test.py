@@ -211,6 +211,16 @@ class Threshold(unittest.TestCase):
         status, lines = self.verdict("pi", {"input": 20000, "cacheRead": 0, "cacheWrite": 0}, {"input": 4000, "cacheRead": 16000, "cacheWrite": 0})
         self.assertEqual(status, cc.FAIL, lines)
 
+    def test_cold_small_prompt_zero_read_fails(self):
+        # Codex Round 3: whole 300 made the tight bar negative, so a turn 2
+        # that read nothing passed. It must read something, and 85%.
+        status, lines = self.verdict("pi", {"input": 300, "cacheRead": 0, "cacheWrite": 0}, {"input": 400, "cacheRead": 0, "cacheWrite": 0})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_cold_small_prompt_under_floor_fails(self):
+        status, lines = self.verdict("pi", {"input": 300, "cacheRead": 0, "cacheWrite": 0}, {"input": 200, "cacheRead": 200, "cacheWrite": 0})
+        self.assertEqual(status, cc.FAIL, lines)
+
     def test_warm_turn2_must_read_more_than_turn1(self):
         # Turn 1 read its whole prompt from the cache: turn 2 reading the
         # same amount reused nothing of the conversation.
@@ -250,6 +260,15 @@ class Reminder(unittest.TestCase):
     def test_notify_text_counts(self):
         status, lines = self.check({"turn1": [], "final": [reminder(kind="notify", text="Time to stretch!")], "due": DUE})
         self.assertEqual(status, cc.PASS, lines)
+
+    def test_extra_unrelated_active_job_fails(self):
+        other = ("active", __import__("json").dumps({"name": "x", "schedule": {"every": "1h"}, "tz": "UTC", "prompt": "check mail"}))
+        status, lines = self.check({"turn1": [], "final": [reminder(), other], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_leftover_draft_fails(self):
+        status, lines = self.check({"turn1": [], "final": [reminder(), reminder(state="draft")], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
 
     def test_recurring_job_fails(self):
         row = ("active", __import__("json").dumps({"name": "s", "schedule": {"cron": ["0 9 * * *"]}, "tz": "UTC", "prompt": "stretch"}))

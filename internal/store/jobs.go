@@ -268,7 +268,7 @@ func (s *Store) UpdateJob(id string, set Set, outs ...core.Outbound) error {
 		if err := updateJob(tx, id, set); err != nil {
 			return err
 		}
-		return enqueueAll(tx, outs)
+		return enqueueJobAll(tx, id, outs)
 	})
 }
 
@@ -377,7 +377,7 @@ func createRun(tx *sql.Tx, r Run, nextSlot string, nextDue time.Time, outs []cor
 	if err != nil || !created {
 		return created, err
 	}
-	return created, enqueueAll(tx, outs)
+	return created, enqueueJobAll(tx, r.Job, outs)
 }
 
 // RunFilter selects runs; zero fields match everything.
@@ -641,7 +641,7 @@ func enqueueRunNotices(tx *sql.Tx, e RunEnd, outs []core.Outbound) error {
 			return nil
 		}
 	}
-	return enqueueAll(tx, outs)
+	return enqueueJobAll(tx, e.Job, outs)
 }
 
 // HeldRun is a running run at startup, with its message's state and whether
@@ -698,7 +698,7 @@ func (s *Store) SetMeta(key string, v int64) error {
 // PrivateChat is the newest private chat p wrote to the bot from, if any.
 func (s *Store) PrivateChat(p core.Principal) (core.ConvKey, bool, error) {
 	var k core.ConvKey
-	err := s.db.QueryRow(`SELECT iface,chat,thread FROM inbound WHERE platform=? AND user_id=? AND private=1 AND origin=? AND NOT (iface='telegram' AND thread LIKE 'biz%') ORDER BY id DESC LIMIT 1`, p.Platform, p.ID, core.OriginLive).Scan(&k.Interface, &k.Chat, &k.Thread)
+	err := s.db.QueryRow(`SELECT iface,chat,thread FROM inbound WHERE platform=? AND user_id=? AND private=1 AND origin=? AND NOT (iface='telegram' AND (thread LIKE 'biz%' OR chat LIKE 'biz%')) ORDER BY id DESC LIMIT 1`, p.Platform, p.ID, core.OriginLive).Scan(&k.Interface, &k.Chat, &k.Thread)
 	if errors.Is(err, sql.ErrNoRows) {
 		return k, false, nil
 	}
@@ -748,8 +748,13 @@ func (s *Store) tx(f func(*sql.Tx) error) error {
 }
 
 func enqueueAll(tx *sql.Tx, outs []core.Outbound) error {
+	return enqueueJobAll(tx, "", outs)
+}
+
+// enqueueJobAll enqueues outs of scheduler job job (enqueueJob).
+func enqueueJobAll(tx *sql.Tx, job string, outs []core.Outbound) error {
 	for _, o := range outs {
-		if _, err := enqueue(tx, o); err != nil {
+		if _, err := enqueueJob(tx, o, job); err != nil {
 			return err
 		}
 	}

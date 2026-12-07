@@ -185,6 +185,31 @@ const contextOf = (m) => {
   s.close();
 }
 
+// 6. Two user messages with the same timestamp and text, and a filtered
+// request that keeps only the older one. Matched by object identity, it
+// carries its own context; as a copy (no identity), which of the two it
+// is cannot be told, so neither context is attached rather than a wrong
+// one. The next full request pairs both again, in order, also as copies.
+{
+  const s = session();
+  s.say("twin", "older context", 7000);
+  s.request("filtered-twin");
+  s.answer("ok");
+  s.say("twin", "newer context", 7000);
+  const older = s.transcript[1];
+  let sent = s.request("filtered-twin", [s.transcript[0], older]);
+  if (contextOf(sent[1]) !== "older context") fail("filtered-twin", `same object got ${JSON.stringify(contextOf(sent[1]))}`);
+  sent = s.request("filtered-twin", [s.transcript[0], structuredClone(older)]);
+  if (contextOf(sent[1]) !== undefined) fail("filtered-twin", `an ambiguous copy got ${JSON.stringify(contextOf(sent[1]))}`);
+  sent = s.request("filtered-twin");
+  let users = sent.filter((m) => m.role === "user").map(contextOf);
+  if (!isDeepStrictEqual(users, ["older context", "newer context"])) fail("filtered-twin", `full request contexts ${JSON.stringify(users)}`);
+  sent = s.request("filtered-twin-copies", structuredClone(s.transcript));
+  users = sent.filter((m) => m.role === "user").map(contextOf);
+  if (!isDeepStrictEqual(users, ["older context", "newer context"])) fail("filtered-twin", `full copied request contexts ${JSON.stringify(users)}`);
+  s.close();
+}
+
 if (failures.length) {
   console.log(failures.join("\n"));
   process.exit(1);

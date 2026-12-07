@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -84,4 +85,28 @@ func TestLegacySecretaryJobNeverRuns(t *testing.T) {
 			t.Fatalf("legacy job's turn end: reply %+v run %+v", e.Reply, e.Run)
 		}
 	})
+}
+
+// Finding R3-2: a refusal's owner fan-out never addresses a removed
+// Secretary conversation, even when an older version stored the owner's
+// newest private row with biz<chat> in its chat column.
+func TestRefusalFanOutSkipsSecretaryChat(t *testing.T) {
+	r := newRig(t)
+	id := r.add(asBoss, `{"name":"a","schedule":{"every":"1h"},"to":"tg:-100","prompt":"p"}`)
+	for i, k := range []core.ConvKey{bossDM, {Interface: core.PlatformTelegram, Chat: "biz73"}} {
+		if _, _, err := r.st.AddInbound(core.Inbound{Conv: k, From: boss, Origin: core.OriginLive, Private: true, MsgID: "fan" + string(rune('a'+i)), Text: "synthetic"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	j := r.job(id)
+	var d Def
+	if err := json.Unmarshal([]byte(j.Def), &d); err != nil {
+		t.Fatal(err)
+	}
+	_, outs := r.s.refusal(j, d, store.Run{ID: 1, Job: id, Due: r.now}, "synthetic")
+	for _, o := range outs {
+		if core.RetiredSecretaryOrigin(o.Conv) {
+			t.Fatalf("refusal notice addressed to a Secretary conversation %+v", o.Conv)
+		}
+	}
 }

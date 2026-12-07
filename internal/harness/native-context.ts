@@ -12,10 +12,15 @@
 //   - untrusted history stays in the user role, out of the system prompt.
 // Identity: Pi user messages carry no ID (role, content, timestamp only), so
 // each user message that ends in this process is recorded in order, with its
-// context or none. A request's user messages pair with the records from the
-// newest back: same timestamp and text, and order among equal ones, so two
-// identical messages never share a context. Messages from before this
-// process pair with nothing and go out as stored.
+// context or none. A request's user message that is the very object that
+// ended pairs with its own record. The others pair by key (same timestamp
+// and text) with the records of that key not already paired, from the
+// newest back, so two identical messages never share a context. When a key
+// has several records and the request holds fewer such messages (a filtered
+// list kept only some of identical ones), which is which cannot be told:
+// none of them gets a context on that request, rather than a wrong one; the
+// records stay, and the next full request pairs them all again in order.
+// Messages from before this process pair with nothing and go out as stored.
 // Caps (UTF-8 bytes, entries) are decided once, as a message ends: a context
 // that does not fit is never attached, on any request. An attached context
 // is kept for the worker's life: a request that holds fewer messages (an
@@ -56,6 +61,8 @@ export default function (pi: any) {
   let bytes = 0;
   // Keys of the user messages the pending compaction summarizes away.
   let summarized: string[] = [];
+  // The live message objects that ended here, for exact pairing.
+  const byObject = new WeakMap<object, Entry>();
 
   const forget = (r: Entry) => {
     if (r.context !== undefined) {
@@ -95,6 +102,7 @@ export default function (pi: any) {
       records.splice(i, 1);
     }
     records.push(record);
+    if (message && typeof message === "object") byObject.set(message, record);
   });
 
   pi.on("session_before_compact", (event: any) => {
@@ -126,15 +134,32 @@ export default function (pi: any) {
     if (!records.length) return;
     const messages = event.messages;
     const pair: Entry[] = new Array(messages.length);
-    let j = records.length - 1;
-    for (let i = messages.length - 1; i >= 0 && j >= 0; i--) {
-      if (messages[i]?.role !== "user") continue;
+    const live = new Set(records);
+    const used = new Set<Entry>();
+    // The very objects that ended here pair with their own record.
+    for (let i = 0; i < messages.length; i++) {
+      if (messages[i]?.role !== "user" || !messages[i] || typeof messages[i] !== "object") continue;
+      const r = byObject.get(messages[i]);
+      if (r && live.has(r) && !used.has(r)) {
+        pair[i] = r;
+        used.add(r);
+      }
+    }
+    // The rest by key, per key: unpaired messages and unpaired records.
+    const byKey = new Map<string, { at: number[]; recs: Entry[] }>();
+    for (let i = 0; i < messages.length; i++) {
+      if (messages[i]?.role !== "user" || pair[i]) continue;
       const key = keyOf(messages[i]);
-      let k = j;
-      while (k >= 0 && records[k].key !== key) k--;
-      if (k < 0) continue; // from before this process
-      pair[i] = records[k];
-      j = k - 1;
+      const g = byKey.get(key) ?? { at: [], recs: [] };
+      g.at.push(i);
+      byKey.set(key, g);
+    }
+    for (const r of records) {
+      if (!used.has(r)) byKey.get(r.key)?.recs.push(r);
+    }
+    for (const { at, recs } of byKey.values()) {
+      if (recs.length > 1 && at.length < recs.length) continue; // ambiguous: attach none
+      for (let a = at.length - 1, k = recs.length - 1; a >= 0 && k >= 0; a--, k--) pair[at[a]] = recs[k];
     }
     let changed = false;
     const out = messages.map((message: any, i: number) => {

@@ -510,7 +510,7 @@ func (s *Scheduler) refusal(j store.Job, d Def, r store.Run, why string) (store.
 	outs := s.notices(j, d, false, text)
 	for _, key := range s.access.OwnerKeys() {
 		if p, err := core.ParsePrincipalKey(key); err == nil {
-			if k, ok, _ := s.st.PrivateChat(p); ok && !slices.ContainsFunc(outs, func(o core.Outbound) bool { return o.Conv == k }) {
+			if k, ok, _ := s.st.PrivateChat(p); ok && !core.RetiredSecretaryOrigin(k) && !slices.ContainsFunc(outs, func(o core.Outbound) bool { return o.Conv == k }) {
 				body := text
 				if k.Interface == core.PlatformTelegram {
 					body = strings.ReplaceAll(body, "**", "*")
