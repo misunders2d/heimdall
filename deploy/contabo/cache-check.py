@@ -411,12 +411,12 @@ def policy_counts(engine, events, text, rules=None, since=0):
                 channel = rule_n
             copies = len(rules)
     elif engine == "claude":
-        events = events[since:]
-        shapes = [e for e in events if e.get("type") == "api-request-shape"]
+        shapes = claude_shapes(events, since)
+        ev = events[since:]
         if shapes:
             counts = [shape_system(e).count(text) for e in shapes]
             channel, copies = next((c for c in counts if c != 1), 1), len(shapes)
-        for e in events:
+        for e in ev:
             if e.get("type") != "api-request-shape":
                 other += count_in(e, text)
         if rules is not None:
@@ -439,12 +439,33 @@ def shape_system(e):
     return "".join(b.get("text", "") for b in (e.get("shape") or {}).get("system") or [] if isinstance(b, dict))
 
 
+def claude_shapes(events, since=0):
+    """Claude api-request-shape entries used from event index since on.
+    Claude 2.1.337 logs api-request-shape once per unique shapeHash and
+    references it by shapeHash on later api-request events (e.g. a cached
+    relaunch resume with unchanged system prompt)."""
+    by_hash = {e.get("shapeHash"): e for e in events if e.get("type") == "api-request-shape" and e.get("shapeHash")}
+    out, seen_hashes = [], set()
+    for e in events[since:]:
+        t = e.get("type")
+        if t == "api-request-shape":
+            out.append(e)
+            if e.get("shapeHash"):
+                seen_hashes.add(e["shapeHash"])
+        elif t == "api-request":
+            h = e.get("shapeHash")
+            if h and h in by_hash and h not in seen_hashes:
+                out.append(by_hash[h])
+                seen_hashes.add(h)
+    return out
+
+
 def stale_count(engine, events, old, current, rules=None, since=0):
     """Copies of earlier policy text outside copies of current policy text."""
     inside = current.count(old)
     if engine == "claude":
         ev = events[since:]
-        shapes = [e for e in ev if e.get("type") == "api-request-shape"]
+        shapes = claude_shapes(events, since)
         ch = sum(max(0, shape_system(e).count(old) - inside * shape_system(e).count(current)) for e in shapes)
         rest = [e for e in ev if e.get("type") != "api-request-shape"]
         other = max(0, sum(count_in(e, old) for e in rest) - inside * sum(count_in(e, current) for e in rest))
@@ -552,14 +573,21 @@ def events_of(engine, sid, work):
 
 def relaunch_check(engine, turns):
     """(fails, lines): turn 3, after a relaunch with the same policy, read
-    from cache at least 90% of turn 2's last request."""
+    from cache at least 90% of the retained prefix. For Pi, native-context.ts
+    holds turn 2's ephemeral context in RAM only, so a cold process restart
+    reuses turn 1's whole prompt (system + tools + skills + policy + turn 1)."""
     if len(turns) < 3 or not turns[1]["requests"] or not turns[2]["requests"] or turns[1]["requests"][-1] is None or turns[2]["requests"][0] is None:
         return ["relaunch: turn 3 or its usage missing"], []
-    inp, read, write = turns[1]["requests"][-1]
+    if engine == "pi" and turns[0]["requests"] and turns[0]["requests"][0] is not None:
+        inp, read, write = turns[0]["requests"][0]
+        label = "turn 1's whole prompt"
+    else:
+        inp, read, write = turns[1]["requests"][-1]
+        label = "turn 2's last request"
     whole = inp if engine == "codex" else inp + read + (write or 0)
     got = turns[2]["requests"][0][1]
     need = int(0.9 * whole)
-    line = f"relaunch: turn 3 read {got} cached tokens; needs {need} (turn 2's last request {whole})"
+    line = f"relaunch: turn 3 read {got} cached tokens; needs {need} ({label} {whole})"
     return ([] if got >= need else [f"relaunch resume read {got} cached tokens, under {need}"]), [line]
 
 

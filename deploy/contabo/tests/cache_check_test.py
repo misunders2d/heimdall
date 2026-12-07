@@ -526,6 +526,27 @@ class Policy(unittest.TestCase):
         fails = self.gate("codex", ev, pol)
         self.assertTrue(any("prompt-hook" in f for f in fails), fails)
 
+    def test_claude_cached_relaunch_resolves_shape_by_hash(self):
+        ev = [
+            {"type": "api-request-shape", "shapeHash": "h1", "shape": {"system": [{"type": "text", "text": POLICY + "\n\n" + RULES}]}},
+            {"type": "api-request", "shapeHash": "h1"},
+        ]
+        since = len(ev)
+        # Turn 3 reuses shapeHash h1 without emitting a duplicate api-request-shape.
+        ev.append({"type": "api-request", "shapeHash": "h1"})
+        self.assertEqual(self.gate("claude", ev, POLICY, since), [])
+        # Unknown/missing shape still fails.
+        self.assertTrue(self.gate("claude", [{"type": "api-request", "shapeHash": "missing"}], POLICY, 0))
+
+    def test_pi_relaunch_checks_turn1_whole_prompt_prefix(self):
+        turns = [cc.turn(), cc.turn(), cc.turn()]
+        turns[0]["requests"] = [(43680, 0, 0)]
+        turns[1]["requests"] = [(220, 43520, 0), (5707, 43520, 0)]
+        turns[2]["requests"] = [(5700, 43520, 0)]
+        self.assertEqual(cc.relaunch_check("pi", turns)[0], [])
+        turns[2]["requests"] = [(40000, 1000, 0)]
+        self.assertTrue(cc.relaunch_check("pi", turns)[0])
+
 
 if __name__ == "__main__":
     unittest.main()
