@@ -59,7 +59,7 @@ func TestRecoverInterruptsRunningTurnsOnce(t *testing.T) {
 	d, _, _ := s.AddInbound(msg("4"))
 	// An employee turn: an owner run would continue instead.
 	turn, _ := s.StartTurn(conv, core.RoleEmployee, "x:u", "1", []int64{a.ID}, "")
-	if err := s.BindTurn(turn, 1, conv, "x:u", "omp", "sess"); err != nil {
+	if err := s.BindTurn(turn, 1, conv, "x:u", "omp", "sess", ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []int64{b.ID, c.ID, d.ID} {
@@ -458,5 +458,45 @@ func TestTurnReplyAndJobActivationAtomic(t *testing.T) {
 				t.Fatalf("partial commit job=%+v replies=%d", j, n)
 			}
 		})
+	}
+}
+
+// The policy hash follows its native session: kept for the same session,
+// set for a launch that carries one, cleared for another session with none
+// known, and restored with the previous binding when a launch fails.
+func TestSessionPolicyFollowsBinding(t *testing.T) {
+	s := open(t)
+	a, _, _ := s.AddInbound(msg("1"))
+	turn, _ := s.StartTurn(conv, core.RoleOwner, "x:u", "1", []int64{a.ID}, "")
+	policy := func() string {
+		p, err := s.SessionPolicy(conv, "x:u", "codex")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if err := s.LaunchTurn(turn, 1, conv, "x:u", "codex", "", "h1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BindTurn(turn, 1, conv, "x:u", "codex", "thread-a", "h1"); err != nil || policy() != "h1" {
+		t.Fatal(err, policy())
+	}
+	// The turn's end keeps the hash of the same session.
+	if _, err := s.EndTurn(turn, 1, conv, "x:u", TurnEnd{State: TurnDone, ItemState: InDone, Harness: "codex", Session: "thread-a", Clean: true}); err != nil || policy() != "h1" {
+		t.Fatal(err, policy())
+	}
+	b, _, _ := s.AddInbound(msg("2"))
+	turn, _ = s.StartTurn(conv, core.RoleOwner, "x:u", "2", []int64{b.ID}, "")
+	// A fresh launch under a new policy fails before ready: the previous
+	// binding comes back with its own hash.
+	if err := s.LaunchTurn(turn, 1, conv, "x:u", "codex", "", "h2"); err != nil || policy() != "h2" {
+		t.Fatal(err, policy())
+	}
+	if err := s.UnbindTurn(turn, 1, conv, "x:u", "codex", "thread-a", true, "h1", ""); err != nil || policy() != "h1" {
+		t.Fatal(err, policy())
+	}
+	// Another session ending with no hash known is unknown, never inherited.
+	if _, err := s.EndTurn(turn, 1, conv, "x:u", TurnEnd{State: TurnDone, ItemState: InDone, Harness: "codex", Session: "thread-b", Clean: true}); err != nil || policy() != "" {
+		t.Fatal(err, policy())
 	}
 }

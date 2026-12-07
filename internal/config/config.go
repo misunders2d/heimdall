@@ -34,21 +34,24 @@ type Config struct {
 	AccessDir         string          `json:"access_dir,omitempty"`
 	StandaloneAccess  bool            `json:"standalone_access,omitempty"` // non-hub installs only: legacy owners fallback
 	warnings          []string
-	Harness           harness.WarmConfig       `json:"harness,omitempty"`
-	OwnerSlack        *harness.OwnerSlack      `json:"owner_slack,omitempty"`
-	Commands          *Commands                `json:"commands,omitempty"`
-	DataDir           string                   `json:"data_dir"`
-	Mode              core.Mode                `json:"mode"`
-	Owners            []string                 `json:"owners"` // principal keys, platform:id; everyone else is non-root
-	HarnessOrder      []string                 `json:"harness_order,omitempty"`
-	MaxParallel       int                      `json:"max_parallel,omitempty"`
-	RunAs             map[core.Role]core.RunAs `json:"run_as"`
-	Slack             *Slack                   `json:"slack,omitempty"`
-	Telegram          *Telegram                `json:"telegram,omitempty"`
-	PromptGuard       *PromptGuard             `json:"prompt_guard,omitempty"`
-	Scheduler         *Scheduler               `json:"scheduler,omitempty"`
-	Durable           *Durable                 `json:"durable,omitempty"`
-	RetentionDays     *int                     `json:"retention_days,omitempty"` // stored message text kept this long; default 30, 0 = forever
+	Harness           harness.WarmConfig  `json:"harness,omitempty"`
+	OwnerSlack        *harness.OwnerSlack `json:"owner_slack,omitempty"`
+	Commands          *Commands           `json:"commands,omitempty"`
+	DataDir           string              `json:"data_dir"`
+	// PolicyFile is the owner's policy (APPEND_SYSTEM.md), injected ahead
+	// of every launch's session rules on every engine but AGY.
+	PolicyFile    string                   `json:"policy_file,omitempty"`
+	Mode          core.Mode                `json:"mode"`
+	Owners        []string                 `json:"owners"` // principal keys, platform:id; everyone else is non-root
+	HarnessOrder  []string                 `json:"harness_order,omitempty"`
+	MaxParallel   int                      `json:"max_parallel,omitempty"`
+	RunAs         map[core.Role]core.RunAs `json:"run_as"`
+	Slack         *Slack                   `json:"slack,omitempty"`
+	Telegram      *Telegram                `json:"telegram,omitempty"`
+	PromptGuard   *PromptGuard             `json:"prompt_guard,omitempty"`
+	Scheduler     *Scheduler               `json:"scheduler,omitempty"`
+	Durable       *Durable                 `json:"durable,omitempty"`
+	RetentionDays *int                     `json:"retention_days,omitempty"` // stored message text kept this long; default 30, 0 = forever
 }
 
 // DefaultRetentionDays is how long stored message text is kept when
@@ -223,6 +226,9 @@ func Load(path string) (*Config, error) {
 	if err = c.validateAuthority(); err != nil {
 		return nil, err
 	}
+	if err = c.validatePolicy(); err != nil {
+		return nil, err
+	}
 	for _, w := range c.warnings {
 		log.Print("config: " + w)
 	}
@@ -247,6 +253,9 @@ func CheckFile(path string) ([]string, error) {
 	if err := c.validateAuthority(); err != nil {
 		return nil, err
 	}
+	if err := c.validatePolicy(); err != nil {
+		return nil, err
+	}
 	return c.warnings, nil
 }
 
@@ -266,6 +275,16 @@ func parse(raw []byte, staged bool) (*Config, error) {
 	return &c, nil
 }
 
+// validatePolicy fails closed on a configured policy_file that is missing,
+// unreadable, not a regular file, empty, not UTF-8 or over harness.MaxPolicy.
+func (c *Config) validatePolicy() error {
+	if c.PolicyFile == "" {
+		return nil
+	}
+	_, err := harness.ReadPolicy(c.PolicyFile)
+	return err
+}
+
 func (c *Config) fill(staged bool) error {
 	// Every engine with an employee launch boundary may be listed; which are
 	// enabled is the owner's per-engine decision after the hub probe.
@@ -281,6 +300,16 @@ func (c *Config) fill(staged bool) error {
 	}
 	if c.DataDir == "" {
 		return errors.New("data_dir is required")
+	}
+	if c.PolicyFile != "" {
+		p, err := expandHome(c.PolicyFile)
+		if err != nil {
+			return err
+		}
+		if !filepath.IsAbs(p) {
+			return errors.New("policy_file must be an absolute path")
+		}
+		c.PolicyFile = p
 	}
 	dir, err := expandHome(c.DataDir)
 	if err != nil {

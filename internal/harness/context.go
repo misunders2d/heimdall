@@ -124,15 +124,18 @@ func lookupContext(in io.Reader) (string, error) {
 }
 
 func prepareContext(s Spec, args []string) (string, []string, error) {
-	if s.Harness == "omp" && s.Instructions != "" {
+	// One --append-system-prompt carries the policy and the session rules
+	// together (sessionRules), never two flags.
+	rules := s.sessionRules()
+	if s.Harness == "omp" && rules != "" {
 		// OMP takes the session rules like Pi (--append-system-prompt,
 		// verified on omp 19.4.4); its turn context stays in the prompt.
-		return "", append(args, "--append-system-prompt", s.Instructions), nil
+		return "", append(args, "--append-system-prompt", rules), nil
 	}
 	if s.Harness != "pi" && s.Harness != "claude" {
 		return "", args, nil
 	}
-	if s.Context == "" && s.Instructions == "" && s.WarmContext == nil && !s.RecordClaudeTools {
+	if s.Context == "" && rules == "" && s.WarmContext == nil && !s.RecordClaudeTools {
 		return "", args, nil
 	}
 	parent := ""
@@ -152,8 +155,8 @@ func prepareContext(s Spec, args []string) (string, []string, error) {
 	if _, err := stageContext(dir, s.Prompt, s.Context); err != nil {
 		return "", nil, err
 	}
-	if s.Instructions != "" {
-		args = append(args, "--append-system-prompt", s.Instructions)
+	if rules != "" {
+		args = append(args, "--append-system-prompt", rules)
 	}
 	if s.Harness == "pi" {
 		path := filepath.Join(dir, "context.ts")

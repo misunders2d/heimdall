@@ -193,6 +193,10 @@ ALTER TABLE turns ADD COLUMN background TEXT NOT NULL DEFAULT '';`,
 	// A pause committed before a dispatched scheduled run's turn existed:
 	// the run never launches, even if the job is resumed meanwhile.
 	`ALTER TABLE job_runs ADD COLUMN fenced INTEGER NOT NULL DEFAULT 0;`,
+	// The owner's policy (hash) a native session was launched with. Codex
+	// keeps a thread's first developer instructions on thread/resume, so a
+	// thread with another policy starts fresh instead.
+	`ALTER TABLE sessions ADD COLUMN policy TEXT NOT NULL DEFAULT '';`,
 }
 
 // inExtra is the inbound extra column: what the interface added beyond the
@@ -432,19 +436,20 @@ func (s *Store) StartTurn(conv core.ConvKey, role core.Role, who, replyTo string
 // session in progress (not clean) until the turn ends. It runs when a cold
 // launch acquires its native ID and again once the turn is ready.
 // ErrStaleAttempt: the attempt is no longer current; nothing is written.
-func (s *Store) BindTurn(turn int64, attempt int, conv core.ConvKey, who, harness, session string) error {
-	return s.bind(turn, attempt, conv, who, harness, session, false)
+// policy is the hash of the owner's policy the launch carries ("" none).
+func (s *Store) BindTurn(turn int64, attempt int, conv core.ConvKey, who, harness, session, policy string) error {
+	return s.bind(turn, attempt, conv, who, harness, session, policy, false)
 }
 
 // LaunchTurn is BindTurn at the launch boundary, before the harness gets
 // any input: ErrFenced when a stop, reset or job change fenced the turn, or
 // a scheduled run's job may no longer start it (a pause lets a launched
 // attempt finish, never start). It ends a wait to retry (retry_at).
-func (s *Store) LaunchTurn(turn int64, attempt int, conv core.ConvKey, who, harness, session string) error {
-	return s.bind(turn, attempt, conv, who, harness, session, true)
+func (s *Store) LaunchTurn(turn int64, attempt int, conv core.ConvKey, who, harness, session, policy string) error {
+	return s.bind(turn, attempt, conv, who, harness, session, policy, true)
 }
 
-func (s *Store) bind(turn int64, attempt int, conv core.ConvKey, who, harness, session string, fence bool) error {
+func (s *Store) bind(turn int64, attempt int, conv core.ConvKey, who, harness, session, policy string, fence bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -458,7 +463,7 @@ func (s *Store) bind(turn int64, attempt int, conv core.ConvKey, who, harness, s
 	if err := one(tx.Exec(`UPDATE turns SET harness=?,next_harness=?,retry_at=CASE WHEN ? THEN 0 ELSE retry_at END WHERE id=? AND attempt=? AND state=?`, harness, harness, fence, turn, attempt, TurnRunning)); err != nil {
 		return err
 	}
-	if err := saveSession(tx, conv, who, harness, session, false); err != nil {
+	if err := saveSession(tx, conv, who, harness, session, false, policy); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -494,8 +499,9 @@ func launchable(tx *sql.Tx, turn int64) error {
 
 // UnbindTurn undoes BindTurn for a harness that failed before its attempt
 // was ready, so nothing can have happened: the session gets back its
-// previous binding, and the turn its engine bound before (bound).
-func (s *Store) UnbindTurn(turn int64, attempt int, conv core.ConvKey, who, harness, prevSession string, prevClean bool, bound string) error {
+// previous binding (with its policy), and the turn its engine bound before
+// (bound).
+func (s *Store) UnbindTurn(turn int64, attempt int, conv core.ConvKey, who, harness, prevSession string, prevClean bool, prevPolicy, bound string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -504,7 +510,7 @@ func (s *Store) UnbindTurn(turn int64, attempt int, conv core.ConvKey, who, harn
 	if err := one(tx.Exec(`UPDATE turns SET harness=? WHERE id=? AND harness=? AND attempt=? AND state=?`, bound, turn, harness, attempt, TurnRunning)); err != nil {
 		return err
 	}
-	if err := saveSession(tx, conv, who, harness, prevSession, prevClean); err != nil {
+	if err := saveSession(tx, conv, who, harness, prevSession, prevClean, prevPolicy); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -621,7 +627,7 @@ func (s *Store) EndTurn(turn int64, attempt int, conv core.ConvKey, who string, 
 		if e.PreserveSession {
 			_, err = tx.Exec(`UPDATE sessions SET clean=? WHERE iface=? AND chat=? AND thread=? AND principal=? AND harness=? AND native_id=?`, clean, conv.Interface, conv.Chat, conv.Thread, who, e.Harness, e.Session)
 		} else {
-			err = saveSession(tx, conv, who, e.Harness, e.Session, clean)
+			err = saveSession(tx, conv, who, e.Harness, e.Session, clean, "")
 		}
 		if err != nil {
 			return 0, err
@@ -664,10 +670,13 @@ func (s *Store) EndTurn(turn int64, attempt int, conv core.ConvKey, who string, 
 	return replyID, tx.Commit()
 }
 
-func saveSession(tx *sql.Tx, conv core.ConvKey, who, harness, id string, clean bool) error {
-	_, err := tx.Exec(`INSERT INTO sessions(iface,chat,thread,principal,harness,native_id,clean,updated_at) VALUES(?,?,?,?,?,?,?,?)
-ON CONFLICT(iface,chat,thread,principal,harness) DO UPDATE SET native_id=excluded.native_id,clean=excluded.clean,updated_at=excluded.updated_at`,
-		conv.Interface, conv.Chat, conv.Thread, who, harness, id, clean, now())
+// saveSession binds a native session. policy is the policy hash it was
+// launched with; "" keeps the stored one for the same session and clears it
+// for another (unknown: a Codex thread then starts fresh).
+func saveSession(tx *sql.Tx, conv core.ConvKey, who, harness, id string, clean bool, policy string) error {
+	_, err := tx.Exec(`INSERT INTO sessions(iface,chat,thread,principal,harness,native_id,clean,updated_at,policy) VALUES(?,?,?,?,?,?,?,?,?)
+ON CONFLICT(iface,chat,thread,principal,harness) DO UPDATE SET policy=CASE WHEN excluded.policy<>'' THEN excluded.policy WHEN sessions.native_id=excluded.native_id THEN sessions.policy ELSE '' END,native_id=excluded.native_id,clean=excluded.clean,updated_at=excluded.updated_at`,
+		conv.Interface, conv.Chat, conv.Thread, who, harness, id, clean, now(), policy)
 	return err
 }
 
@@ -687,6 +696,18 @@ func (s *Store) Session(conv core.ConvKey, who, harness string) (id string, clea
 		return "", false, nil
 	}
 	return id, clean, err
+}
+
+// SessionPolicy is the policy hash the session bound to (conv, caller,
+// harness) was launched with; "" when unknown or none.
+func (s *Store) SessionPolicy(conv core.ConvKey, who, harness string) (string, error) {
+	var policy string
+	err := s.db.QueryRow(`SELECT policy FROM sessions WHERE iface=? AND chat=? AND thread=? AND principal=? AND harness=?`,
+		conv.Interface, conv.Chat, conv.Thread, who, harness).Scan(&policy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return policy, err
 }
 
 // EarlierSession finds the newest binding for this caller only. A resumed

@@ -2251,7 +2251,7 @@ func TestSessionPointerScopesAndUncleanPrevious(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.st.BindTurn(bound, 1, k, owner, "pi", id); err != nil {
+	if err := e.st.BindTurn(bound, 1, k, owner, "pi", id, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.sessionPointer(tr, "pi", harness.Session{}, l, false); !strings.Contains(got, dir) {
@@ -2273,7 +2273,7 @@ func TestSessionPointerScopesAndUncleanPrevious(t *testing.T) {
 	if err := os.WriteFile(newPath, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.st.BindTurn(bound, 1, k, owner, "codex", newID); err != nil {
+	if err := e.st.BindTurn(bound, 1, k, owner, "codex", newID, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.sessionPointer(tr, "pi", harness.Session{}, l, false); !strings.Contains(got, newPath) || strings.Contains(got, dir) {

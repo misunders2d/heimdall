@@ -60,6 +60,8 @@ type Accounts interface {
 }
 
 type Options struct {
+	// Policy is the owner's policy file (APPEND_SYSTEM.md); nil for none.
+	Policy            *harness.Policy
 	EmployeeHarnesses []string
 	Harness           harness.WarmConfig
 	OwnerSlack        *harness.OwnerSlack
@@ -1901,13 +1903,28 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			launch.Dir = dir.Path()
 		}
 		sess := harness.Session{}
+		// One policy snapshot per attempt: what the launch carries, its warm
+		// fingerprint and the hash recorded with its session. AGY loads the
+		// owner's files itself and takes none.
+		var policy harness.PolicySnapshot
+		if h != "agy" {
+			policy = c.r.opt.Policy.Current()
+		}
 		// Capture a retained process BEFORE reading clean state. A native
 		// start after the snapshot cannot silently turn into a cold resume.
 		retainedID, retainedWorker := c.r.warm.RetainedSession(c.key, t.who, h)
 		prev, clean, err := c.r.store.Session(c.key, t.who, h)
+		prevPolicy, stale := "", false
+		if err == nil && prev != "" {
+			prevPolicy, err = c.r.store.SessionPolicy(c.key, t.who, h)
+			// Codex keeps a thread's first developer instructions on
+			// thread/resume: a thread launched with another policy (or
+			// before one was configured) starts fresh, with the pointer.
+			stale = h == "codex" && policy.Hash != "" && prevPolicy != policy.Hash
+		}
 		liveID := ""
 		var liveWorker *harness.Run
-		if err == nil && prev != "" {
+		if err == nil && prev != "" && !stale {
 			if clean && retainedID == prev {
 				liveID, liveWorker = retainedID, retainedWorker
 			} else if !clean {
@@ -1919,6 +1936,10 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		case err != nil:
 			notes = append(notes, h+": session lookup failed: "+err.Error())
 			continue
+		case stale:
+			sess.ID = harness.NewSessionID(h)
+			// Engine internals: the service log only, never the chat.
+			c.r.log.Printf("turn %d in %s: new %s session: the owner's policy changed since it began", t.id, c.key, h)
 		case t.cont != nil && h == t.cont.prev && t.cont.session != "" && t.cont.session == prev && t.cont.record.Path != "":
 			// The same engine reopens the cut-off attempt's own session.
 			sess, resumed = harness.Session{ID: prev, Resume: true, RecoveryPath: t.cont.record.Path}, true
@@ -1947,7 +1968,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		// Mark the native binding in progress before handing it input: the
 		// launch boundary, where a committed stop, reset or job change ends
 		// the run instead (one fence for every attempt).
-		if err := c.r.store.LaunchTurn(t.id, attempt, c.key, t.who, h, sess.ID); err != nil {
+		if err := c.r.store.LaunchTurn(t.id, attempt, c.key, t.who, h, sess.ID, policy.Hash); err != nil {
 			fenced = errors.Is(err, store.ErrFenced) || errors.Is(err, store.ErrStaleAttempt)
 			notes = append(notes, "turn not recordable, so it did not run: "+err.Error())
 			break
@@ -2069,7 +2090,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			}
 		}
 		progress, notify = guarded(c.r, "harness progress", progress), guarded(c.r, "harness notice", notify)
-		spec := harness.Spec{SchedulerControl: t.job == nil && !batch[0].row.MCPControl && batch[0].row.Origin == core.OriginLive || t.job != nil && t.role == core.RoleOwner, StartContext: t.startCtx, LiveWorkerOnly: liveWorker, MCPNotify: notify, OwnerSlack: c.r.opt.OwnerSlack, Harness: h, Prompt: nativePrompt, Instructions: instructions, Context: turnContext, Images: images, Session: sess, Launch: launch, Caller: caller, Log: logf, Progress: progress}
+		spec := harness.Spec{SchedulerControl: t.job == nil && !batch[0].row.MCPControl && batch[0].row.Origin == core.OriginLive || t.job != nil && t.role == core.RoleOwner, StartContext: t.startCtx, LiveWorkerOnly: liveWorker, MCPNotify: notify, OwnerSlack: c.r.opt.OwnerSlack, Harness: h, Prompt: nativePrompt, Instructions: instructions, Policy: policy, Context: turnContext, Images: images, Session: sess, Launch: launch, Caller: caller, Log: logf, Progress: progress}
 		spec.RecordClaudeTools = h == "claude" && (ownerLive(batch[0]) || t.durable)
 		if (liveOwnerChat(t, batch[0].row) || t.durable) && (h == "codex" || h == "omp" || h == "claude" || h == "pi") {
 			// The native ID is recorded, fenced by this attempt, before the
@@ -2078,7 +2099,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 				if id == sess.ID {
 					return nil
 				}
-				return c.r.store.BindTurn(t.id, attempt, c.key, t.who, h, id)
+				return c.r.store.BindTurn(t.id, attempt, c.key, t.who, h, id, policy.Hash)
 			}
 		}
 		if t.review != nil {
@@ -2155,13 +2176,13 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			live, err := c.r.store.SlackWatch(target.Chat, target.Thread)
 			if err != nil || !live.Matches(t.review.SlackWork.Watch.Ref()) {
 				refused = true
-				c.unbind(t, attempt, h, prev, clean, bound)
+				c.unbind(t, attempt, h, prev, clean, prevPolicy, bound)
 				break
 			}
 		}
 		run, err := c.startCandidate(ctx, t, spec)
 		if err != nil {
-			c.unbind(t, attempt, h, prev, clean, bound)
+			c.unbind(t, attempt, h, prev, clean, prevPolicy, bound)
 			if t.stopped.Load() || t.startCtx != nil && t.startCtx.Err() != nil {
 				break
 			}
@@ -2180,7 +2201,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		}
 		select {
 		case <-run.Ready():
-			c.commit(ctx, t, h, run, notes, startFailed, attempt)
+			c.commit(ctx, t, h, run, notes, startFailed, attempt, policy.Hash)
 			return
 		default:
 		}
@@ -2195,12 +2216,12 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			// It answered, or asked for an approval, without signalling
 			// ready first: it took the turn, so side effects were possible
 			// and no other harness may run it.
-			c.commit(ctx, t, h, run, notes, startFailed, attempt)
+			c.commit(ctx, t, h, run, notes, startFailed, attempt, policy.Hash)
 			return
 		}
 		<-run.Exited()
 		if !res.Cause.Limited() {
-			c.unbind(t, attempt, h, prev, clean, bound)
+			c.unbind(t, attempt, h, prev, clean, prevPolicy, bound)
 		}
 		if res.Cancelled && !res.Cause.Limited() {
 			break
@@ -2223,7 +2244,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 
 // commit ends the turn's attempt with harness h's outcome: h took the
 // attempt, so no other harness runs it.
-func (c *conv) commit(ctx context.Context, t *turn, h string, run *harness.Run, notes, startFailed []string, attempt int) {
+func (c *conv) commit(ctx context.Context, t *turn, h string, run *harness.Run, notes, startFailed []string, attempt int, policy string) {
 	if t.job != nil {
 		// Past the side-effect boundary.
 		if err := c.r.store.TurnReady(t.id, attempt); err != nil {
@@ -2231,7 +2252,7 @@ func (c *conv) commit(ctx context.Context, t *turn, h string, run *harness.Run, 
 		}
 	}
 	c.observe(ctx, t, "progress", harness.Progress{Phase: "running"})
-	if err := c.r.store.BindTurn(t.id, attempt, c.key, t.who, h, run.SessionID()); err != nil {
+	if err := c.r.store.BindTurn(t.id, attempt, c.key, t.who, h, run.SessionID(), policy); err != nil {
 		// The session is already recorded as in progress.
 		c.r.log.Printf("turn %d: native session ID not recorded: %v", t.id, err)
 	}
@@ -2264,8 +2285,8 @@ func (c *conv) sessionPointer(t *turn, h string, sess harness.Session, launch ha
 // ready, and the turn's engine to the one bound before (bound). If that
 // cannot be recorded the session stays not resumable, which only costs a
 // fresh session.
-func (c *conv) unbind(t *turn, attempt int, h, prev string, clean bool, bound string) {
-	if err := c.r.store.UnbindTurn(t.id, attempt, c.key, t.who, h, prev, clean, bound); err != nil {
+func (c *conv) unbind(t *turn, attempt int, h, prev string, clean bool, prevPolicy, bound string) {
+	if err := c.r.store.UnbindTurn(t.id, attempt, c.key, t.who, h, prev, clean, prevPolicy, bound); err != nil {
 		c.r.log.Printf("turn %d: %s session binding not restored: %v", t.id, h, err)
 	}
 }

@@ -186,7 +186,12 @@ func TestClaudeLeaseAccessOnly(t *testing.T) {
 	if envValue(env, "CLAUDE_CONFIG_DIR") != dir || envValue(env, "ENABLE_CLAUDEAI_MCP_SERVERS") != "false" {
 		t.Fatal(env)
 	}
-	if target, _ := os.Readlink(filepath.Join(dir, "CLAUDE.md")); target != SharedRoot+"/AGENTS.md" {
+	// No CLAUDE.md: AGENTS.md reaches employee Claude once, in its system
+	// prompt (policy launches), never also as a memory file.
+	if _, err := os.Lstat(filepath.Join(dir, "CLAUDE.md")); !os.IsNotExist(err) {
+		t.Fatal("lease carries CLAUDE.md", err)
+	}
+	if target, _ := os.Readlink(filepath.Join(dir, "skills")); target != SharedRoot+"/skills" {
 		t.Fatal(target)
 	}
 	// No owner settings, hooks, plugins or skills: every lease entry is a

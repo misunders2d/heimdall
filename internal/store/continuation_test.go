@@ -12,7 +12,7 @@ func TestStartContinuationIsAtomicAndRecoverable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.BindTurn(id, 1, conv, who, "claude", "native"); err != nil {
+	if err = s.BindTurn(id, 1, conv, who, "claude", "native", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.EndTurn(id, 1, conv, who, TurnEnd{State: TurnDone, ItemState: InDone, Harness: "claude", Session: "native", Clean: true}); err != nil {
