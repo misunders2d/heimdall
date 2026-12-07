@@ -172,6 +172,23 @@ const (
 	OriginCommitment = "commitment"
 )
 
+// RetiredSecretaryThread reports a conversation of the removed Telegram
+// Secretary Mode (owner, 2026-12-06): thread biz<chat> of the owner's DM,
+// where a contact's text ran as the owner. Rows older versions stored there
+// (origin live or secretary) are settled at startup without running, never
+// count as the owner's private ingress, and nothing new is accepted there.
+func RetiredSecretaryThread(k ConvKey) bool {
+	return k.Interface == PlatformTelegram && strings.HasPrefix(k.Thread, "biz")
+}
+
+// RetiredSecretaryOrigin reports where a job created by the removed
+// Secretary Mode was stored as created (its thread, or in some older rows
+// its chat, biz<chat>). Such a job never runs or delivers, to any
+// destination: it is fenced at startup and before every dispatch.
+func RetiredSecretaryOrigin(k ConvKey) bool {
+	return RetiredSecretaryThread(k) || k.Interface == PlatformTelegram && strings.HasPrefix(k.Chat, "biz")
+}
+
 // Inbound is one message from an interface.
 type Inbound struct {
 	// ConversationWork marks ordinary Slack text offered under a configured rule.
@@ -356,6 +373,8 @@ func (in Inbound) Validate() error {
 		return errors.New("inbound message without verified sender")
 	case in.Origin != OriginLive && in.Origin != OriginScheduled && in.Origin != OriginCommitment:
 		return fmt.Errorf("inbound message with unknown origin %q", in.Origin)
+	case RetiredSecretaryThread(in.Conv):
+		return errors.New("message in a retired Telegram Secretary conversation")
 	case (in.Origin == OriginCommitment) != (in.Review != nil):
 		return errors.New("commitment review without its binding")
 	case in.Review != nil && (in.Run != nil || in.Conv.Chat != ReviewChat(in.Review.Issue) || in.MsgID != in.Review.Key || in.Conv.Interface != in.Review.Target.Interface):

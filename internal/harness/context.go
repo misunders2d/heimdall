@@ -124,6 +124,11 @@ func lookupContext(in io.Reader) (string, error) {
 }
 
 func prepareContext(s Spec, args []string) (string, []string, error) {
+	if s.Harness == "omp" && s.Instructions != "" {
+		// OMP takes the session rules like Pi (--append-system-prompt,
+		// verified on omp 19.4.4); its turn context stays in the prompt.
+		return "", append(args, "--append-system-prompt", s.Instructions), nil
+	}
 	if s.Harness != "pi" && s.Harness != "claude" {
 		return "", args, nil
 	}

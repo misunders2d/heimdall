@@ -221,9 +221,9 @@ func TestScheduledNoteInNativeMessage(t *testing.T) {
 	want(t, e.reply(), `last="[Scheduled job: if there is nothing new to report, answer exactly NO_UPDATE`, frameSch[:len(`scheduled job \"`)])
 }
 
-// Native prompt hooks see only the human message. Job instructions still
-// reach the model through turn context on a fresh interactive session.
-func TestJobNoteInFirstTurnContext(t *testing.T) {
+// Native prompt hooks see only the human message. Job instructions reach
+// the model as session rules (Instructions), identical on every turn.
+func TestJobNoteInInstructions(t *testing.T) {
 	for _, h := range []string{"pi", "claude"} {
 		t.Run(h, func(t *testing.T) {
 			e := schedEnv(t, []string{h}, h)
@@ -233,17 +233,17 @@ func TestJobNoteInFirstTurnContext(t *testing.T) {
 			if len(in) != 2 {
 				t.Fatalf("inputs %+v", in)
 			}
-			if in[0].Text != "hello" || !strings.Contains(in[0].Context, scheduler.OwnerNote) {
-				t.Fatalf("%s first input text %q context %q", h, in[0].Text, in[0].Context)
+			if in[0].Text != "hello" || !strings.Contains(in[0].Instructions, scheduler.OwnerNote) {
+				t.Fatalf("%s first input text %q instructions %q", h, in[0].Text, in[0].Instructions)
 			}
-			if strings.Contains(in[1].Text+in[1].Context, "Heimdall jobs:") {
-				t.Fatalf("note repeated: %q %q", in[1].Text, in[1].Context)
+			if in[1].Instructions != in[0].Instructions || strings.Contains(in[1].Text+in[1].Context, "Heimdall jobs:") {
+				t.Fatalf("session rules changed or leaked into the turn: %+v", in[1])
 			}
 			id := e.addJob(`{"name":"nightly","schedule":{"every":"1h"},"prompt":"check things"}`)
 			e.ask(ownerDM, "!job run "+id)
 			e.reply()
 			in = fakeharness.Inputs(e.state)
-			if last := in[len(in)-1]; !strings.Contains(last.Text, "check things") || strings.Contains(last.Text+last.Context, "Heimdall jobs:") {
+			if last := in[len(in)-1]; !strings.Contains(last.Text, "check things") || strings.Contains(last.Text+last.Context+last.Instructions, "Heimdall jobs:") {
 				t.Fatalf("scheduled input %+v", last)
 			}
 		})
@@ -276,7 +276,7 @@ func TestEmployeeJobNoteEveryTurn(t *testing.T) {
 		t.Fatalf("inputs %+v", in)
 	}
 	for i, x := range in {
-		if !strings.Contains(x.Text+x.Context, scheduler.Note) || strings.Contains(x.Text+x.Context, scheduler.OwnerNote) {
+		if !strings.Contains(x.Instructions, scheduler.Note) || strings.Contains(x.Instructions, scheduler.OwnerNote) || strings.Contains(x.Text+x.Context, "Heimdall jobs:") {
 			t.Fatalf("employee input %d text %q context %q", i, x.Text, x.Context)
 		}
 	}
@@ -330,12 +330,14 @@ func TestScheduledFailureAndUnverifiedNotices(t *testing.T) {
 
 func TestJobDraftConfirmAndNote(t *testing.T) {
 	e := schedEnv(t, []string{"omp"}, "omp")
-	// The first message of a fresh session carries the note; later ones not.
-	if out := e.ask(ownerDM, "hello"); !strings.Contains(out.Text, `head="[Heimdall jobs:`) {
-		t.Fatalf("no note in a fresh session: %q", out.Text)
+	// The note is a session rule (OMP: --append-system-prompt), the same on
+	// every turn and never in the prompt.
+	if out := e.ask(ownerDM, "hello"); strings.Contains(out.Text, "Heimdall jobs:") {
+		t.Fatalf("note in the prompt: %q", out.Text)
 	}
-	if out := e.ask(ownerDM, "again"); strings.Contains(out.Text, "Heimdall jobs:") {
-		t.Fatalf("note repeated: %q", out.Text)
+	e.ask(ownerDM, "again")
+	if in := fakeharness.Inputs(e.state); len(in) != 2 || !strings.Contains(in[0].Instructions, scheduler.OwnerNote) || in[1].Instructions != in[0].Instructions {
+		t.Fatalf("session rules: %+v", in)
 	}
 	block := "Sure.\n```heimdall-job\n{\"name\":\"standup\",\"schedule\":{\"cron\":[\"0 9 * * MON-FRI\"]},\"prompt\":\"summarize\"}\n```"
 	answer := e.ask(ownerDM, say(block))

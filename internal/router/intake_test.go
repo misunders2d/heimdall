@@ -107,7 +107,7 @@ func TestOwnerRequestAdmitsDurableTaskWithoutWork(t *testing.T) {
 	// A plain question: answered, told about tasks, nothing admitted.
 	e.askBoss("what is the PO number?")
 	in := fakeharness.Inputs(e.state)
-	if len(in) != 1 || !strings.Contains(in[0].Context, scheduler.TaskNote) {
+	if len(in) != 1 || !strings.Contains(in[0].Instructions, scheduler.TaskNote) {
 		t.Fatalf("owner turn not told about tasks: %+v", in)
 	}
 	if views, err := rt.Views(); err != nil || len(views) != 0 {
@@ -161,7 +161,7 @@ func TestOwnerRequestAdmitsDurableTaskWithoutWork(t *testing.T) {
 	if len(recs) != 2 || recs[1].Text != recs[0].Text {
 		t.Fatalf("retried request not answered from its record: %+v", recs)
 	}
-	if in := fakeharness.Inputs(e.state); !strings.Contains(in[len(in)-1].Context, scheduler.TaskNote) {
+	if in := fakeharness.Inputs(e.state); !strings.Contains(in[len(in)-1].Instructions, scheduler.TaskNote) {
 		t.Fatalf("resumed owner request not told about tasks: %+v", in[len(in)-1])
 	}
 	// The same commitment under a new request_id is the existing task, not
@@ -186,7 +186,7 @@ func TestOwnerRequestAdmitsDurableTaskWithoutWork(t *testing.T) {
 func TestTaskNoteOnlyForOwnerIntake(t *testing.T) {
 	e := schedEnv(t, []string{"claude"}, "claude")
 	e.ask(ownerDM, "hello")
-	if in := fakeharness.Inputs(e.state); len(in) != 1 || strings.Contains(in[0].Text+in[0].Context, "Heimdall tasks:") || !strings.Contains(in[0].Context, scheduler.OwnerNote) {
+	if in := fakeharness.Inputs(e.state); len(in) != 1 || strings.Contains(in[0].Text+in[0].Context+in[0].Instructions, "Heimdall tasks:") || !strings.Contains(in[0].Instructions, scheduler.OwnerNote) {
 		t.Fatalf("note without intake: %+v", in)
 	}
 
@@ -205,15 +205,15 @@ func TestTaskNoteOnlyForOwnerIntake(t *testing.T) {
 	if len(in) != 3 {
 		t.Fatalf("inputs %+v", in)
 	}
-	if !strings.Contains(in[0].Context, scheduler.TaskNote) {
+	if !strings.Contains(in[0].Instructions, scheduler.TaskNote) {
 		t.Fatalf("owner new session not told: %+v", in[0])
 	}
-	if s := in[1].Text + in[1].Context; strings.Contains(s, "Heimdall tasks:") || !strings.Contains(s, "Heimdall jobs:") {
+	if s := in[1].Text + in[1].Context + in[1].Instructions; strings.Contains(s, "Heimdall tasks:") || !strings.Contains(s, "Heimdall jobs:") {
 		t.Fatalf("employee told about tasks: %q", s)
 	}
-	// The same session's next owner request is told again (sessions from
-	// before intake must not miss it); the jobs note stays first-only.
-	if s := in[2].Text + in[2].Context; !strings.Contains(s, scheduler.TaskNote) || strings.Contains(s, "Heimdall jobs:") {
-		t.Fatalf("resumed owner request: %q", s)
+	// The session rules are the same on every owner turn (byte-identical
+	// Instructions keep the provider's cached prefix), never in the prompt.
+	if in[2].Instructions != in[0].Instructions || strings.Contains(in[2].Text+in[2].Context, "Heimdall jobs:") {
+		t.Fatalf("resumed owner request: %+v", in[2])
 	}
 }

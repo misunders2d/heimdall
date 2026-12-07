@@ -46,9 +46,14 @@ const (
 // native run, so it must not be sent again as a follow-up.
 func (o SteerOutcome) HandedOver() bool { return o == SteerAccepted || o == SteerUnknown }
 
+// MaxAnswer is the reply text Heimdall keeps from a turn (bytes); longer
+// answers are cut. Anything that must arrive whole, such as a checkpoint
+// result block, has to fit it.
+const MaxAnswer = 256 << 10
+
 const (
-	maxAnswer = 256 << 10 // reply text kept
-	lineMax   = 4 << 20   // one native protocol line
+	maxAnswer = MaxAnswer
+	lineMax   = 4 << 20 // one native protocol line
 )
 
 // ExitGrace bounds how long a harness process may keep running after its
@@ -83,7 +88,7 @@ var defs = map[string]def{
 	"pi":     {bin: "pi", args: []string{"--mode", "rpc"}, style: sessionDir, steer: true},
 	"claude": {bin: "claude", args: []string{"-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--replay-user-messages", "--permission-mode", "auto"}, style: sessionID, steer: true},
 	"codex":  {bin: "codex", args: []string{"app-server"}, style: sessionThread, steer: true},
-	"agy":    {bin: "agy", args: []string{"-p", "--mode", "auto", "--input-format", "stream-json", "--output-format", "stream-json"}, style: sessionConversation},
+	"agy":    {bin: "agy", args: []string{"--mode", "auto", "--input-format", "stream-json", "--output-format", "stream-json"}, style: sessionConversation},
 }
 
 // Known reports whether name is a supported harness.
@@ -101,6 +106,11 @@ func Names() []string {
 
 // Binary is the executable a harness is launched with.
 func Binary(name string) string { return defs[name].bin }
+
+// TakesContext reports an engine with a request-local turn-context channel
+// (Spec.Context): Pi's context extension, Claude's prompt hook, Codex's
+// injected items. OMP and AGY have none: their notes go in the prompt.
+func TakesContext(name string) bool { return name == "pi" || name == "claude" || name == "codex" }
 
 // Steering reports whether the harness accepts input mid-turn.
 func Steering(name string) bool { return defs[name].steer }
@@ -824,7 +834,11 @@ func (r *Run) SteerContext(ctx context.Context, id, text string, images []Image,
 		return SteerUnsupported
 	}
 	result := r.Steer(ctx, id, text, images)
-	if result == SteerQueued || result == SteerUnsupported {
+	// Only an accepted steer keeps its handover. An unknown one is fenced
+	// too: left staged, a later steer with the same text (a bare "yes")
+	// would take this older context; if the native run did take the input
+	// late, it goes without its context (the sender was told it is unknown).
+	if result != SteerAccepted {
 		os.Remove(path)
 	}
 	return result

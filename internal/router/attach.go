@@ -8,9 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/misunders2d/heimdall/internal/core"
 	"github.com/misunders2d/heimdall/internal/harness"
@@ -117,7 +115,6 @@ func (c *conv) file(t *turn, it item, i int, a core.Attachment, imageRoom bool) 
 		c.r.log.Printf("turn %d: attachment %d of message %d not copied: %v", t.id, i+1, it.row.ID, err)
 		return unavailable("Heimdall could not copy the file for this turn"), nil
 	}
-	text := fileText(stored, a.MIME, name)
 	var im *harness.Image
 	if mime := strings.ToLower(a.MIME); imageRoom && inlineMIME[mime] && a.Size > 0 && a.Size <= maxInlineImage {
 		if data, err := os.ReadFile(stored); err == nil && len(data) <= maxInlineImage {
@@ -127,9 +124,6 @@ func (c *conv) file(t *turn, it item, i int, a core.Attachment, imageRoom bool) 
 	block := fmt.Sprintf("[File saved]\nsource: %s\npath: %s\nname: %s\nmime: %s\nkind: %s\nbytes: %d", a.Source, path, name, a.MIME, a.Kind, a.Size)
 	if im != nil {
 		block += "\n[Image attached inline where the harness takes images; otherwise open the file at path.]"
-	}
-	if text != "" {
-		block += "\n" + untrusted("file "+name, text)
 	}
 	return block, im
 }
@@ -191,34 +185,6 @@ func fileName(s string) string {
 	return s
 }
 
-var textFile = regexp.MustCompile(`(?i)\.(txt|csv|md|json|xml|html?|log)$`)
-
-// fileText is the hub's extractTextFromFile for text files: the first
-// 12000 characters. PDFs are not read (that needs a dependency); the
-// harness can open the saved file itself.
-func fileText(path, mime, name string) string {
-	if !strings.HasPrefix(strings.ToLower(mime), "text/") && !textFile.MatchString(name) {
-		return ""
-	}
-	st, err := os.Stat(path)
-	if err != nil || st.Size() > 20<<20 {
-		return ""
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	text := strings.TrimSpace(strings.ToValidUTF8(string(b), "�"))
-	if text == "" {
-		return "[Text file was empty]"
-	}
-	n := utf8.RuneCountInString(text)
-	if r := []rune(text); len(r) > 12000 {
-		text = string(r[:12000])
-	}
-	return fmt.Sprintf("[Text file content: %d chars]\n%s", n, text)
-}
-
 // untrusted marks content from outside the conversation as data, as the
 // hub's sanitizeUntrustedText wraps it. The hub's removal of
 // injection-like lines is not ported (see docs/hub-parity.md).
@@ -229,4 +195,4 @@ func untrusted(source, text string) string {
 
 // defang keeps untrusted text from closing its block early or posing as a
 // message frame Heimdall wrote.
-var defang = strings.NewReplacer("[BEGIN UNTRUSTED", "(BEGIN UNTRUSTED", "[END UNTRUSTED", "(END UNTRUSTED", "[Heimdall |", "(Heimdall |")
+var defang = strings.NewReplacer("[BEGIN UNTRUSTED", "(BEGIN UNTRUSTED", "[END UNTRUSTED", "(END UNTRUSTED", "[Heimdall |", "(Heimdall |", "<heimdall_context", "(heimdall_context", "</heimdall_context", "(/heimdall_context")

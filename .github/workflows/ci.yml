@@ -23,11 +23,20 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      # The Pi context extension's behaviour check runs it under Node
+      # (type stripping needs Node 22.6 or later).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - name: vet
         run: go vet ./...
       # The race detector needs cgo; the release binary below does not.
       - name: test
         run: go test -race -timeout 20m ./...
+      # The release check's cache gate (deploy/contabo/cache-check.py):
+      # parsers and verdicts only, no engine runs.
+      - name: deploy script tests
+        run: python3 -m unittest discover -s deploy/contabo -p '*_test.py'
       - name: static build
         env:
           CGO_ENABLED: "0"

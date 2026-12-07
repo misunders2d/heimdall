@@ -1657,21 +1657,18 @@ func (c *conv) start(ctx context.Context) {
 	go c.runTurn(ctx, t, batch, t.attempt)
 }
 
-// prompt is a turn's input: the interface's prompt note, then each message
-// framed with its caller, context and attachments. It runs once the turn's
-// OS account is known, which the attachments are copied for.
+// prompt is a turn's input: each message framed with its caller, context
+// and attachments (the legacy single text, for OMP and AGY), and the native
+// split for Pi, Claude and Codex: the human text alone as the prompt, the
+// rest as turn context. The session rules go in t.instructions. It runs
+// once the turn's OS account is known, which the attachments are copied for.
 func (c *conv) prompt(t *turn, batch []item) (string, []harness.Image) {
+	t.instructions = c.instructions(t)
 	if len(batch) == 1 && batch[0].row.MCPControl {
 		return batch[0].text, nil
 	}
 	var parts, human, contextParts []string
 	var images []harness.Image
-	if p, ok := c.r.ifaces[c.key.Interface].(Prompter); ok {
-		if note := strings.TrimSpace(p.PromptNote()); note != "" {
-			parts = append(parts, note)
-			t.instructions = note
-		}
-	}
 	if note := c.outboxNote(t); note != "" && t.review == nil {
 		parts = append(parts, note)
 		contextParts = append(contextParts, note)
@@ -1686,8 +1683,8 @@ func (c *conv) prompt(t *turn, batch []item) (string, []harness.Image) {
 	for _, it := range batch {
 		blocks, ims := c.files(t, it)
 		parts = append(parts, frame(it, blocks))
-		human = append(human, humanText(it, blocks))
-		contextParts = append(contextParts, frameContext(it))
+		human = append(human, humanText(it))
+		contextParts = append(contextParts, frameContext(it, blocks))
 		images = append(images, ims...)
 	}
 	if t.job != nil {
@@ -1797,6 +1794,22 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		// the run was handed over (it may have waited, or been replayed
 		// after a restart).
 		v, err := c.r.opt.Jobs.Admit(ctx, t.job)
+		if errors.Is(err, core.ErrAccessUnavailable) && t.cont != nil {
+			// Unreadable access files are no denial and no cutoff. A run
+			// that is already continuing keeps its recovery state (stored
+			// with this turn) and waits here, before any harness, unless
+			// it is stopped. A first attempt ends instead (next) and the
+			// scheduler returns its run to pending (Scheduler.End).
+			c.r.log.Printf("turn %d in %s waits: %v", t.id, c.key, err)
+			wait := t.startCtx
+			if wait == nil {
+				wait = ctx
+			}
+			for errors.Is(err, core.ErrAccessUnavailable) && wait.Err() == nil && !t.stopped.Load() {
+				sleep(wait, c.r.accessRetry)
+				v, err = c.r.opt.Jobs.Admit(ctx, t.job)
+			}
+		}
 		if identity = err; err == nil {
 			from, actor, installation = v.Principal, v.OAuthActor, v.OAuthInstallation
 		}
@@ -1871,9 +1884,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			t.mu.Unlock()
 			if t.cont != nil {
 				prompt = "continuation" // built per candidate below
-				if p, ok := c.r.ifaces[c.key.Interface].(Prompter); ok {
-					t.instructions = strings.TrimSpace(p.PromptNote())
-				}
+				t.instructions = c.instructions(t)
 			} else if t.firstPrompt != "" {
 				prompt, images = t.firstPrompt, t.firstImages
 			} else {
@@ -1927,11 +1938,11 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			sessionNote = c.sessionPointer(t, h, sess, launch, batch[0].row.MCPControl)
 			ownerInputs = c.ownerRequestContext(t, h, sess, prev, clean, batch[0].row.Inbound)
 		} else {
-			// The whole continuation is the native input: every engine reads
-			// it. The caller's frame is its turn context, as on a first
-			// attempt: Claude's input hook requires context with every prompt.
+			// The original request is the native prompt; the continuation's
+			// header, records and outbox are turn context, so native prompt
+			// hooks (recall, capture) never see an engine's earlier words as
+			// the person's (contPrompt sets t.nativeText and t.nativeContext).
 			prompt, images = c.contPrompt(t, resumed)
-			t.nativeText, t.nativeContext = prompt, frameContext(batch[0])
 		}
 		// Mark the native binding in progress before handing it input: the
 		// launch boundary, where a committed stop, reset or job change ends
@@ -1998,35 +2009,22 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 				t.mu.Unlock()
 			}
 		}
-		nativePrompt, instructions, turnContext := prompt, "", ""
-		if h == "codex" || h == "claude" || h == "pi" {
-			nativePrompt, instructions, turnContext = t.nativeText, t.instructions, t.nativeContext
+		// Session rules are launch instructions on every engine that takes
+		// them (identical every turn: warm fingerprint and provider cache);
+		// AGY has no such channel and reads them ahead of its prompt.
+		nativePrompt, instructions, turnContext, inline := prompt, t.instructions, "", ""
+		takesContext := harness.TakesContext(h)
+		switch h {
+		case "codex", "claude", "pi":
+			nativePrompt, turnContext = t.nativeText, t.nativeContext
 			if batch[0].row.MCPControl {
 				nativePrompt = prompt
 			}
+		case "omp":
+		default:
+			inline, instructions = instructions, ""
 		}
 		note := ""
-		if c.r.opt.Jobs != nil && t.job == nil && t.review == nil && !t.detached && !batch[0].row.MCPControl {
-			// A new native session learns once how to propose a job. Employees
-			// get it every turn: they have no scheduler tool, and employee Pi
-			// turns run in a fresh directory, so Pi's --continue starts a new
-			// session and an earlier note is gone (Ruslan, 2026-11-30).
-			if !sess.Resume || t.role != core.RoleOwner {
-				note = scheduler.Note
-				if t.role == core.RoleOwner {
-					note = scheduler.OwnerNote
-				}
-			}
-			// Every live owner request turn, resumed sessions included,
-			// learns how to track accepted work: sessions started before
-			// intake existed must not miss it.
-			if t.role == core.RoleOwner && batch[0].row.Origin == core.OriginLive && c.r.opt.Jobs.TaskIntake && c.r.opt.Work != nil {
-				note = strings.TrimSpace(note + "\n" + scheduler.TaskNote)
-			}
-		}
-		if cmd := c.r.opt.SlackWatchCommand; cmd != "" && t.private && !t.detached && liveOwnerChat(t, batch[0].row) {
-			note = strings.TrimSpace(note + "\n\n" + slackWatchNote(cmd))
-		}
 		if t.fallbackNote != "" {
 			note = strings.TrimSpace(note + "\n\n" + t.fallbackNote)
 		}
@@ -2038,22 +2036,29 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		}
 		// Native context keeps routing notes visible to the model without
 		// passing them to user-prompt hooks such as automatic recall.
+		// An engine without a turn-context channel (OMP, AGY) reads every
+		// note ahead of its prompt, never silently without it.
 		switch {
 		case note == "":
+		case !takesContext:
+			nativePrompt = note + "\n\n" + nativePrompt
 		case h == "pi" || turnContext != "" || nativePrompt != prompt:
 			turnContext = strings.TrimSpace(note + "\n\n" + turnContext)
 		default:
 			nativePrompt = note + "\n\n" + nativePrompt
 		}
-		if sessionNote != "" {
-			if h == "pi" || h == "claude" || h == "codex" {
-				turnContext = strings.TrimSpace(sessionNote + "\n\n" + turnContext)
-			} else {
-				nativePrompt = sessionNote + "\n\n" + nativePrompt
+		for _, n := range []string{sessionNote, ownerInputs} {
+			switch {
+			case n == "":
+			case takesContext:
+				turnContext = strings.TrimSpace(n + "\n\n" + turnContext)
+			default:
+				nativePrompt = n + "\n\n" + nativePrompt
 			}
 		}
-		if ownerInputs != "" {
-			turnContext = strings.TrimSpace(ownerInputs + "\n\n" + turnContext)
+		if inline != "" {
+			// The static rules first, then this turn's notes and prompt.
+			nativePrompt = inline + "\n\n" + nativePrompt
 		}
 		var notify func(string)
 		if t.job == nil && t.review == nil {
@@ -2311,8 +2316,8 @@ func (c *conv) steerNext(ctx context.Context, t *turn) {
 		for _, it := range items {
 			blocks, ims := c.files(t, it)
 			if t.harness == "codex" || t.harness == "claude" || t.harness == "pi" {
-				parts = append(parts, humanText(it, blocks))
-				contextParts = append(contextParts, frameContext(it))
+				parts = append(parts, humanText(it))
+				contextParts = append(contextParts, frameContext(it, blocks))
 			} else {
 				parts = append(parts, frame(it, blocks))
 			}
@@ -2774,23 +2779,26 @@ func frame(it item, files []string) string {
 	return fmt.Sprintf("[Heimdall | from %q | role %s | verified %s | %s%s]\n%s%s%s%s", name, it.role, it.row.From.Key(), it.row.Conv, origin, react, context, it.text, attached)
 }
 
-// humanText is deliberately independent of framing: human-supplied markers are
-// never parsed or stripped. Attachment references remain native user input.
-func humanText(it item, files []string) string {
-	text := it.text
-	if len(files) != 0 {
-		// Do not manufacture leading whitespace for attachment-only input:
-		// Claude projects array text with trim() before UserPromptSubmit.
-		if text != "" {
-			text += "\n"
-		}
-		text += strings.Join(files, "\n")
+// humanText is the person's own text, never parsed or stripped: the native
+// prompt that prompt hooks (recall, capture) read. Attachments are described
+// in turn context (frameContext); a message with only attachments names
+// them, since engines need a non-empty prompt.
+func humanText(it item) string {
+	if it.text != "" || len(it.row.Attachments) == 0 {
+		return it.text
 	}
-	return text
+	var names []string
+	for _, a := range it.row.Attachments {
+		names = append(names, fileName(a.Name))
+	}
+	return "(attached: " + strings.Join(names, ", ") + ")"
 }
-func frameContext(it item) string {
+
+// frameContext is a message's frame without its text: caller, reaction ref,
+// interface context and the attachments' checked descriptions.
+func frameContext(it item, files []string) string {
 	it.text = ""
-	return frame(it, nil)
+	return frame(it, files)
 }
 
 func sanitizeName(s string) string {

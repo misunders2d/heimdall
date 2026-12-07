@@ -166,3 +166,40 @@ func TestSentScheduledResultCrossPlatformSourceAccount(t *testing.T) {
 		})
 	}
 }
+
+// A Secretary draft (thread biz<chat> of the owner's Telegram DM) is the
+// contact's burst run as the owner: it never counts as the owner's private
+// source-account binding, whether stored with its own origin or, as legacy
+// rows were, as live.
+func TestSentScheduledResultBindingIgnoresSecretaryRows(t *testing.T) {
+	source := core.Principal{Platform: core.PlatformTelegram, ID: "101"}
+	recipient := core.SlackPrincipal("owner@example.test", "T1", "")
+	target := core.ConvKey{Interface: core.PlatformSlack, Chat: "Downer"}
+	for _, kind := range []string{"live dm", "secretary", "legacy biz"} {
+		t.Run(kind, func(t *testing.T) {
+			s := open(t)
+			scheduledReceipt(t, s, "review", source, target, "", "", source.Key(), OutSent, "Review delivered; historical data only.")
+			if kind == "live dm" {
+				binding := core.Inbound{Conv: core.ConvKey{Interface: core.PlatformTelegram, Chat: "101"}, From: source, MsgID: "b", Origin: core.OriginLive, Private: true}
+				if _, _, err := s.AddInbound(binding); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// As older versions stored a Secretary draft.
+				origin := map[bool]string{true: "secretary", false: core.OriginLive}[kind == "secretary"]
+				if _, err := s.db.Exec(`INSERT INTO inbound(iface,chat,thread,msg_id,platform,user_id,user_name,user_email,user_team,user_key_id,origin,text,received_at,state,private,extra) VALUES('telegram','101','biz777','b','telegram','101','','','','',?,'draft',1500,?,1,'')`, origin, InDone); err != nil {
+					t.Fatal(err)
+				}
+			}
+			in := core.Inbound{Conv: target, From: recipient, Private: true, At: time.UnixMilli(2000)}
+			allow := func(p core.Principal) bool { return p.Key() == source.Key() }
+			got, _, err := s.SentScheduledResults(in, DeliveryCursor{At: 1000}, allow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := map[bool]int{true: 1, false: 0}[kind == "live dm"]; len(got) != want {
+				t.Fatalf("%s binding: got %d results, want %d", kind, len(got), want)
+			}
+		})
+	}
+}

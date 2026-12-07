@@ -130,7 +130,7 @@ func TestOwnerSlackGateMatrix(t *testing.T) {
 			t.Fatal(name)
 		}
 	}
-	for _, change := range []func(*core.Inbound){func(i *core.Inbound) { i.Private = false }, func(i *core.Inbound) { i.Ambient = true }, func(i *core.Inbound) { i.Origin = core.OriginScheduled }, func(i *core.Inbound) { i.Conv.Interface = "local" }} {
+	for _, change := range []func(*core.Inbound){func(i *core.Inbound) { i.Private = false }, func(i *core.Inbound) { i.Ambient = true }, func(i *core.Inbound) { i.Origin = core.OriginScheduled }, func(i *core.Inbound) { i.Conv.Interface = "local" }, func(i *core.Inbound) { i.Origin = "secretary"; i.Conv.Thread = "biz42" }, func(i *core.Inbound) { i.Conv.Thread = "biz42" }} {
 		in := base
 		change(&in)
 		if SlackReadAllowed(cfg, in, core.RoleOwner, "pi", "") {

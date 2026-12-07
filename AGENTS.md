@@ -181,6 +181,12 @@ the `heimdall-live` unit.
   `getMe` must report the configured `telegram.bot_username`; Heimdall never
   calls `deleteWebhook` or `setWebhook`. The token comes only from
   `HEIMDALL_TELEGRAM_TOKEN` and never appears in errors or logs.
+  Owner, 2026-12-06: "revert/remove secretary mode." Only `message`
+  updates are polled; business messages and connections are ignored.
+  Rows older versions left in Telegram `biz` threads are settled at
+  startup without running or sending, and never count as private ingress.
+  Jobs created there are paused at startup (their runs cancelled) and
+  refused before every dispatch and turn start, whatever their target.
 - **Shared addressing** (owner, phase 2): one config list,
   `commands.unmentioned`, controls Slack channels/threads and Telegram groups.
   Default `["stop","cancel"]`: exact standalone `stop`, `cancel`, `/stop`,
@@ -340,8 +346,19 @@ the `heimdall-live` unit.
   only counts as progress. Every owner turn is told of the job runs
   running or waiting to start: by name in the owner's private chat and in
   scheduled runs, as counts in shared chats; the private chat also gets
-  the owner's tasks as `!work list` shows them. The note is capped at
-  2000 characters, so a long list is cut.
+  the owner's task count and issue ids, pointing at `task_list` /
+  `!work list` for details. The note is turn context, capped at 400
+  characters.
+- **Prompt, Instructions, Context** (owner, 2026-12-06: "cache miss is
+  unacceptable"). The native prompt is the person's own text. Static rules
+  (interface, files, reactions, jobs/tasks, Slack watches) are session
+  Instructions, byte-identical every turn of a conversation and caller
+  (`--append-system-prompt` for Pi/OMP/Claude, `developerInstructions` for
+  Codex), at most 2.5 KiB. Per-turn facts (frame, files, continuation) are
+  turn Context, request-local, never persisted to the native transcript;
+  ordinary trusted Context at most 1 KiB. Nothing ever edits the system
+  prompt or earlier messages (`cache_guard_test.go`,
+  `deploy/contabo/engine-check.sh` cache gate).
 - **Commands** use the `!` prefix on every interface (Slack forbids `/` in
   threads): `!help`, `!status`, `!which`, `!stop`, `!cancel`, `!reset`, `!chatid`,
   `!use <harness>` (owner only; sticky per conversation: chat + thread), `!use default`,

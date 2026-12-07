@@ -3,6 +3,9 @@ package harness
 // Ported from AgentNet internal/client/agystream.go. Antigravity's native
 // stream-json contract, checked by AgentNet against agy 1.2.10:
 // https://antigravity.google/docs/cli/headless/
+// Launch flags follow AgentNet 28fe4fc8 (responder.go): stream-json input
+// needs no -p. agy 1.5.25 takes -p's next word as its prompt ("-p took
+// --mode as its prompt") and never started; checked live 2026-12-06.
 // Each process gets one user event and stdin closes. Only the terminal result
 // is an answer; tool output and streamed commentary never become replies.
 // AGY has no steering: mid-turn input becomes a follow-up. Changes: results

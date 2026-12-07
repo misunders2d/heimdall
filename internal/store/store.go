@@ -238,11 +238,17 @@ type outExtra struct {
 	Reactions         []core.Reaction      `json:"reactions,omitempty"`
 	File              *core.File           `json:"file,omitempty"`
 	Effect            string               `json:"effect,omitempty"` // EnqueueEffect's idempotency key
+	// JobID is the scheduler job a turnless row (notify text, watch
+	// output, run notice) belongs to, so startup fences can find it.
+	JobID string `json:"job_id,omitempty"`
 }
 
-func outExtraOf(out core.Outbound) (string, error) {
+func outExtraOf(out core.Outbound, job string) (string, error) {
 	x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, SlackOwnerMention: out.SlackOwnerMention, SlackWatch: out.SlackWatch}
-	if x.Window == nil && x.TurnID == 0 && !x.Formatted && len(x.Reactions) == 0 && x.File == nil && x.SlackOwnerMention == "" {
+	if x.TurnID == 0 {
+		x.JobID = job
+	}
+	if x.Window == nil && x.TurnID == 0 && !x.Formatted && len(x.Reactions) == 0 && x.File == nil && x.SlackOwnerMention == "" && x.JobID == "" {
 		return "", nil
 	}
 	b, err := json.Marshal(x)
@@ -790,10 +796,16 @@ func (s *Store) Enqueue(out core.Outbound) (int64, error) {
 }
 
 func enqueue(tx *sql.Tx, out core.Outbound) (int64, error) {
+	return enqueueJob(tx, out, "")
+}
+
+// enqueueJob is enqueue for a row of scheduler job job (tagged when it
+// has no turn of its own).
+func enqueueJob(tx *sql.Tx, out core.Outbound, job string) (int64, error) {
 	if err := out.Window.Validate(); err != nil {
 		return 0, err
 	}
-	extra, err := outExtraOf(out)
+	extra, err := outExtraOf(out, job)
 	if err != nil {
 		return 0, err
 	}
@@ -993,6 +1005,9 @@ func (s *Store) RecoverRuns(turnNotice func(Interrupted) core.Outbound, steerNot
 		return rec, err
 	}
 	defer tx.Rollback()
+	if err := retireSecretaryRows(tx); err != nil {
+		return rec, err
+	}
 	cut, err := runningTurns(tx, 0)
 	if err != nil {
 		return rec, err
@@ -1079,6 +1094,176 @@ func (s *Store) RecoverRuns(turnNotice func(Interrupted) core.Outbound, steerNot
 }
 
 // runningTurns are the running turns (only: that one), oldest first.
+// retireSecretaryRows settles what an older version left in removed
+// Telegram Secretary threads (core.RetiredSecretaryThread), whatever origin
+// it was stored with: a contact's text that ran as the owner. Nothing there
+// runs, resumes, is sent or gets a notice.
+func retireSecretaryRows(tx *sql.Tx) error {
+	const where = ` AND iface='telegram' AND (thread LIKE 'biz%' OR chat LIKE 'biz%')`
+	const why = "Telegram Secretary Mode removed; not run"
+	if _, err := tx.Exec(`UPDATE turns SET state=?,detail=?,ended_at=? WHERE state=?`+where, TurnCancelled, why, now(), TurnRunning); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE inbound SET state=?,detail=? WHERE state IN (?,?,?,?)`+where, InCancelled, why, InPending, InRunning, InSteering, InSteered); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE state IN (?,?,?)`+where, OutFailed, why, OutPending, OutHeld, OutSending); err != nil {
+		return err
+	}
+	return retireSecretaryJobs(tx)
+}
+
+// retireSecretaryJobs fences jobs an older version created in a Secretary
+// thread or chat (core.RetiredSecretaryOrigin), whatever their target: an
+// active one is paused, a draft dropped, and their pending or running runs
+// are cancelled with their messages, turns (in sched:<job>, so the thread
+// rule above misses them, and never continued as the owner's) and queued
+// replies. Before runningTurns, in RecoverRuns's transaction.
+func retireSecretaryJobs(tx *sql.Tx) error {
+	const legacy = `SELECT id FROM jobs WHERE created_iface='telegram' AND (created_thread LIKE 'biz%' OR created_chat LIKE 'biz%')`
+	const why = "created in a removed Telegram Secretary thread; not run"
+	at := now()
+	if _, err := tx.Exec(`UPDATE jobs SET state=?,reason=?,updated_at=? WHERE state=? AND id IN (`+legacy+`)`, JobPaused, why, at, JobActive); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET state=?,reason=?,updated_at=? WHERE state=? AND id IN (`+legacy+`)`, JobDeleted, why, at, JobDraft); err != nil {
+		return err
+	}
+	// A run's own conversation is sched:<job> on its target's interface.
+	const turnsOf = `SELECT id FROM turns WHERE chat IN (SELECT 'sched:'||id FROM jobs WHERE id IN (` + legacy + `))`
+	if _, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE state IN (?,?,?) AND extra<>'' AND json_extract(extra,'$.turn_id') IN (`+turnsOf+`)`, OutFailed, why, OutPending, OutHeld, OutSending); err != nil {
+		return err
+	}
+	// Its turnless rows (notify text, watch output, notices) by their tag.
+	if _, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE state IN (?,?,?) AND json_extract(nullif(extra,''),'$.job_id') IN (`+legacy+`)`, OutFailed, why, OutPending, OutHeld, OutSending); err != nil {
+		return err
+	}
+	if err := retireUntaggedJobRows(tx, legacy, why); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE turns SET state=?,detail=?,ended_at=? WHERE state=? AND id IN (`+turnsOf+`)`, TurnCancelled, why, at, TurnRunning); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE inbound SET state=?,detail=? WHERE state IN (?,?,?,?) AND chat IN (SELECT 'sched:'||id FROM jobs WHERE id IN (`+legacy+`))`, InCancelled, why, InPending, InRunning, InSteering, InSteered); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE job_runs SET state=?,cause=?,ended_at=? WHERE state IN (?,?) AND job_id IN (`+legacy+`)`, RunCancelled, why, at, RunPending, RunRunning)
+	return err
+}
+
+// untaggedRunWindow bounds how long after a run's end an untagged row
+// (stored by a version before job tags) still counts as that run's own:
+// a run's rows are enqueued in the transaction that ends it.
+const untaggedRunWindow = 2000 // ms
+
+// retireUntaggedJobRows cancels rows an older version queued for a legacy
+// job before rows carried their job: queued, without reply_to, with neither a
+// turn nor a job tag, addressed to the job's target and enqueued as one of its
+// runs ended. If multiple turnless rows match in the window, job-specific
+// text evidence is required before cancelling. Other rows stay queued.
+func retireUntaggedJobRows(tx *sql.Tx, legacy, why string) error {
+	rows, err := tx.Query(`SELECT id,kind,def,created_iface,created_chat,created_thread FROM jobs WHERE id IN (` + legacy + `)`)
+	if err != nil {
+		return err
+	}
+	type target struct {
+		job  string
+		kind string
+		text string
+		k    core.ConvKey
+	}
+	var targets []target
+	for rows.Next() {
+		var id, kind, def string
+		var created core.ConvKey
+		if err := rows.Scan(&id, &kind, &def, &created.Interface, &created.Chat, &created.Thread); err != nil {
+			rows.Close()
+			return err
+		}
+		if k, defKind, text, ok := legacyJobTarget(def, created); ok {
+			if defKind != "" {
+				kind = defKind
+			}
+			targets = append(targets, target{id, kind, text, k})
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	type cand struct {
+		id   int64
+		text string
+	}
+	for _, t := range targets {
+		cRows, err := tx.Query(`SELECT id,text FROM outbound WHERE state IN (?,?,?) AND iface=? AND chat=? AND thread=? AND reply_to=''
+ AND json_extract(nullif(extra,''),'$.turn_id') IS NULL AND json_extract(nullif(extra,''),'$.job_id') IS NULL
+ AND EXISTS (SELECT 1 FROM job_runs r WHERE r.job_id=? AND r.ended_at>0 AND outbound.created_at BETWEEN r.ended_at AND r.ended_at+?)`,
+			OutPending, OutHeld, OutSending, t.k.Interface, t.k.Chat, t.k.Thread, t.job, untaggedRunWindow)
+		if err != nil {
+			return err
+		}
+		var cands []cand
+		for cRows.Next() {
+			var c cand
+			if err := cRows.Scan(&c.id, &c.text); err != nil {
+				cRows.Close()
+				return err
+			}
+			cands = append(cands, c)
+		}
+		cRows.Close()
+		if err := cRows.Err(); err != nil {
+			return err
+		}
+		var cancel []int64
+		switch {
+		case len(cands) == 1:
+			cancel = []int64{cands[0].id}
+		case len(cands) > 1 && t.kind == "notify" && t.text != "":
+			for _, c := range cands {
+				if c.text == t.text {
+					cancel = append(cancel, c.id)
+				}
+			}
+		}
+		for _, id := range cancel {
+			if _, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE id=? AND state IN (?,?,?)`,
+				OutFailed, why, id, OutPending, OutHeld, OutSending); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// legacyJobTarget is a stored job definition's destination, as the
+// scheduler resolves its "to": here (or agentnet:, delivered by the agent
+// from there) is where it was created, tg:<chat>[/<topic>] and
+// slack:<channel>[/<thread>] name a conversation.
+func legacyJobTarget(def string, created core.ConvKey) (core.ConvKey, string, string, bool) {
+	var d struct {
+		Kind string `json:"kind"`
+		To   string `json:"to"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(def), &d); err != nil {
+		return core.ConvKey{}, "", "", false
+	}
+	proto, rest, _ := strings.Cut(d.To, ":")
+	switch {
+	case d.To == "" || d.To == "here" || proto == "agentnet":
+		return created, d.Kind, d.Text, true
+	case proto == "tg":
+		chat, topic, _ := strings.Cut(rest, "/")
+		return core.ConvKey{Interface: core.PlatformTelegram, Chat: chat, Thread: topic}, d.Kind, d.Text, chat != ""
+	case proto == "slack":
+		ch, thread, _ := strings.Cut(rest, "/")
+		return core.ConvKey{Interface: core.PlatformSlack, Chat: ch, Thread: thread}, d.Kind, d.Text, ch != ""
+	}
+	return core.ConvKey{}, "", "", false
+}
+
 func runningTurns(tx *sql.Tx, only int64) ([]Interrupted, error) {
 	rows, err := tx.Query(`SELECT t.id,t.iface,t.chat,t.thread,t.role,t.principal,t.harness,t.reply_to,(SELECT count(*) FROM inbound i WHERE i.turn_id=t.id AND i.state IN (?,?)),t.restart_count,t.no_resume FROM turns t WHERE t.state=? AND (?=0 OR t.id=?) ORDER BY t.id`, InRunning, InSteered, TurnRunning, only, only)
 	if err != nil {

@@ -7,13 +7,15 @@ import (
 	"github.com/misunders2d/heimdall/internal/durable"
 )
 
-const liveWorkChars = 2000
+const liveWorkChars = 400
 
-// liveWork is what an owner turn is told of other live work: every job run
-// running or waiting to start, by name in the owner's private chat and in
-// scheduled runs, as counts in shared chats; the private chat also gets the
-// owner's tasks, as !work list shows them, cut at liveWorkChars. Never
-// message text. "" when nothing else runs or it cannot be read.
+// liveWork is what an owner turn is told of other live work, in its turn
+// context: every job run running or waiting to start, by name in the
+// owner's private chat and in scheduled runs, as counts in shared chats;
+// the private chat also gets how many tasks the owner has and their
+// issues, pointing at task_list / !work list for the rest. Cut at
+// liveWorkChars. Never message text. "" when nothing else runs or it
+// cannot be read.
 func (c *conv) liveWork(t *turn) string {
 	jobs, err := c.r.store.LiveJobs()
 	if err != nil {
@@ -25,7 +27,7 @@ func (c *conv) liveWork(t *turn) string {
 		if t.job != nil && j.Run == t.job.Run {
 			continue
 		}
-		state := "waiting to start"
+		state := "waiting"
 		if j.Running {
 			running, state = running+1, "running"
 		} else {
@@ -33,29 +35,34 @@ func (c *conv) liveWork(t *turn) string {
 		}
 		names = append(names, fmt.Sprintf("%q %s", j.Name, state))
 	}
-	tasks := ""
+	var issues []string
 	if t.private && t.job == nil && c.r.opt.Work != nil {
-		tasks, _ = c.r.opt.Work.Task(durable.Caller{Principal: t.from, Role: t.role, Conv: c.key, Live: true, Private: true}, "list", "", "", "")
-		if strings.HasPrefix(tasks, "No tracked commitments") || strings.HasPrefix(tasks, "Commitments unavailable") || strings.HasPrefix(tasks, "!work is for") {
-			tasks = ""
+		list, _ := c.r.opt.Work.Task(durable.Caller{Principal: t.from, Role: t.role, Conv: c.key, Live: true, Private: true}, "list", "", "", "")
+		if !strings.HasPrefix(list, "No tracked commitments") && !strings.HasPrefix(list, "Commitments unavailable") && !strings.HasPrefix(list, "!work is for") {
+			for _, line := range strings.Split(list, "\n") {
+				if f := strings.Fields(line); len(f) > 0 {
+					issues = append(issues, f[0])
+				}
+			}
 		}
 	}
-	if len(names) == 0 && tasks == "" {
+	if len(names) == 0 && len(issues) == 0 {
 		return ""
 	}
-	out := "[Heimdall: other live work right now, for awareness; not part of this request.]"
+	out := "[Heimdall: other live work, for awareness only."
 	switch {
 	case len(names) == 0:
 	case !t.private && t.job == nil:
-		out += fmt.Sprintf("\nJob runs: %d running, %d waiting to start.", running, waiting)
+		out += fmt.Sprintf(" Job runs: %d running, %d waiting.", running, waiting)
 	default:
-		out += fmt.Sprintf("\nJob runs (%d running, %d waiting to start): %s", running, waiting, strings.Join(names, ", "))
+		out += fmt.Sprintf(" Job runs: %s.", strings.Join(names, ", "))
 	}
-	if tasks != "" {
-		out += "\nTasks (!work list):\n" + tasks
+	if len(issues) > 0 {
+		out += fmt.Sprintf(" Tasks (%d): %s; details via task_list or !work list.", len(issues), strings.Join(issues, ", "))
 	}
+	out += "]"
 	if r := []rune(out); len(r) > liveWorkChars {
-		out = string(r[:liveWorkChars]) + "… (truncated)"
+		out = string(r[:liveWorkChars-2]) + "…]"
 	}
 	return out
 }

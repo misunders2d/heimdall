@@ -1,3 +1,26 @@
+> Prompt cache update (2026-12-06; owner: "cache miss is unacceptable"):
+> native prompts are the person's text; static rules are session
+> Instructions (byte-identical per conversation and caller); per-turn facts
+> are request-local turn context. Guardrails: `internal/router/cache_guard_test.go`,
+> `internal/harness/native_context_guard_test.go`, and the live gate
+> `deploy/contabo/cache-check.py` run by `engine-check.sh` before a release.
+> Laptop live check (heimdall local, MEMENTO_PROCESSING=1): Codex and OMP
+> read the cache on turn 2; Claude did on one run and on another read 32133
+> of 58959 after its MCP servers connected late (turn 2 added a 136 KB
+> `deferred_tools_delta`); whether Heimdall could avoid that (not tested)
+> is open. AGY answers again (no `-p`) but misses: its usage is cumulative
+> per conversation, and turn 2's own usage (2557 input, 22185 read) reads
+> only about the vendor prefix that turn 1 also read; turn 1's text is
+> not reused. Cause not found; AGY gets Instructions ahead of its prompt
+> each turn (no system prompt flag), which is the first thing to test.
+> Pi misses on
+> turn 2 of a new session, also without Heimdall's extension: the Pi pack's
+> `omp-upstream-notice` custom message is stored ahead of the system prompt
+> (sent first on turn 1 only), the AgentNet custom message drops out, and
+> Pi's `mcp_servers` section is patched once servers connect; turn 3 hits.
+> Those belong to the Pi pack and Pi, not Heimdall. The gate requires turn 2
+> to read what turn 1 read plus 90% of the rest of turn 1's prompt.
+
 > Between-turn delivery update (2026-11-07): see
 > [native continuation evidence and proposed deployment](between-turn-delivery.md).
 > Isolated work clone only; no live bot, deployment or restart.
@@ -23,7 +46,7 @@ callers are denied; missing/malformed snapshots fail closed. Owners config is
 ignored unless non-hub `standalone_access` is explicitly selected.
 Employee Memento is disabled in both modes. Native launch controls preserve
 skill readers, restrict file roots and remove owner MCPs; AGY employees are
-refused. AGY owner headless launch includes `-p --mode auto`. Default harness
+refused. AGY owner headless launch uses `--mode auto` with stream-json input (no `-p` since 2026-12-06: agy 1.5.25 reads `-p`'s next word as the prompt). Default harness
 order is Codex → Claude → Pi; staged live configuration needs a later approved
 migration.
 

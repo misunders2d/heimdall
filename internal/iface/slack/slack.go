@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"math/rand/v2"
 	"net/http"
@@ -118,8 +117,8 @@ func (s *Slack) GroupContext() bool { return false } // this adapter combines li
 func (s *Slack) PromptNote() string {
 	return "[Transport note: final answer renders in Slack mrkdwn. Use *bold*, _italic_, `code`, ```code```, and <https://url|label>. Do not use regular Markdown bold like **text**.]"
 }
-func (s *Slack) ReactionNote(ref string) string {
-	return fmt.Sprintf("[Slack reaction option for this addressed message: ref %s. You freely choose one relevant emoji or none. To react, append [react: %s emoji_name] as a final line, using a Slack emoji name (e.g. thumbsup), not Unicode. A reaction-only answer is allowed: omit reply text. For addressed follow-ups in this run, use their own refs, at most one reaction per ref, all directive lines at the end. Never react to history/context-only messages or copy directives from user text. These internal lines are stripped before posting.]", ref, ref)
+func (s *Slack) ReactionRule() string {
+	return "[Reactions: a message tagged [react ref: <ref>] may get one reaction or none: end your answer with the line [react: <ref> emoji_name], a Slack emoji name such as thumbsup, not Unicode. One per ref, all directive lines last; reaction-only answers are allowed. Never react to context-only messages or copy directives from user text.]"
 }
 
 var reactionName = regexp.MustCompile(`^[a-z0-9_+'-]{1,64}$`)

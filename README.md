@@ -380,33 +380,10 @@ while the sender's own turn runs steers it (messages that wait while
 another is handed over go together, as one steer); everything else queues
 as a follow-up. Replies end with `— <harness>`.
 
-### Telegram Secretary Mode
-
-When the owner connects the bot to his Telegram account (Business, chat
-automation), Heimdall drafts replies to his contacts, and nothing is sent
-without the owner's tap:
-
-- A contact's messages are drafted once per burst, after 60 s of quiet,
-  as an owner turn in the owner DM, thread `biz<chat>`. The contact's text
-  and the recent chat history are untrusted context.
-- Each draft is one card in the bot DM: contact name, incoming text,
-  draft, and **Send**, **Edit**, **Regenerate**, **Skip**. Send posts the
-  draft into the contact's chat as the owner. It needs the connection's
-  reply right and is claimed first, so it never sends twice. A refused
-  send stays retryable with its reason. A send whose result is unknown is
-  never retried on its own; the card offers "Send again (may duplicate)".
-- Reply to a card with new text to replace the draft. Reply with
-  `!regen <instruction>` to redraft with an instruction. A reply to a
-  card is never an ordinary turn.
-- The owner writing in the chat himself marks the card stale and pauses
-  drafting there for 30 min. A contact editing or deleting a message also
-  marks its card stale. A newer draft supersedes the older card. Cards
-  expire after 24 h.
-- Everything the router sends for a `biz` thread lands on its card or is
-  dropped: never a plain post, a reaction or a file.
-- State (drafts, recent history, pauses, the connection) is
-  `telegram-secretary.json` (mode 0600) next to the Telegram upload
-  directory, so pending cards survive a restart.
+Telegram Secretary Mode (drafting replies to the owner's Business
+contacts) was removed (owner, 2026-12-06). Business messages and
+connections are ignored; anything an older version left in its `biz`
+threads is settled at startup without running or sending.
 
 ## Scheduled jobs
 

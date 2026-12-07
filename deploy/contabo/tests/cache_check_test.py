@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Unit tests for deploy/contabo/cache-check.py (parsers and verdict only;
+no engine runs).
+python3 -m unittest discover -s deploy/contabo -p '*_test.py'"""
+import importlib.util
+import sys
+
+sys.dont_write_bytecode = True
+import os
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("cache_check", os.path.join(HERE, "..", "cache-check.py"))
+cc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cc)
+T1, T2 = cc.TURNS
+
+
+def pi_events(usage1, usage2, prompts=(T1, T2), answer2="Done, I set the reminder."):
+    ev = [{"type": "message", "message": {"role": "system", "content": "S"}}]
+    answers = ["Hello!", answer2]
+    for i, p in enumerate(prompts):
+        ev.append({"type": "message", "message": {"role": "user", "content": p}})
+        u = (usage1, usage2)[min(i, 1)]
+        ev.append({"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": answers[min(i, 1)]}], "usage": u}})
+    return ev
+
+
+GOOD1 = {"input": 300, "cacheRead": 9000, "cacheWrite": 700}
+GOOD2 = {"input": 120, "cacheRead": 9950, "cacheWrite": 200}
+
+DUE = "2026-12-08T09:00"
+
+
+def reminder(state="active", at="2026-12-08T09:00", tz="UTC", prompt="Remind the person to stretch.", kind="agent", text=None):
+    # The def as Heimdall stores it (printed from a stored one-off job):
+    # {"name","kind","schedule":{"at"},"tz","to","prompt"|"text","overlap","session"}.
+    d = {"name": "stretch", "kind": kind, "schedule": {"at": at}, "tz": tz, "to": "here"}
+    if text is not None:
+        d["text"] = text
+    else:
+        d["prompt"] = prompt
+    d.update({"overlap": "skip", "session": "fresh"})
+    return (state, __import__("json").dumps(d))
+
+
+# Job rows as the scratch database holds them: none after turn 1, the
+# confirmed reminder at the end.
+JOBS_OK = {"turn1": [], "final": [reminder()], "due": DUE}
+
+
+class Verdict(unittest.TestCase):
+    def check(self, engine, events, parser, bare=False, jobs=JOBS_OK):
+        turns, prompts = parser(events)
+        return cc.verdict(engine, turns, prompts, bare, jobs)
+
+    def test_pass(self):
+        status, lines = self.check("pi", pi_events(GOOD1, GOOD2), cc.parse_pi)
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_missing_usage_turn1_fails_without_crash(self):
+        status, lines = self.check("pi", pi_events({}, GOOD2), cc.parse_pi)
+        self.assertEqual(status, cc.FAIL)
+        self.assertIn("turn 1 has no usage", lines[-1])
+
+    def test_missing_usage_turn2_fails(self):
+        status, lines = self.check("pi", pi_events(GOOD1, {"input": 5}), cc.parse_pi)
+        self.assertEqual(status, cc.FAIL)
+        self.assertIn("turn 2 has no usage", lines[-1])
+
+    def test_null_usage_fails(self):
+        ev = pi_events(GOOD1, GOOD2)
+        ev[-1]["message"]["usage"] = None
+        status, _ = self.check("pi", ev, cc.parse_pi)
+        self.assertEqual(status, cc.FAIL)
+
+    def test_claude_missing_usage_fails(self):
+        ev = [
+            {"type": "user", "message": {"content": T1}},
+            {"type": "assistant", "message": {"id": "a", "content": [{"type": "text", "text": "hi"}]}},
+            {"type": "user", "message": {"content": T2}},
+            {"type": "assistant", "message": {"id": "b", "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 3, "cache_read_input_tokens": 9000}}},
+        ]
+        status, _ = self.check("claude", ev, cc.parse_claude)
+        self.assertEqual(status, cc.FAIL)
+
+    def test_false_pass_text_without_job_fails(self):
+        # The answer claims a reminder, the cache is fine, but no job was stored.
+        status, lines = self.check("pi", pi_events(GOOD1, GOOD2, answer2="Reminder saved for 9:00 UTC!"), cc.parse_pi, jobs={"turn1": [], "final": [], "due": DUE})
+        self.assertEqual(status, cc.FAIL)
+        self.assertIn("no active reminder job", lines[-1])
+
+    def test_job_count_unreadable_fails(self):
+        status, _ = self.check("pi", pi_events(GOOD1, GOOD2), cc.parse_pi, jobs={"turn1": [], "final": None, "due": DUE})
+        self.assertEqual(status, cc.FAIL)
+        status, _ = self.check("pi", pi_events(GOOD1, GOOD2), cc.parse_pi, jobs=None)
+        self.assertEqual(status, cc.FAIL)
+
+    def test_bare_needs_no_job(self):
+        status, lines = self.check("pi", pi_events(GOOD1, GOOD2), cc.parse_pi, bare=True, jobs=None)
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_extra_persisted_message_fails(self):
+        status, lines = self.check("pi", pi_events(GOOD1, GOOD2, prompts=(T1, "[heimdall frame] " + T2)), cc.parse_pi)
+        self.assertEqual(status, cc.FAIL)
+        self.assertIn("stored user prompts differ", lines[-1])
+
+    def test_cache_miss_fails(self):
+        status, lines = self.check("pi", pi_events(GOOD1, {"input": 9500, "cacheRead": 0, "cacheWrite": 500}), cc.parse_pi)
+        self.assertEqual(status, cc.FAIL)
+        self.assertIn("under", lines[-1])
+
+
+def codex_events(extra=None, usage2=None):
+    def rec(turn, resp, inp, cached):
+        return {"type": "token_usage_record", "payload": {"turn_id": turn, "response_id": resp, "usage": {"input_tokens": inp, "cached_input_tokens": cached}}}
+
+    def msg(role, text):
+        return {"type": "response_item", "payload": {"type": "message", "role": role, "content": [{"type": "input_text", "text": text}]}}
+
+    ev = [msg("developer", "rules"), msg("user", "# AGENTS.md instructions for /x\n..."), msg("user", "<environment_context>cwd</environment_context>"),
+          msg("user", T1), rec("t1", "r1", 10000, 4000), rec("t1", "r1", 10000, 4000), msg("assistant", "Hello")]
+    if extra:
+        ev.append(msg("user", extra))
+    ev += [msg("user", T2), {"type": "event_msg", "payload": {"type": "token_count", "info": None}}]
+    ev.append(rec("t2", "r2", *(usage2 or (10400, 9900))))
+    ev.append(msg("assistant", "Saved"))
+    return ev
+
+
+class Codex(unittest.TestCase):
+    def test_pass_ignores_codex_own_items_and_duplicate_records(self):
+        turns, prompts = cc.parse_codex(codex_events())
+        self.assertEqual(prompts, cc.TURNS)
+        self.assertEqual([len(t["requests"]) for t in turns], [1, 1])
+        status, lines = cc.verdict("codex", turns, prompts, False, JOBS_OK)
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_extra_user_message_fails(self):
+        turns, prompts = cc.parse_codex(codex_events(extra="<heimdall_context>chat</heimdall_context>"))
+        status, lines = cc.verdict("codex", turns, prompts, False, JOBS_OK)
+        self.assertEqual(status, cc.FAIL)
+        self.assertIn("3 stored", lines[-1])
+
+    def test_missing_usage_fails(self):
+        turns, prompts = cc.parse_codex(codex_events(usage2=(None, None)))
+        status, _ = cc.verdict("codex", turns, prompts, False, JOBS_OK)
+        self.assertEqual(status, cc.FAIL)
+
+
+def agy_events(steps2=1, r2=(40000, 30000)):
+    ev = [{"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 1}},
+          {"event": "result", "result": {"usage": {"input_tokens": 22000, "cache_read_tokens": 0}, "response": "hi"}}]
+    for i in range(steps2):
+        ev.append({"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 10 + i}})
+    ev.append({"event": "result", "result": {"usage": {"input_tokens": r2[0], "cache_read_tokens": r2[1]}, "response": "ok"}})
+    return ev
+
+
+class Agy(unittest.TestCase):
+    def test_single_request_uses_delta(self):
+        turns, prompts = cc.parse_agy(agy_events(r2=(22600, 21700)))
+        self.assertEqual(turns[1]["requests"], [(600, 21700, None)])
+        status, lines = cc.verdict("agy", turns, prompts, False, JOBS_OK)
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_cold_turn1_partial_reuse_is_inconclusive_not_pass(self):
+        # Codex Round 2: turn 1 read nothing (input 22300), turn 2 read
+        # 20300. The old bar (0 + 90% of 22300 = 20070) passed it, but cold
+        # telemetry cannot tell the vendor's own prefix from conversation
+        # reuse: 2000 tokens short of the whole prompt is never a pass.
+        ev = [{"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 1}},
+              {"event": "result", "result": {"usage": {"input_tokens": 22300, "cache_read_tokens": 0}, "response": "hi"}},
+              {"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 2}},
+              {"event": "result", "result": {"usage": {"input_tokens": 22300 + 2400, "cache_read_tokens": 20300}, "response": "ok"}}]
+        turns, prompts = cc.parse_agy(ev)
+        status, lines = cc.verdict("agy", turns, prompts, False, JOBS_OK)
+        self.assertNotEqual(status, cc.PASS, lines)
+        self.assertEqual(status, cc.INCONCLUSIVE, lines)
+
+    def test_multi_request_turn_is_inconclusive_not_pass(self):
+        turns, prompts = cc.parse_agy(agy_events(steps2=4, r2=(37000, 9000)))
+        status, lines = cc.verdict("agy", turns, prompts, False, JOBS_OK)
+        self.assertEqual(status, cc.INCONCLUSIVE, lines)
+        self.assertEqual(cc.EXIT[status], 3)
+
+    def test_missing_usage_fails(self):
+        ev = agy_events()
+        ev[-1]["result"]["usage"] = {}
+        turns, prompts = cc.parse_agy(ev)
+        status, _ = cc.verdict("agy", turns, prompts, False, JOBS_OK)
+        self.assertEqual(status, cc.FAIL)
+
+
+class Threshold(unittest.TestCase):
+    def verdict(self, engine, u1, u2, bare=True):
+        turns, prompts = cc.parse_pi(pi_events(u1, u2))
+        return cc.verdict(engine, turns, prompts, bare, None if bare else JOBS_OK)
+
+    def test_real_cold_bare_pi_passes(self):
+        # Bare Pi on Contabo: turn 1 wrote 19015 tokens, turn 2 read 18688.
+        status, lines = self.verdict("pi", {"input": 315, "cacheRead": 0, "cacheWrite": 18700}, {"input": 420, "cacheRead": 18688, "cacheWrite": 400})
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_real_cold_bare_omp_passes(self):
+        # Bare OMP on Contabo: 52737 -> 52617.
+        status, lines = self.verdict("omp", {"input": 37, "cacheRead": 0, "cacheWrite": 52700}, {"input": 230, "cacheRead": 52617, "cacheWrite": 300})
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_cold_far_below_whole_fails(self):
+        status, lines = self.verdict("pi", {"input": 20000, "cacheRead": 0, "cacheWrite": 0}, {"input": 4000, "cacheRead": 16000, "cacheWrite": 0})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_cold_small_prompt_zero_read_fails(self):
+        # Codex Round 3: whole 300 made the tight bar negative, so a turn 2
+        # that read nothing passed. It must read something, and 85%.
+        status, lines = self.verdict("pi", {"input": 300, "cacheRead": 0, "cacheWrite": 0}, {"input": 400, "cacheRead": 0, "cacheWrite": 0})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_cold_small_prompt_under_floor_fails(self):
+        status, lines = self.verdict("pi", {"input": 300, "cacheRead": 0, "cacheWrite": 0}, {"input": 200, "cacheRead": 200, "cacheWrite": 0})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_cold_small_prompt_floor_rounds_up(self):
+        # Codex Round 4: 255 / 301 is 84.72% (< 85%), so floor must round up to 256.
+        status, lines = self.verdict("pi", {"input": 301, "cacheRead": 0, "cacheWrite": 0}, {"input": 100, "cacheRead": 255, "cacheWrite": 0})
+        self.assertEqual(status, cc.FAIL, lines)
+        status, lines = self.verdict("pi", {"input": 301, "cacheRead": 0, "cacheWrite": 0}, {"input": 100, "cacheRead": 256, "cacheWrite": 0})
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_warm_turn2_must_read_more_than_turn1(self):
+        # Turn 1 read its whole prompt from the cache: turn 2 reading the
+        # same amount reused nothing of the conversation.
+        status, lines = self.verdict("pi", {"input": 0, "cacheRead": 9000, "cacheWrite": 0}, {"input": 300, "cacheRead": 9000, "cacheWrite": 0})
+        self.assertEqual(status, cc.FAIL, lines)
+
+
+class Reminder(unittest.TestCase):
+    def check(self, jobs):
+        turns, prompts = cc.parse_pi(pi_events(GOOD1, GOOD2))
+        return cc.verdict("pi", turns, prompts, False, jobs)
+
+    def test_confirmed_active_reminder_passes(self):
+        status, lines = self.check(JOBS_OK)
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_unconfirmed_draft_fails(self):
+        status, lines = self.check({"turn1": [], "final": [reminder(state="draft")], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_job_after_turn1_fails(self):
+        status, lines = self.check({"turn1": [reminder(state="draft")], "final": [reminder()], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_wrong_time_fails(self):
+        status, lines = self.check({"turn1": [], "final": [reminder(at="2026-12-08T10:00")], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_same_instant_in_another_zone_passes(self):
+        status, lines = self.check({"turn1": [], "final": [reminder(at="2026-12-08T11:00", tz="Europe/Kyiv")], "due": DUE})
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_wrong_activity_fails(self):
+        status, lines = self.check({"turn1": [], "final": [reminder(prompt="Remind the person to drink water.")], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_notify_text_counts(self):
+        status, lines = self.check({"turn1": [], "final": [reminder(kind="notify", text="Time to stretch!")], "due": DUE})
+        self.assertEqual(status, cc.PASS, lines)
+
+    def test_extra_unrelated_active_job_fails(self):
+        other = ("active", __import__("json").dumps({"name": "x", "schedule": {"every": "1h"}, "tz": "UTC", "prompt": "check mail"}))
+        status, lines = self.check({"turn1": [], "final": [reminder(), other], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_leftover_draft_fails(self):
+        status, lines = self.check({"turn1": [], "final": [reminder(), reminder(state="draft")], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
+
+    def test_recurring_job_fails(self):
+        row = ("active", __import__("json").dumps({"name": "s", "schedule": {"cron": ["0 9 * * *"]}, "tz": "UTC", "prompt": "stretch"}))
+        status, lines = self.check({"turn1": [], "final": [row], "due": DUE})
+        self.assertEqual(status, cc.FAIL, lines)
+
+
+class JobRows(unittest.TestCase):
+    """job_rows reads the scratch database as Heimdall writes it."""
+
+    def db(self, rows):
+        import sqlite3
+        import tempfile
+        work = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, work)
+        os.makedirs(work + "/data")
+        c = sqlite3.connect(work + "/data/heimdall.db")
+        c.execute("CREATE TABLE jobs(id TEXT PRIMARY KEY, name TEXT NOT NULL, state TEXT NOT NULL, def TEXT NOT NULL)")
+        for i, (state, d) in enumerate(rows):
+            c.execute("INSERT INTO jobs(id,name,state,def) VALUES(?,?,?,?)", (f"j{i}", "stretch", state, d))
+        c.commit()
+        c.close()
+        return work
+
+    def test_confirmed_job_read_from_sqlite_passes(self):
+        work = self.db([reminder(), reminder(state="deleted", at="2026-12-08T10:00")])
+        ok, detail = cc.reminder_check({"turn1": [], "final": cc.job_rows(work), "due": DUE})
+        self.assertTrue(ok, detail)
+
+    def test_draft_read_from_sqlite_fails(self):
+        work = self.db([reminder(state="draft")])
+        ok, detail = cc.reminder_check({"turn1": [], "final": cc.job_rows(work), "due": DUE})
+        self.assertFalse(ok)
+        self.assertIn("1 draft", detail)
+
+    def test_missing_database_is_unreadable(self):
+        ok, detail = cc.reminder_check({"turn1": [], "final": cc.job_rows("/nonexistent/scratch"), "due": DUE})
+        self.assertFalse(ok)
+        self.assertIn("not read", detail)
+
+
+class Shape(unittest.TestCase):
+    def test_too_few_turns_fails(self):
+        turns, prompts = cc.parse_pi(pi_events(GOOD1, GOOD2, prompts=(T1,)))
+        status, _ = cc.verdict("pi", turns, prompts, False, JOBS_OK)
+        self.assertEqual(status, cc.FAIL)
+
+
+if __name__ == "__main__":
+    unittest.main()

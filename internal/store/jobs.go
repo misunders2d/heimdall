@@ -268,7 +268,7 @@ func (s *Store) UpdateJob(id string, set Set, outs ...core.Outbound) error {
 		if err := updateJob(tx, id, set); err != nil {
 			return err
 		}
-		return enqueueAll(tx, outs)
+		return enqueueJobAll(tx, id, outs)
 	})
 }
 
@@ -377,7 +377,7 @@ func createRun(tx *sql.Tx, r Run, nextSlot string, nextDue time.Time, outs []cor
 	if err != nil || !created {
 		return created, err
 	}
-	return created, enqueueAll(tx, outs)
+	return created, enqueueJobAll(tx, r.Job, outs)
 }
 
 // RunFilter selects runs; zero fields match everything.
@@ -532,8 +532,12 @@ func (s *Store) EndRun(e RunEnd, outs ...core.Outbound) error {
 // EndRunUnlessHeld is EndRun, unless the scheduler value holdKey (a drain's
 // hold, unix ms) is later than now: then nothing changes and held is true.
 // The check and the settle share one transaction, so a drain that reported
-// idle never sees a message enqueued behind it.
-func (s *Store) EndRunUnlessHeld(holdKey string, now time.Time, e RunEnd, outs ...core.Outbound) (held bool, err error) {
+// idle never sees a message enqueued behind it. So does the job check: the
+// run must still be pending and its job at jobVersion (the definition outs
+// were made from) and active (or paused, for a manual run); otherwise
+// nothing changes and stale is true, and the due loop takes the run again
+// (cancelled for a paused or removed job, the new text for an edit).
+func (s *Store) EndRunUnlessHeld(holdKey string, now time.Time, jobVersion int, e RunEnd, outs ...core.Outbound) (held, stale bool, err error) {
 	err = s.tx(func(tx *sql.Tx) error {
 		var hold int64
 		if err := tx.QueryRow(`SELECT value FROM sched_meta WHERE key=?`, holdKey).Scan(&hold); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -543,12 +547,21 @@ func (s *Store) EndRunUnlessHeld(holdKey string, now time.Time, e RunEnd, outs .
 			held = true
 			return nil
 		}
+		var state, trigger, jobState string
+		var version int
+		if err := tx.QueryRow(`SELECT r.state,r.trigger,j.version,j.state FROM job_runs r JOIN jobs j ON j.id=r.job_id WHERE r.id=?`, e.ID).Scan(&state, &trigger, &version, &jobState); err != nil {
+			return err
+		}
+		if state != RunPending || version != jobVersion || jobState != JobActive && !(jobState == JobPaused && trigger == "manual") {
+			stale = true
+			return nil
+		}
 		if err := endRun(tx, e); err != nil {
 			return err
 		}
 		return enqueueRunNotices(tx, e, outs)
 	})
-	return held, err
+	return held, stale, err
 }
 
 // StartLocalRun marks a pending run running without a message: a watch
@@ -628,7 +641,7 @@ func enqueueRunNotices(tx *sql.Tx, e RunEnd, outs []core.Outbound) error {
 			return nil
 		}
 	}
-	return enqueueAll(tx, outs)
+	return enqueueJobAll(tx, e.Job, outs)
 }
 
 // HeldRun is a running run at startup, with its message's state and whether
@@ -685,7 +698,7 @@ func (s *Store) SetMeta(key string, v int64) error {
 // PrivateChat is the newest private chat p wrote to the bot from, if any.
 func (s *Store) PrivateChat(p core.Principal) (core.ConvKey, bool, error) {
 	var k core.ConvKey
-	err := s.db.QueryRow(`SELECT iface,chat,thread FROM inbound WHERE platform=? AND user_id=? AND private=1 AND origin=? ORDER BY id DESC LIMIT 1`, p.Platform, p.ID, core.OriginLive).Scan(&k.Interface, &k.Chat, &k.Thread)
+	err := s.db.QueryRow(`SELECT iface,chat,thread FROM inbound WHERE platform=? AND user_id=? AND private=1 AND origin=? AND NOT (iface='telegram' AND (thread LIKE 'biz%' OR chat LIKE 'biz%')) ORDER BY id DESC LIMIT 1`, p.Platform, p.ID, core.OriginLive).Scan(&k.Interface, &k.Chat, &k.Thread)
 	if errors.Is(err, sql.ErrNoRows) {
 		return k, false, nil
 	}
@@ -735,8 +748,13 @@ func (s *Store) tx(f func(*sql.Tx) error) error {
 }
 
 func enqueueAll(tx *sql.Tx, outs []core.Outbound) error {
+	return enqueueJobAll(tx, "", outs)
+}
+
+// enqueueJobAll enqueues outs of scheduler job job (enqueueJob).
+func enqueueJobAll(tx *sql.Tx, job string, outs []core.Outbound) error {
 	for _, o := range outs {
-		if _, err := enqueue(tx, o); err != nil {
+		if _, err := enqueueJob(tx, o, job); err != nil {
 			return err
 		}
 	}

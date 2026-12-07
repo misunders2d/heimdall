@@ -50,10 +50,24 @@ Owner rule, 2026-11-10: only the main branch may run in production. A release is
 static build) passed, and which passed the real-engine check on the host,
 as the owner OS user, with the candidate binary:
 `deploy/contabo/engine-check.sh "$RELEASE"`. It sends one trivial prompt per
-installed engine (`!codex`, `!claude`, `!pi`) through `heimdall local` with
-a scratch config and data dir and `MEMENTO_PROCESSING=1`, and prints only
-`pass`, `fail` or `skipped` per engine. CI uses fake harnesses only. The
-check does not cover owner_slack launches.
+installed engine (`!codex`, `!claude`, `!pi`, `!omp`, `!agy`) through
+`heimdall local` with a scratch config and data dir and
+`MEMENTO_PROCESSING=1`, then runs the prompt-cache gate
+(`cache-check.py`, python3): two warm turns, where both turns must report
+usage, turn 2's first request must read from cache more than turn 1's read
+plus 90% of the rest of turn 1's prompt (when turn 1 read nothing, all of
+turn 1's prompt but max(512, 2%) tokens, never under 85% and never zero;
+85% or more is `INCONCLUSIVE`), the
+stored prompts must be exactly the person's two texts in order, and, after
+the check confirms the draft with a bare `yes` (Heimdall answers it; no
+engine turn), the scratch database must hold one active one-off reminder at
+tomorrow 09:00 UTC naming the activity, no other active job or draft, and no
+job after turn 1. It prints
+only metrics and `pass`, `FAIL` (with the cause it found), `INCONCLUSIVE`
+(a multi-request turn total, or a cold turn 1 whose partial reuse cannot be
+told from the vendor's prefix; never a pass) or `skipped` per engine. `cache-check.py --bare ENGINE DIR` runs the
+same two turns on the engine's own CLI, without Heimdall, for comparison. CI uses fake harnesses only. The check does not cover owner_slack
+launches.
 
 Only `heimdall run` upgrades the database schema. `heimdall sched` and
 `heimdall drain` never migrate. They serve schemas from

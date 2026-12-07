@@ -11,11 +11,12 @@ import (
 
 // Reactor is an optional Interface whose messages the harness may react
 // to, as the hub's Telegram reactions: each message the harness is given
-// gets a random ref and the interface's note, and an answer may end with
-// [react: <ref> <emoji>] lines.
+// gets a random ref, tagged "[react ref: <ref>]" in its turn context, and
+// an answer may end with [react: <ref> <emoji>] lines.
 type Reactor interface {
-	// ReactionNote tells the harness how to react to one message.
-	ReactionNote(ref string) string
+	// ReactionRule is the one-line reaction rule, given once in the
+	// session instructions ("" for none).
+	ReactionRule() string
 	// Reaction normalizes an emoji and reports whether the interface can
 	// set it as a reaction.
 	Reaction(emoji string) (string, bool)
@@ -31,14 +32,15 @@ func newRef() string {
 	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
 }
 
-// react gives each live message in items its reaction note, and the turn a
-// ref for it. An album's parts share one ref, which targets the first part.
-// It returns the refs added.
+// react gives each live message in items its reaction ref tag, and the
+// turn a ref for it. An album's parts share one ref, which targets the
+// first part. It returns the refs added.
 func (c *conv) react(t *turn, items []item) []string {
 	r, ok := c.r.ifaces[c.key.Interface].(Reactor)
 	if !ok {
 		return nil
 	}
+	tagged := r.ReactionRule() != ""
 	var added []string
 	album := map[string]string{}
 	t.mu.Lock()
@@ -60,10 +62,16 @@ func (c *conv) react(t *turn, items []item) []string {
 				album[row.Group] = ref
 			}
 		}
-		items[i].react = r.ReactionNote(ref)
+		if tagged {
+			items[i].react = reactRef(ref)
+		}
 	}
 	return added
 }
+
+// reactRef tags one message the harness may react to; the rule itself is in
+// the session instructions.
+func reactRef(ref string) string { return "[react ref: " + ref + "]" }
 
 func (c *conv) unreact(t *turn, refs []string) {
 	t.mu.Lock()

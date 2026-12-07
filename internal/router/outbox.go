@@ -51,8 +51,12 @@ func (c *conv) outboxNote(t *turn) string {
 		c.r.log.Printf("turn %d: turn directory not created, no outbox: %v", t.id, err)
 		return ""
 	}
-	return fmt.Sprintf("[Files: to send files to this chat, save them in %s before your final answer. Heimdall sends the files it finds there after your answer: at most %d, up to %d MB each. To send a file with a caption as one message, also save the caption text, written like your answer, as <file name>%s beside it (clip.gif and clip.gif%s); a caption too long for one message (Telegram: 1024 characters after formatting) is sent in full as a separate message right after the file. Never put anything there the chat should not see.]", dir.Outbox(), maxOutFiles, maxOutFile>>20, harness.CaptionSuffix, harness.CaptionSuffix)
+	return "[Files out: " + dir.Outbox() + "]"
 }
+
+// filesRule is the outbox rule, given once in the session instructions; each
+// turn names only its own directory (outboxNote).
+var filesRule = fmt.Sprintf("[Files: to send files to this chat, save them before your final answer in this turn's \"Files out\" directory (named in turn context). Heimdall sends at most %d, up to %d MB each. A caption, written like your answer, goes in <file name>%s beside its file. Never put anything there the chat should not see.]", maxOutFiles, maxOutFile>>20, harness.CaptionSuffix)
 
 // collect copies the files the harness left in the turn's outbox into
 // Heimdall's outbox directory.
