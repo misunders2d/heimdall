@@ -1205,8 +1205,9 @@ func (c *conv) routeRow(row store.InboundRow, choice *command) bool {
 	}
 	it := item{row: row, role: role, harness: cmd.Harness, next: cmd.Next || row.MCPControl, text: cmd.Text}
 	// Steer only the sender's own turn: sessions are per verified caller, so
-	// nobody steers another person's turn.
-	if t := c.turn; t != nil && t.done == nil && !t.stopped.Load() && !it.next && it.harness == "" && row.From.Key() == t.who {
+	// nobody steers another person's turn. A Slack owner tag carries
+	// owner-token context and may steer only an owner-role turn.
+	if t := c.turn; t != nil && t.done == nil && !t.stopped.Load() && !it.next && it.harness == "" && row.From.Key() == t.who && (!row.SlackOwnerTag || t.role == core.RoleOwner) {
 		t.steerQ = append(t.steerQ, it)
 		return true
 	}
@@ -2312,6 +2313,34 @@ func (c *conv) steerNext(ctx context.Context, t *turn) {
 	}
 	items := t.steerQ
 	t.steerQ = nil
+	var ready []item
+	for _, it := range items {
+		if !it.row.SlackOwnerTag {
+			ready = append(ready, it)
+			continue
+		}
+		if t.role != core.RoleOwner {
+			c.queue = append(c.queue, it)
+			continue
+		}
+		role, _, ok, err := c.r.opt.Access.Check(it.row.From, c.key)
+		if err != nil {
+			c.r.log.Printf("message %d in %s steer held: %v; checked again shortly", it.row.ID, c.key, err)
+			c.holdForAccess(it.row)
+			continue
+		}
+		if !ok || role != core.RoleOwner {
+			c.r.log.Printf("message %d from %s in %s steer rejected: owner tag requires owner role", it.row.ID, it.row.From.Key(), c.key)
+			_ = c.r.store.SetInbound(it.row.ID, store.InRejected, "owner tag requires owner role")
+			c.r.release(it.row.Inbound)
+			continue
+		}
+		ready = append(ready, it)
+	}
+	if len(ready) == 0 {
+		return
+	}
+	items = ready
 	// Recorded before the hand-over: from here on a crash reports the
 	// message as unconfirmed instead of replaying it.
 	for i, it := range items {

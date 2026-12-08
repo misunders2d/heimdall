@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -52,6 +54,9 @@ func ownerMentionSlack(t *testing.T) *ownerEnv {
 		userToken := r.Header.Get("Authorization") == "Bearer test-work-user"
 		method := strings.TrimPrefix(r.URL.Path, "/")
 		channel := str(args["channel"])
+		if channel == "" {
+			channel = str(args["channel_id"])
+		}
 		fail := func(code string) bool {
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": code})
 			return true
@@ -73,7 +78,7 @@ func ownerMentionSlack(t *testing.T) *ownerEnv {
 		}
 		if botless[channel] {
 			switch method {
-			case "conversations.history", "conversations.replies", "conversations.info", "chat.postMessage", "reactions.add":
+			case "conversations.history", "conversations.replies", "conversations.info", "chat.postMessage", "reactions.add", "files.completeUploadExternal":
 				switch channel {
 				case "C08":
 					return fail("not_in_channel")
@@ -579,4 +584,32 @@ func TestOwnerMentionTransientVerification(t *testing.T) {
 			}
 		})
 	}
+	t.Run("upload warning retries on transient verification", func(t *testing.T) {
+		e := ownerMentionSlack(t)
+		p := filepath.Join(t.TempDir(), "report.txt")
+		if err := os.WriteFile(p, []byte("hello"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out := core.Outbound{ID: 13, Conv: core.ConvKey{Interface: "slack", Chat: "G9", Thread: "990.000001"}, ReplyTo: "990.000001", SlackOwnerTag: true, File: &core.File{Path: p, Name: "report.txt"}}
+		e.mu.Lock()
+		e.usersFail = "service_unavailable"
+		e.mu.Unlock()
+		err := e.s.Send(context.Background(), out)
+		if err == nil || errors.As(err, new(router.PermanentError)) {
+			t.Fatalf("want retryable warning delivery error, got %v", err)
+		}
+		if calls := e.userCalls(); len(calls) != 0 {
+			t.Fatalf("used the owner token before verification: %v", calls)
+		}
+		e.mu.Lock()
+		e.usersFail = ""
+		e.mu.Unlock()
+		out.Attempt = 1
+		if err := e.s.Send(context.Background(), out); err != nil {
+			t.Fatal(err)
+		}
+		if posts := e.userPosts(); len(posts) != 1 || !strings.Contains(str(posts[0]["text"]), "File upload failed: report.txt:") {
+			t.Fatalf("retry did not post upload warning via owner token: %v", posts)
+		}
+	})
 }

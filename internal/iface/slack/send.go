@@ -88,8 +88,12 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 			}
 			warning.Formatted = false
 			warning.TurnID = 0
-			if sent := s.sendText(ctx, warning); sent == nil {
+			sent := s.sendText(ctx, warning)
+			if sent == nil {
 				return nil
+			}
+			if errors.As(err, new(router.PermanentError)) && !errors.As(sent, new(router.PermanentError)) {
+				return sent
 			}
 		}
 		return err
