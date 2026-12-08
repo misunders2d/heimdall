@@ -135,3 +135,77 @@ func TestMessageWaitsForUnreadableAccessFiles(t *testing.T) {
 		}
 	})
 }
+
+// A stored owner tag was admitted (and its context read) as the owner's: if
+// he is demoted before it runs, it is refused, never run as an employee turn.
+func TestQueuedOwnerTagRefusedAfterDemotion(t *testing.T) {
+	e, write := accessEnv(t, "omp", 4)
+	write(`{"users":["42"]}`) // still admitted as an employee once demoted
+	e.sendIn(accessBoss, accessChat, "!status")
+	e.reply()
+	t.Setenv("ADMIN_USER_IDS", "7")
+	row, _, err := e.st.AddInbound(core.Inbound{Conv: accessChat, MsgID: "tagged", From: accessBoss, Origin: core.OriginLive, Text: "tagged hello", SlackOwnerTag: true, Context: "read with the owner's token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.r.dispatch(row)
+	eventuallyTrue(t, "owner tag refused", func() bool {
+		o, ok, err := e.st.InboundOutcome(accessChat, "tagged")
+		return err == nil && ok && o.State == store.InRejected && o.Detail == "owner tag requires owner role"
+	})
+	e.noReply(300 * time.Millisecond)
+	// The same caller's untagged message still runs, as an employee.
+	e.sendIn(accessBoss, accessChat, "plain hello")
+	if out := e.reply(); strings.Contains(out.Text, "tagged hello") || out.SlackOwnerTag {
+		t.Fatalf("refused tag reached a turn: %+v", out)
+	}
+	if o, ok, err := e.st.InboundOutcome(accessChat, "tagged"); err != nil || !ok || o.State != store.InRejected {
+		t.Fatalf("tagged outcome changed: %+v %v", o, err)
+	}
+}
+
+// A Slack owner tag carries owner-token context: it must never steer into a
+// running employee turn (e.g. after promotion), and steer handoff must recheck
+// that the sender still holds the owner role.
+func TestOwnerTagSteerRoleBoundaries(t *testing.T) {
+	t.Run("promoted owner does not steer employee turn", func(t *testing.T) {
+		e, write := accessEnv(t, "omp", 4)
+		write(`{"users":["42"]}`)
+		t.Setenv("ADMIN_USER_IDS", "7") // starts as employee
+		e.sendIn(accessBoss, accessChat, "employee work LINGER=1")
+		time.Sleep(250 * time.Millisecond)
+		t.Setenv("ADMIN_USER_IDS", "42") // promoted to owner while employee turn runs
+		row, _, err := e.st.AddInbound(core.Inbound{Conv: accessChat, MsgID: "promoted-tag", From: accessBoss, Origin: core.OriginLive, Text: "tagged steer", SlackOwnerTag: true, Context: "owner-token-secret"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.r.dispatch(row)
+		first := e.reply()
+		if strings.Contains(first.Text, "tagged steer") || strings.Contains(first.Text, "owner-token-secret") || first.SlackOwnerTag {
+			t.Fatalf("owner tag steered into running employee turn: %+v", first)
+		}
+		second := e.reply()
+		if !strings.Contains(second.Text, "tagged steer") || !second.SlackOwnerTag {
+			t.Fatalf("owner tag did not run as its own owner turn: %+v", second)
+		}
+	})
+	t.Run("demoted owner steer rejected at handoff", func(t *testing.T) {
+		e, write := accessEnv(t, "omp", 4)
+		write(`{"users":["42"]}`)
+		row, _, err := e.st.AddInbound(core.Inbound{Conv: accessChat, MsgID: "demoted-steer", From: accessBoss, Origin: core.OriginLive, Text: "tagged steer", SlackOwnerTag: true, Context: "owner-token-secret"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &conv{r: e.r, key: accessChat}
+		tr := &turn{id: 1, who: accessBoss.Key(), role: core.RoleOwner, ready: true, steerQ: []item{{row: row, role: core.RoleOwner, text: row.Text}}}
+		t.Setenv("ADMIN_USER_IDS", "7") // demoted to employee before steer handoff
+		c.steerNext(context.Background(), tr)
+		if tr.steering {
+			t.Fatal("demoted owner tag was handed off as steer")
+		}
+		o, ok, err := e.st.InboundOutcome(accessChat, "demoted-steer")
+		if err != nil || !ok || o.State != store.InRejected || o.Detail != "owner tag requires owner role" {
+			t.Fatalf("want rejected steer outcome, got %+v %v %v", o, ok, err)
+		}
+	})
+}

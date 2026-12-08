@@ -197,6 +197,7 @@ type Inbound struct {
 	MCPControl                bool   // set only by router eligibility rewrite
 	SlackPrivateOwnerVerified bool   // live owner + conversations.info verified 1:1 DM
 	SlackReadVerified         bool   // private owner verification AND owner_slack enabled
+	SlackOwnerTag             bool   // owner role + his bot tag seen via his own token
 	OAuthActor                string // interface-verified native OAuth actor; never role authority
 	OAuthInstallation         string // bot installation, from auth.test
 
@@ -392,6 +393,9 @@ type Outbound struct {
 	SlackWatch        SlackWatchRef
 	Window            *DeliveryWindow // optional schedule for delivery attempts, including retries
 	CreatedAt         time.Time       // durable queue creation time, bounds reconciliation
+	// SlackOwnerTag carries the answered message's admission: only then may
+	// Slack post through the owner's token where the bot is absent.
+	SlackOwnerTag bool
 
 	ID      int64 // stable outbound row ID, set by delivery
 	TurnID  int64 // originating turn, zero for commands

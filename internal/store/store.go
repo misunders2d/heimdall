@@ -204,6 +204,7 @@ ALTER TABLE turns ADD COLUMN background TEXT NOT NULL DEFAULT '';`,
 type inExtra struct {
 	MCPControl        bool               `json:"mcp_control,omitempty"`
 	SlackReadVerified bool               `json:"slack_read_verified,omitempty"`
+	SlackOwnerTag     bool               `json:"slack_owner_tag,omitempty"`
 	OAuthActor        string             `json:"oauth_actor,omitempty"`
 	OAuthInstallation string             `json:"oauth_installation,omitempty"`
 	Context           string             `json:"context,omitempty"`
@@ -216,8 +217,8 @@ type inExtra struct {
 }
 
 func inExtraOf(in core.Inbound) (string, error) {
-	x := inExtra{MCPControl: in.MCPControl, SlackReadVerified: in.SlackReadVerified, OAuthActor: in.OAuthActor, OAuthInstallation: in.OAuthInstallation, ControlIngress: in.ControlIngress, InterfaceReply: in.InterfaceReply, Context: in.Context, Attachments: in.Attachments, Group: in.Group, Run: in.Run, Review: in.Review}
-	if !x.MCPControl && !x.SlackReadVerified && x.OAuthActor == "" && x.OAuthInstallation == "" && x.ControlIngress == 0 && x.InterfaceReply == "" && x.Context == "" && len(x.Attachments) == 0 && x.Group == "" && x.Run == nil && x.Review == nil {
+	x := inExtra{MCPControl: in.MCPControl, SlackReadVerified: in.SlackReadVerified, SlackOwnerTag: in.SlackOwnerTag, OAuthActor: in.OAuthActor, OAuthInstallation: in.OAuthInstallation, ControlIngress: in.ControlIngress, InterfaceReply: in.InterfaceReply, Context: in.Context, Attachments: in.Attachments, Group: in.Group, Run: in.Run, Review: in.Review}
+	if !x.MCPControl && !x.SlackReadVerified && !x.SlackOwnerTag && x.OAuthActor == "" && x.OAuthInstallation == "" && x.ControlIngress == 0 && x.InterfaceReply == "" && x.Context == "" && len(x.Attachments) == 0 && x.Group == "" && x.Run == nil && x.Review == nil {
 		return "", nil
 	}
 	b, err := json.Marshal(x)
@@ -225,7 +226,7 @@ func inExtraOf(in core.Inbound) (string, error) {
 }
 
 func (x inExtra) apply(in *core.Inbound) {
-	in.MCPControl, in.SlackReadVerified = x.MCPControl, x.SlackReadVerified
+	in.MCPControl, in.SlackReadVerified, in.SlackOwnerTag = x.MCPControl, x.SlackReadVerified, x.SlackOwnerTag
 	in.OAuthActor, in.OAuthInstallation = x.OAuthActor, x.OAuthInstallation
 	in.ControlIngress = x.ControlIngress
 	in.Context, in.Attachments, in.Group, in.InterfaceReply = x.Context, x.Attachments, x.Group, x.InterfaceReply
@@ -235,6 +236,7 @@ func (x inExtra) apply(in *core.Inbound) {
 // outExtra is the outbound extra column: delivery details beyond the text.
 type outExtra struct {
 	SlackOwnerMention string               `json:"slack_owner_mention,omitempty"`
+	SlackOwnerTag     bool                 `json:"slack_owner_tag,omitempty"`
 	SlackWatch        core.SlackWatchRef   `json:"slack_watch,omitzero"`
 	Window            *core.DeliveryWindow `json:"delivery_window,omitempty"`
 	TurnID            int64                `json:"turn_id,omitempty"`
@@ -248,11 +250,11 @@ type outExtra struct {
 }
 
 func outExtraOf(out core.Outbound, job string) (string, error) {
-	x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, SlackOwnerMention: out.SlackOwnerMention, SlackWatch: out.SlackWatch}
+	x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, SlackOwnerMention: out.SlackOwnerMention, SlackOwnerTag: out.SlackOwnerTag, SlackWatch: out.SlackWatch}
 	if x.TurnID == 0 {
 		x.JobID = job
 	}
-	if x.Window == nil && x.TurnID == 0 && !x.Formatted && len(x.Reactions) == 0 && x.File == nil && x.SlackOwnerMention == "" && x.JobID == "" {
+	if x.Window == nil && x.TurnID == 0 && !x.Formatted && len(x.Reactions) == 0 && x.File == nil && x.SlackOwnerMention == "" && !x.SlackOwnerTag && x.JobID == "" {
 		return "", nil
 	}
 	b, err := json.Marshal(x)
@@ -261,7 +263,7 @@ func outExtraOf(out core.Outbound, job string) (string, error) {
 
 func (x outExtra) apply(out *core.Outbound) {
 	out.Window = x.Window
-	out.SlackOwnerMention = x.SlackOwnerMention
+	out.SlackOwnerMention, out.SlackOwnerTag = x.SlackOwnerMention, x.SlackOwnerTag
 	out.SlackWatch = x.SlackWatch
 	out.Formatted, out.Reactions, out.File, out.TurnID = x.Formatted, x.Reactions, x.File, x.TurnID
 }
@@ -1001,6 +1003,9 @@ type Interrupted struct {
 	Messages  int
 	Cutoffs   int
 	Stopped   bool // a stop or reset fenced it: it already had its answer
+	// SlackOwnerTag: ReplyTo is the owner's admitted Slack bot tag, read
+	// from that message's stored admission (no turns column).
+	SlackOwnerTag bool
 }
 
 // Recovered is what a restart cut off.
@@ -1286,7 +1291,9 @@ func legacyJobTarget(def string, created core.ConvKey) (core.ConvKey, string, st
 }
 
 func runningTurns(tx *sql.Tx, only int64) ([]Interrupted, error) {
-	rows, err := tx.Query(`SELECT t.id,t.iface,t.chat,t.thread,t.role,t.principal,t.harness,t.reply_to,(SELECT count(*) FROM inbound i WHERE i.turn_id=t.id AND i.state IN (?,?)),t.restart_count,t.no_resume FROM turns t WHERE t.state=? AND (?=0 OR t.id=?) ORDER BY t.id`, InRunning, InSteered, TurnRunning, only, only)
+	rows, err := tx.Query(`SELECT t.id,t.iface,t.chat,t.thread,t.role,t.principal,t.harness,t.reply_to,(SELECT count(*) FROM inbound i WHERE i.turn_id=t.id AND i.state IN (?,?)),t.restart_count,t.no_resume,
+		CASE WHEN t.reply_to='' THEN '' ELSE COALESCE((SELECT i.extra FROM inbound i WHERE i.iface=t.iface AND i.chat=t.chat AND i.msg_id=t.reply_to),'') END
+		FROM turns t WHERE t.state=? AND (?=0 OR t.id=?) ORDER BY t.id`, InRunning, InSteered, TurnRunning, only, only)
 	if err != nil {
 		return nil, err
 	}
@@ -1294,11 +1301,17 @@ func runningTurns(tx *sql.Tx, only int64) ([]Interrupted, error) {
 	var out []Interrupted
 	for rows.Next() {
 		var t Interrupted
-		var role string
-		if err := rows.Scan(&t.Turn, &t.Conv.Interface, &t.Conv.Chat, &t.Conv.Thread, &role, &t.Principal, &t.Harness, &t.ReplyTo, &t.Messages, &t.Cutoffs, &t.Stopped); err != nil {
+		var role, extra string
+		if err := rows.Scan(&t.Turn, &t.Conv.Interface, &t.Conv.Chat, &t.Conv.Thread, &role, &t.Principal, &t.Harness, &t.ReplyTo, &t.Messages, &t.Cutoffs, &t.Stopped, &extra); err != nil {
 			return nil, err
 		}
 		t.Role = core.Role(role)
+		if extra != "" {
+			var x inExtra
+			if json.Unmarshal([]byte(extra), &x) == nil {
+				t.SlackOwnerTag = x.SlackOwnerTag
+			}
+		}
 		out = append(out, t)
 	}
 	return out, rows.Err()

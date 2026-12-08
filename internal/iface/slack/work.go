@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -137,9 +138,35 @@ func workAttribution(id string) string {
 	return "AI assistant covering for <@" + id + "> while they’re away."
 }
 
-// eventAdmission filters user-authorized events before persistence. The
-// verified DM with the bot can still use ordinary addressed handling.
+// mentionAttribution prefixes replies the owner's token posts where the bot
+// is absent, after the owner tagged the bot.
+func mentionAttribution(id string) string {
+	return "AI assistant covering for <@" + id + ">."
+}
+
+// hasWorkAttribution recognizes both attributed reply forms; loop guards
+// must never read them back as the owner's own words.
+func hasWorkAttribution(text, id string) bool {
+	return strings.HasPrefix(text, "AI assistant covering for <@"+id+">")
+}
+
+// ownerMention is the owner's own live bot tag: no bot, no connector post,
+// no attributed reply. sentUsing is checked on the raw text.
+func (s *Slack) ownerMention(m eventMessage) bool {
+	return m.User != "" && m.User == s.opt.WorkOwnerID && m.BotID == "" &&
+		slices.Contains([]string{"", "file_share", "thread_broadcast"}, m.Subtype) &&
+		!sentUsing.MatchString(m.Text) && !hasWorkAttribution(m.Text, m.User) && s.mention().MatchString(m.Text)
+}
+
 func (s *Slack) eventAdmission(raw json.RawMessage) (ok, ownerOnly bool, err error) {
+	ok, ownerOnly, _, err = s.admission(raw)
+	return ok, ownerOnly, err
+}
+
+// admission filters user-authorized events before persistence. The verified
+// DM with the bot can still use ordinary addressed handling. tagged marks the
+// owner's bot tag seen only through the owner's token: anywhere he can see.
+func (s *Slack) admission(raw json.RawMessage) (ok, ownerOnly, tagged bool, err error) {
 	var p struct {
 		Event          eventMessage
 		Authorizations []struct {
@@ -149,15 +176,16 @@ func (s *Slack) eventAdmission(raw json.RawMessage) (ok, ownerOnly bool, err err
 		}
 	}
 	if json.Unmarshal(raw, &p) != nil {
-		return false, false, nil
+		return false, false, false, nil
 	}
 	m := p.Event
+	tag := s.ownerMention(m)
 	m.Text = sentUsing.ReplaceAllString(m.Text, "")
-	if m.User != "" && m.User == s.opt.WorkOwnerID && strings.HasPrefix(m.Text, workAttribution(m.User)) {
-		return false, false, nil // our own attributed reply via the user token
+	if m.User != "" && m.User == s.opt.WorkOwnerID && hasWorkAttribution(m.Text, m.User) {
+		return false, false, false, nil // our own attributed reply via the user token
 	}
 	if len(p.Authorizations) == 0 {
-		return true, false, nil // legacy and bot-only envelopes without authorizations
+		return true, false, false, nil // legacy and bot-only envelopes without authorizations
 	}
 	workUser := false
 	for _, a := range p.Authorizations {
@@ -165,26 +193,30 @@ func (s *Slack) eventAdmission(raw json.RawMessage) (ok, ownerOnly bool, err err
 			continue
 		}
 		if a.IsBot && a.UserID == s.botID {
-			return true, false, nil
+			return true, false, false, nil
 		}
 		if !a.IsBot && s.workUser != nil && a.UserID == s.opt.WorkOwnerID {
 			workUser = true
 		}
 	}
 	if !workUser || m.Type != "message" || m.BotID != "" || m.User == "" || m.User == s.botID {
-		return false, false, nil
+		return false, false, false, nil
 	}
 	if s.ownerBotDM != "" && m.Channel == s.ownerBotDM && m.ChannelType == "im" && m.User == s.opt.WorkOwnerID {
-		return true, false, nil
+		return true, false, false, nil
+	}
+	// A 1:1 DM tag is settled in process: only a verified bot DM is private.
+	if tag {
+		return true, false, true, nil
 	}
 	command := router.NormalizeSlash(stripBoundaryMention(strings.TrimSpace(unescape(m.Text)), s.mention()), s.botID)
 	w, err := s.watch(m.Channel, first(m.ThreadTS, m.TS))
 	if err != nil {
-		return false, true, err
+		return false, true, false, err
 	}
 	// A human sender in the owner's 1:1 DM is talking to the owner.
 	// A bot mention there may be a reference, so leave it to the brief.
-	return s.watchPost(m, command, w.Mode, m.ChannelType != "im" && s.mention().MatchString(m.Text)), true, nil
+	return s.watchPost(m, command, w.Mode, m.ChannelType != "im" && s.mention().MatchString(m.Text)), true, false, nil
 }
 
 // watchPost keeps commands and sign-in on the normal path. Answer watches
@@ -231,7 +263,7 @@ func (s *Slack) CheckSlackOwnerReply(ctx context.Context, route core.ConvKey, po
 			}
 			for _, m := range result.Messages {
 				if m.User == s.opt.WorkOwnerID && m.BotID == "" && compareTS(m.TS, posted) > 0 &&
-					!strings.HasPrefix(m.Text, workAttribution(m.User)) {
+					!hasWorkAttribution(m.Text, m.User) {
 					return core.ErrSlackOwnerReplied
 				}
 			}

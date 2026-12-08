@@ -199,6 +199,16 @@ func (f *slackFake) serve(w http.ResponseWriter, r *http.Request) {
 			if method == "conversations.history" && m["thread_ts"] != "" && m["thread_ts"] != nil {
 				continue
 			}
+			// Slack bounds: oldest/latest are exclusive unless inclusive;
+			// replies always lead with the thread parent.
+			ts, inclusive := str(m["ts"]), args["inclusive"] == "true"
+			parent := method == "conversations.replies" && ts == str(args["ts"])
+			if o := str(args["oldest"]); !parent && o != "" && (compareTS(ts, o) < 0 || compareTS(ts, o) == 0 && !inclusive) {
+				continue
+			}
+			if l := str(args["latest"]); !parent && l != "" && (compareTS(ts, l) > 0 || compareTS(ts, l) == 0 && !inclusive) {
+				continue
+			}
 			found = append(found, m)
 		}
 		response["messages"] = found
@@ -206,6 +216,9 @@ func (f *slackFake) serve(w http.ResponseWriter, r *http.Request) {
 		f.seq++
 		ts := fmt.Sprintf("1000.%06d", f.seq)
 		message := map[string]any{"channel": args["channel"], "thread_ts": args["thread_ts"], "ts": ts, "user": "Ubot", "bot_id": "Bbot", "text": args["text"], "metadata": args["metadata"]}
+		if authorization == "Bearer test-work-user" {
+			message["user"], message["bot_id"] = "Uowner", "" // the owner's own token authors a person message
+		}
 		f.messages = append(f.messages, message)
 		response["ts"] = ts
 	case "chat.update":

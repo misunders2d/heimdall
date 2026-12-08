@@ -953,6 +953,35 @@ func TestPrivateChatReachesHarness(t *testing.T) {
 	want(t, e.reply(), "never started", "PI_EXTERNAL_MCP_PRIVATE=1 ")
 }
 
+// A reply carries the answered message's Slack owner-tag admission through
+// the durable outbox, for turns and commands alike; nothing else does.
+func TestSlackOwnerTagReachesReply(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"omp"}, "omp")
+	boss := core.Principal{Platform: "fake", ID: "owner", Name: "owner"}
+	for i, tc := range []struct {
+		text string
+		tag  bool
+	}{{"hi", true}, {"hi", false}, {"!status", true}} {
+		e.f.in <- core.Inbound{Conv: core.ConvKey{Interface: "fake", Chat: "g"}, MsgID: fmt.Sprint("t", i), From: boss, Origin: core.OriginLive, Text: tc.text, SlackOwnerTag: tc.tag}
+		if out := e.reply(); out.SlackOwnerTag != tc.tag || out.ReplyTo != fmt.Sprint("t", i) {
+			t.Fatalf("%q: tag %t, want %t: %+v", tc.text, out.SlackOwnerTag, tc.tag, out)
+		}
+	}
+}
+
+// A restart notice for a cut-off turn or detached work answers the owner's
+// tag the way the tag was admitted.
+func TestInterruptedNoticeKeepsSlackOwnerTag(t *testing.T) {
+	for _, n := range []int{0, 2} {
+		for _, tag := range []bool{true, false} {
+			out := interruptedNotice(store.Interrupted{Conv: core.ConvKey{Interface: "slack", Chat: "G9", Thread: "1.1"}, ReplyTo: "1.2", Harness: "codex", Messages: n, SlackOwnerTag: tag})
+			if out.SlackOwnerTag != tag || out.ReplyTo != "1.2" || out.Text == "" {
+				t.Fatalf("%d messages, tag %t: %+v", n, tag, out)
+			}
+		}
+	}
+}
+
 func TestRestartDuringSteerHandoverNeverReplays(t *testing.T) {
 	e, emp := employeeSetup(t, []string{"omp"}, "omp")
 	e.sendAs(emp, "-101", "work WAIT_STEER")

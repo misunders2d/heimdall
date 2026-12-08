@@ -716,6 +716,7 @@ type turn struct {
 	firstPrompt string
 	firstImages []harness.Image
 	replyTo     string
+	ownerTag    bool // replyTo is the owner's Slack bot tag, as admitted
 	started     time.Time
 
 	// loop-owned
@@ -1016,13 +1017,13 @@ func (c *conv) armAlbum(ctx context.Context, key string, a *album, wait time.Dur
 }
 
 func (c *conv) reply(row store.InboundRow, text string) {
-	c.r.enqueue(core.Outbound{Conv: c.key, ReplyTo: row.MsgID, Text: c.r.scrub(text)})
+	c.r.enqueue(core.Outbound{Conv: c.key, ReplyTo: row.MsgID, SlackOwnerTag: row.SlackOwnerTag, Text: c.r.scrub(text)})
 }
 
 // answer settles a ! command and its reply together. If that cannot be
 // recorded the message stays pending and is answered after a restart.
 func (c *conv) answer(row store.InboundRow, e store.CommandEnd, text string) {
-	e.Reply = core.Outbound{Conv: c.key, ReplyTo: row.MsgID, Text: c.r.scrub(text) + "\n— heimdall", Formatted: (e.Detail == "job" || e.Detail == "job answer") && scheduler.Formatted(text)}
+	e.Reply = core.Outbound{Conv: c.key, ReplyTo: row.MsgID, SlackOwnerTag: row.SlackOwnerTag, Text: c.r.scrub(text) + "\n— heimdall", Formatted: (e.Detail == "job" || e.Detail == "job answer") && scheduler.Formatted(text)}
 	if err := c.r.store.AnswerCommand(row.ID, c.key, e); err != nil {
 		c.r.log.Printf("message %d: command %s not recorded: %v", row.ID, e.Detail, err)
 		return
@@ -1093,6 +1094,14 @@ func (c *conv) routeRow(row store.InboundRow, choice *command) bool {
 		c.r.release(row.Inbound)
 		return false
 	}
+	if row.SlackOwnerTag && role != core.RoleOwner {
+		// Admitted as the owner's tag (context read with his token): a
+		// demotion before this row runs never makes it another role's turn.
+		c.r.log.Printf("message %d from %s in %s rejected: owner tag without the owner role", row.ID, row.From.Key(), c.key)
+		_ = c.r.store.SetInbound(row.ID, store.InRejected, "owner tag requires owner role")
+		c.r.release(row.Inbound)
+		return false
+	}
 	if row.InterfaceReply != "" {
 		c.answer(row, store.CommandEnd{Detail: "interface warning"}, row.InterfaceReply)
 		return false
@@ -1117,7 +1126,7 @@ func (c *conv) routeRow(row store.InboundRow, choice *command) bool {
 		text := "Durable commitments are not enabled here."
 		if w := c.r.opt.Work; w != nil {
 			// The same verified ingress caller as !job; scheduled runs are not live.
-			text = w.Command(durable.Caller{Principal: row.From, Role: role, Conv: c.key, MsgID: row.MsgID, Live: row.Origin == core.OriginLive, Private: row.Private, OAuthActor: row.OAuthActor, OAuthInstallation: row.OAuthInstallation}, cmd.Text)
+			text = w.Command(durable.Caller{Principal: row.From, Role: role, Conv: c.key, MsgID: row.MsgID, Live: row.Origin == core.OriginLive, Private: row.Private, SlackOwnerTag: row.SlackOwnerTag, OAuthActor: row.OAuthActor, OAuthInstallation: row.OAuthInstallation}, cmd.Text)
 		}
 		c.answer(row, store.CommandEnd{Detail: "work"}, text)
 		return false
@@ -1196,8 +1205,9 @@ func (c *conv) routeRow(row store.InboundRow, choice *command) bool {
 	}
 	it := item{row: row, role: role, harness: cmd.Harness, next: cmd.Next || row.MCPControl, text: cmd.Text}
 	// Steer only the sender's own turn: sessions are per verified caller, so
-	// nobody steers another person's turn.
-	if t := c.turn; t != nil && t.done == nil && !t.stopped.Load() && !it.next && it.harness == "" && row.From.Key() == t.who {
+	// nobody steers another person's turn. A Slack owner tag carries
+	// owner-token context and may steer only an owner-role turn.
+	if t := c.turn; t != nil && t.done == nil && !t.stopped.Load() && !it.next && it.harness == "" && row.From.Key() == t.who && (!row.SlackOwnerTag || t.role == core.RoleOwner) {
 		t.steerQ = append(t.steerQ, it)
 		return true
 	}
@@ -1618,18 +1628,18 @@ func (c *conv) start(ctx context.Context) {
 	}
 	c.generation[who] = c.generation[who]
 	startCtx, startCancel := context.WithCancel(ctx)
-	t := &turn{startCtx: startCtx, startCancel: startCancel, generation: c.generation[who], id: id, attempt: 1, resume: first.resume, role: first.role, from: first.row.From, who: who, private: first.row.Private, replyTo: first.row.MsgID, started: time.Now(), batch: batch, job: job, review: review}
+	t := &turn{startCtx: startCtx, startCancel: startCancel, generation: c.generation[who], id: id, attempt: 1, resume: first.resume, role: first.role, from: first.row.From, who: who, private: first.row.Private, replyTo: first.row.MsgID, ownerTag: first.row.SlackOwnerTag, started: time.Now(), batch: batch, job: job, review: review}
 	t.durable = durableRun(first, job, review)
 	if first.resume != nil {
 		t.attempt, t.started, t.refused, t.failed = first.resume.Attempt, first.resume.Started, first.resume.Refused, first.resume.Failed
 	}
 	t.candidates, t.explicit = cands, explicit
 	if review != nil {
-		t.private, t.replyTo = false, ""
+		t.private, t.replyTo, t.ownerTag = false, "", false
 	}
 	c.turn = t
 	if job != nil {
-		t.private, t.replyTo = false, ""
+		t.private, t.replyTo, t.ownerTag = false, "", false
 		c.r.mu.Lock()
 		c.r.jobs[job.Job] = t
 		c.r.mu.Unlock()
@@ -2086,7 +2096,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		if t.job == nil && t.review == nil {
 			notify = func(text string) {
 				if iface := c.r.ifaces[c.key.Interface]; iface != nil {
-					_ = iface.Send(ctx, core.Outbound{Conv: c.key, ReplyTo: t.replyTo, Text: text})
+					_ = iface.Send(ctx, core.Outbound{Conv: c.key, ReplyTo: t.replyTo, SlackOwnerTag: t.ownerTag, Text: text})
 				}
 			}
 		}
@@ -2303,6 +2313,34 @@ func (c *conv) steerNext(ctx context.Context, t *turn) {
 	}
 	items := t.steerQ
 	t.steerQ = nil
+	var ready []item
+	for _, it := range items {
+		if !it.row.SlackOwnerTag {
+			ready = append(ready, it)
+			continue
+		}
+		if t.role != core.RoleOwner {
+			c.queue = append(c.queue, it)
+			continue
+		}
+		role, _, ok, err := c.r.opt.Access.Check(it.row.From, c.key)
+		if err != nil {
+			c.r.log.Printf("message %d in %s steer held: %v; checked again shortly", it.row.ID, c.key, err)
+			c.holdForAccess(it.row)
+			continue
+		}
+		if !ok || role != core.RoleOwner {
+			c.r.log.Printf("message %d from %s in %s steer rejected: owner tag requires owner role", it.row.ID, it.row.From.Key(), c.key)
+			_ = c.r.store.SetInbound(it.row.ID, store.InRejected, "owner tag requires owner role")
+			c.r.release(it.row.Inbound)
+			continue
+		}
+		ready = append(ready, it)
+	}
+	if len(ready) == 0 {
+		return
+	}
+	items = ready
 	// Recorded before the hand-over: from here on a crash reports the
 	// message as unconfirmed instead of replaying it.
 	for i, it := range items {
@@ -2584,7 +2622,7 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		e.State, e.ItemState, e.Clean = store.TurnDone, store.InDone, !res.Unclean
 		text = strings.TrimSpace(res.Answer)
 	}
-	e.Reply = &core.Outbound{TurnID: t.id, Conv: c.key, ReplyTo: t.replyTo, Formatted: e.State == store.TurnDone}
+	e.Reply = &core.Outbound{TurnID: t.id, Conv: c.key, ReplyTo: t.replyTo, SlackOwnerTag: t.ownerTag, Formatted: e.State == store.TurnDone}
 	if r, ok := c.r.ifaces[c.key.Interface].(Reactor); ok && e.State == store.TurnDone {
 		t.mu.Lock()
 		var directives bool
@@ -2610,7 +2648,7 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 	if e.State == store.TurnDone {
 		e.Files = c.fileReplies(t, d.files)
 		if card != "" {
-			e.Draft, e.Job, e.Notices = draft, jobChange, []core.Outbound{{Conv: c.key, ReplyTo: t.replyTo, Text: c.r.scrub(card), Formatted: scheduler.Formatted(card)}}
+			e.Draft, e.Job, e.Notices = draft, jobChange, []core.Outbound{{Conv: c.key, ReplyTo: t.replyTo, SlackOwnerTag: t.ownerTag, Text: c.r.scrub(card), Formatted: scheduler.Formatted(card)}}
 			if e.Reply != nil && e.Reply.Text == "" && len(e.Reply.Reactions) == 0 {
 				e.Reply = nil // only the block: Heimdall's notice says it
 			}
@@ -2850,7 +2888,7 @@ func clipAll(in []string, n int) []string {
 }
 
 func unconfirmedNotice(m store.InboundRow) core.Outbound {
-	return core.Outbound{Conv: m.Conv, ReplyTo: m.MsgID, Text: "⚠ Heimdall restarted during handoff, so the running turn may or may not have received this message. If the turn resumes, Heimdall includes this message as context. Resend it if still needed.\n— heimdall"}
+	return core.Outbound{Conv: m.Conv, ReplyTo: m.MsgID, SlackOwnerTag: m.SlackOwnerTag, Text: "⚠ Heimdall restarted during handoff, so the running turn may or may not have received this message. If the turn resumes, Heimdall includes this message as context. Resend it if still needed.\n— heimdall"}
 }
 
 func interruptedNotice(t store.Interrupted) core.Outbound {
@@ -2865,9 +2903,9 @@ func interruptedNotice(t store.Interrupted) core.Outbound {
 		h = "the harness"
 	}
 	if t.Messages == 0 {
-		return core.Outbound{Conv: t.Conv, ReplyTo: t.ReplyTo, Text: fmt.Sprintf("⚠ Heimdall restarted while %s background work was outstanding. It was interrupted and was not re-run; check existing results before resending.\n— heimdall", h)}
+		return core.Outbound{Conv: t.Conv, ReplyTo: t.ReplyTo, SlackOwnerTag: t.SlackOwnerTag, Text: fmt.Sprintf("⚠ Heimdall restarted while %s background work was outstanding. It was interrupted and was not re-run; check existing results before resending.\n— heimdall", h)}
 	}
-	return core.Outbound{Conv: t.Conv, ReplyTo: t.ReplyTo, Text: fmt.Sprintf("⚠ Heimdall restarted while %s was working on this (%d message(s)). The turn was not re-run; resend if still needed.\n— heimdall", h, t.Messages)}
+	return core.Outbound{Conv: t.Conv, ReplyTo: t.ReplyTo, SlackOwnerTag: t.SlackOwnerTag, Text: fmt.Sprintf("⚠ Heimdall restarted while %s was working on this (%d message(s)). The turn was not re-run; resend if still needed.\n— heimdall", h, t.Messages)}
 }
 
 func stripHarnessTag(text, tag string) string {

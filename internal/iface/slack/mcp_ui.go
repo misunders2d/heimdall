@@ -110,9 +110,16 @@ func redactMCPEvent(raw json.RawMessage) json.RawMessage {
 
 // All owner-only transport controls share the router's admin authority.
 func (s *Slack) owner(p core.Principal) bool {
+	ok, _ := s.ownerCheck(p)
+	return ok
+}
+
+// ownerCheck is owner that keeps unreadable access files
+// (core.ErrAccessUnavailable) apart from a denial, so callers can retry.
+func (s *Slack) ownerCheck(p core.Principal) (bool, error) {
 	if s.opt.Access != nil {
-		r, ok := s.opt.Access.Role(p)
-		return ok && r == core.RoleOwner
+		r, _, ok, err := s.opt.Access.Check(p, core.ConvKey{})
+		return err == nil && ok && r == core.RoleOwner, err
 	}
-	return slices.Contains(s.opt.Owners, p.Key())
+	return slices.Contains(s.opt.Owners, p.Key()), nil
 }
