@@ -139,6 +139,16 @@ func TestOwnerMentionAnywhereAdmission(t *testing.T) {
 			t.Fatalf("context missing prior channel message: %+v", got)
 		}
 	})
+	t.Run("context from bot-less thread", func(t *testing.T) {
+		s, f, _ := ownerMentionSlack(t)
+		f.messages = append(f.messages,
+			map[string]any{"channel": "G9", "ts": "999.000001", "user": "Umargarita", "text": "Thread root"},
+			map[string]any{"channel": "G9", "thread_ts": "999.000001", "ts": "999.000002", "user": "Umargarita", "text": "Which carrier for Q2?"})
+		got, seen := authorizedEvent(t, s, f.event("G9", "mpim", "Uowner", "<@Ubot> answer her", "999.000001"), "Uowner")
+		if !seen || !strings.Contains(got.Context, "Which carrier for Q2?") || strings.Contains(got.Context, "live history fetch failed") {
+			t.Fatalf("context missing prior thread message: %+v", got)
+		}
+	})
 }
 
 func TestOwnerMentionReplyFallback(t *testing.T) {
