@@ -3,6 +3,7 @@ package slack
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -87,7 +88,7 @@ func (s *Slack) process(ctx context.Context, e store.InterfaceEvent, accept func
 	if !pending {
 		return nil
 	}
-	accepted, ownerOnly, err := s.eventAdmission(raw)
+	accepted, ownerOnly, tagged, err := s.admission(raw)
 	if err != nil {
 		return err
 	}
@@ -163,7 +164,7 @@ func (s *Slack) process(ctx context.Context, e store.InterfaceEvent, accept func
 	if text == "" && embedded == "" && len(m.Files) == 0 {
 		return finish()
 	}
-	in := core.Inbound{Conv: core.ConvKey{Interface: "slack", Chat: m.Channel, Thread: thread}, MsgID: m.TS, From: principal, Origin: core.OriginLive, Text: commandText, Private: m.ChannelType == "im", At: time.Now()}
+	in := core.Inbound{Conv: core.ConvKey{Interface: "slack", Chat: m.Channel, Thread: thread}, MsgID: m.TS, From: principal, Origin: core.OriginLive, Text: commandText, Private: m.ChannelType == "im" && !tagged, At: time.Now()}
 	in.OAuthActor, in.OAuthInstallation = "sl_user_"+user.ID, "sl_user_"+s.botID
 	if in.Private && !conversationWork && !s.controlMessage(m) && s.owner(principal) {
 		in.SlackPrivateOwnerVerified = s.privateOwner(ctx, m, principal)
@@ -307,6 +308,8 @@ func (s *Slack) process(ctx context.Context, e store.InterfaceEvent, accept func
 	surface := "channel"
 	if in.Private {
 		surface = "DM"
+	} else if m.ChannelType == "im" {
+		surface = "1:1 DM with another person"
 	} else if m.ChannelType == "mpim" {
 		surface = "multi-user DM"
 	}
@@ -391,6 +394,12 @@ func (s *Slack) contextWith(ctx context.Context, m eventMessage, k core.ConvKey,
 			break
 		}
 		cursor = next
+	}
+	// The owner may tag the bot where only his token can read history.
+	var ae *apiError
+	if fetchErr != nil && api != s.workUser && s.workUser != nil && m.User == s.opt.WorkOwnerID &&
+		errors.As(fetchErr, &ae) && (ae.Code == "channel_not_found" || ae.Code == "not_in_channel") {
+		return s.contextWith(ctx, m, k, s.workUser)
 	}
 	if fetchErr != nil {
 		blocks = append(blocks, "[Slack live history fetch failed; verify history scopes and channel access.]")

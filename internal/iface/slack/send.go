@@ -112,7 +112,7 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 			return err
 		}
 	}
-	var failures atomic.Int32
+	var failures, absent atomic.Int32
 	var reactions sync.WaitGroup
 	for _, r := range out.Reactions {
 		reactions.Add(1)
@@ -123,6 +123,9 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 				var ae *apiError
 				if !errors.As(err, &ae) || ae.Code != "already_reacted" {
 					failures.Add(1)
+					if botAbsent(err) {
+						absent.Add(1)
+					}
 					s.opt.Log.Print("slack: reaction delivery failed")
 				}
 			}
@@ -130,11 +133,20 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 	}
 	reactions.Wait()
 	if out.Text == "" && failures.Load() > 0 {
-		s.setDeliveryStatus(ctx, out, "could not complete this request. Could not confirm Slack reaction delivery.")
 		warning := out
 		warning.Reactions = nil
 		warning.Text = "Could not confirm Slack reaction delivery."
 		warning.Formatted = false
+		if failures.Load() == absent.Load() {
+			// Where only the owner's token may post, the reaction becomes text.
+			var emoji []string
+			for _, r := range out.Reactions {
+				emoji = append(emoji, ":"+r.Emoji+":")
+			}
+			warning.Text = strings.Join(emoji, " ")
+		} else {
+			s.setDeliveryStatus(ctx, out, "could not complete this request. Could not confirm Slack reaction delivery.")
+		}
 		if err := s.sendText(ctx, warning); err != nil {
 			return err
 		}
@@ -144,7 +156,50 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 	}
 	return nil
 }
+func botAbsent(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && (ae.Code == "channel_not_found" || ae.Code == "not_in_channel")
+}
+
 func (s *Slack) sendText(ctx context.Context, out core.Outbound) error {
+	return s.sendTextVia(ctx, out, false)
+}
+
+// ownerReroute: where the bot is absent, a reply to the owner's own verified
+// bot tag goes out through his token, attributed. Otherwise the bot error
+// keeps its normal handling.
+func (s *Slack) ownerReroute(ctx context.Context, out core.Outbound, asOwner bool, err error) (bool, error) {
+	if asOwner || !botAbsent(err) || out.SlackOwnerMention != "" || out.ReplyTo == "" || s.workUser == nil {
+		return false, nil
+	}
+	tagged, verifyErr := s.ownerTagged(ctx, out.Conv, out.ReplyTo)
+	if verifyErr != nil {
+		return true, verifyErr
+	}
+	if !tagged {
+		return false, nil
+	}
+	return true, s.sendTextVia(ctx, out, true)
+}
+
+// ownerTagged reads the answered message live with the owner's token.
+func (s *Slack) ownerTagged(ctx context.Context, k core.ConvKey, ts string) (bool, error) {
+	var result struct {
+		Messages []eventMessage `json:"messages"`
+	}
+	args := map[string]any{"channel": k.Chat, "ts": first(k.Thread, ts), "oldest": ts, "latest": ts, "inclusive": true, "limit": 5}
+	if err := s.workUser.call(ctx, "conversations.replies", args, &result); err != nil {
+		return false, err
+	}
+	for _, m := range result.Messages {
+		if m.TS == ts {
+			return s.ownerMention(m), nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Slack) sendTextVia(ctx context.Context, out core.Outbound, asOwner bool) error {
 	if out.Window != nil {
 		if err := out.Window.Validate(); err != nil {
 			return err
@@ -160,6 +215,9 @@ func (s *Slack) sendText(ctx context.Context, out core.Outbound) error {
 		text = escapeText(text)
 	}
 	api := s.bot
+	if asOwner {
+		api = s.workUser
+	}
 	var before []func() error
 	if out.SlackOwnerMention != "" {
 		watch, err := s.checkWatchDelivery(out)
@@ -192,10 +250,17 @@ func (s *Slack) sendText(ctx context.Context, out core.Outbound) error {
 		for i := range parts {
 			parts[i] = workAttribution(out.SlackOwnerMention) + "\n\n" + parts[i]
 		}
+	} else if asOwner {
+		for i := range parts {
+			parts[i] = mentionAttribution(s.opt.WorkOwnerID) + "\n\n" + parts[i]
+		}
 	}
 	if out.Attempt > 0 && len(parts) > 1 {
 		ts, err := api.findDelivery(ctx, out.Conv, strconv.FormatInt(out.ID, 10), "heimdall_reply", reconciliationOldest(out))
 		if err != nil {
+			if rerouted, rerr := s.ownerReroute(ctx, out, asOwner, err); rerouted {
+				return rerr
+			}
 			return err
 		}
 		if ts != "" {
@@ -212,6 +277,9 @@ func (s *Slack) sendText(ctx context.Context, out core.Outbound) error {
 		if out.Attempt > 0 {
 			ts, err := api.findDelivery(ctx, out.Conv, id, "heimdall_reply", reconciliationOldest(out))
 			if err != nil {
+				if rerouted, rerr := s.ownerReroute(ctx, out, asOwner, err); rerouted {
+					return rerr
+				}
 				return err
 			}
 			if ts != "" {
@@ -266,6 +334,9 @@ func (s *Slack) sendText(ctx context.Context, out core.Outbound) error {
 			}
 			s.setDeliveryStatus(ctx, out, "final delivery is uncertain. Check this thread before retrying.")
 			return err // durable router retry remains at-least-once
+		}
+		if rerouted, rerr := s.ownerReroute(ctx, out, asOwner, err); rerouted {
+			return rerr
 		}
 		// Clear rejection: preserve the complete answer in the existing status
 		// when Slack can hold it. A separate whole-row receipt lets restart
