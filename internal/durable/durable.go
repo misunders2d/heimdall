@@ -506,8 +506,9 @@ type Commitment struct {
 	// runs with the creator's own native sign-ins, as a !job run does.
 	OAuthActor        string       `json:"oauth_actor,omitempty"`
 	OAuthInstallation string       `json:"oauth_installation,omitempty"`
-	Route             core.ConvKey `json:"route"`             // replies go only here
-	Private           bool         `json:"private,omitempty"` // admitted in the creator's private chat
+	Route             core.ConvKey `json:"route"`                     // replies go only here
+	Private           bool         `json:"private,omitempty"`         // admitted in the creator's private chat
+	SlackOwnerTag     bool         `json:"slack_owner_tag,omitempty"` // admitted from the owner's Slack bot tag (core.Outbound.SlackOwnerTag)
 	ReplyTo           string       `json:"reply_to"`
 	Resource          string       `json:"resource"`
 	Worker            string       `json:"worker"`           // owner-selected worker reference; also the partition
@@ -1536,7 +1537,7 @@ func (r *Runtime) send(ctx dbos.Context, w *run, effect, text string, blocking b
 			key = fmt.Sprintf("%s#retry%d", key, n)
 		}
 		id, err := step(r, ctx, w, "deliver", func(context.Context) (int64, error) {
-			out := core.Outbound{Conv: c.Route, ReplyTo: c.ReplyTo, Text: text}
+			out := core.Outbound{Conv: c.Route, ReplyTo: c.ReplyTo, SlackOwnerTag: c.SlackOwnerTag, Text: text}
 			if c.SlackWork != nil {
 				out.SlackOwnerMention, out.Formatted = c.Owner.SlackUserID, true
 				out.SlackWatch = c.SlackWork.Watch.Ref()

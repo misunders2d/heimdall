@@ -158,7 +158,7 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 }
 func botAbsent(err error) bool {
 	var ae *apiError
-	return errors.As(err, &ae) && (ae.Code == "channel_not_found" || ae.Code == "not_in_channel")
+	return errors.As(err, &ae) && (ae.Code == "channel_not_found" || ae.Code == "not_in_channel" || ae.Code == "no_permission")
 }
 
 func (s *Slack) sendText(ctx context.Context, out core.Outbound) error {
@@ -179,12 +179,24 @@ func (s *Slack) ownerReroute(ctx context.Context, out core.Outbound, asOwner boo
 	if asOwner || !s.ownerTagRoute(out) || !botAbsent(err) {
 		return false, nil
 	}
+	// Only a definite answer that he is not the owner keeps the bot error;
+	// a lookup or access read that may succeed later keeps the reply retryable.
 	user, lookupErr := s.liveUser(ctx, s.opt.WorkOwnerID)
-	if lookupErr != nil || user == nil {
+	if lookupErr != nil {
+		if errors.As(lookupErr, new(router.PermanentError)) {
+			return false, nil
+		}
+		return true, lookupErr
+	}
+	if user == nil {
 		return false, nil
 	}
-	if p, ok := Verify(user, s.opt.TeamID); !ok || !s.owner(p) {
+	p, ok := Verify(user, s.opt.TeamID)
+	if !ok {
 		return false, nil
+	}
+	if owner, accessErr := s.ownerCheck(p); accessErr != nil || !owner {
+		return accessErr != nil, accessErr
 	}
 	return true, s.sendTextVia(ctx, out, true, from)
 }

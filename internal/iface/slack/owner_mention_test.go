@@ -10,19 +10,23 @@ import (
 	"testing"
 
 	"github.com/misunders2d/heimdall/internal/core"
+	"github.com/misunders2d/heimdall/internal/router"
 	"github.com/misunders2d/heimdall/internal/store"
 )
 
 // ownerEnv is a Slack adapter with a verified work-user token. G9 (mpim),
 // G8 (private channel), D7 (owner's 1:1 DM with a colleague) and C08
-// (answer-watched channel) do not include the bot; C1 does. In C5 the bot
-// posts once, then is removed. Dbot is the owner's DM with the bot.
+// (answer-watched channel) do not include the bot; C1 does. G7 (private
+// channel) and D6 (colleague DM) deny the bot with no_permission. In C5 the
+// bot posts once, then is removed. Dbot is the owner's DM with the bot.
 type ownerEnv struct {
 	s     *Slack
 	f     *slackFake
 	mu    sync.Mutex
 	posts []map[string]any // chat.postMessage through the owner's token
 	calls []string         // every API method called with the owner's token
+	// usersFail, when set, is the error code the bot's users.info returns.
+	usersFail string
 }
 
 func (e *ownerEnv) userPosts() []map[string]any {
@@ -42,7 +46,7 @@ func ownerMentionSlack(t *testing.T) *ownerEnv {
 	f := newSlackFake(t)
 	f.allowWorkUser = true
 	e := &ownerEnv{f: f}
-	botless := map[string]bool{"G9": true, "G8": true, "D7": true, "C08": true}
+	botless := map[string]bool{"G9": true, "G8": true, "D7": true, "C08": true, "G7": true, "D6": true}
 	c5Posts := 0
 	f.setHook(func(w http.ResponseWriter, r *http.Request, args map[string]any) bool {
 		userToken := r.Header.Get("Authorization") == "Bearer test-work-user"
@@ -61,11 +65,20 @@ func ownerMentionSlack(t *testing.T) *ownerEnv {
 			e.mu.Unlock()
 			return false
 		}
+		e.mu.Lock()
+		usersFail := e.usersFail
+		e.mu.Unlock()
+		if method == "users.info" && usersFail != "" {
+			return fail(usersFail)
+		}
 		if botless[channel] {
 			switch method {
 			case "conversations.history", "conversations.replies", "conversations.info", "chat.postMessage", "reactions.add":
-				if channel == "C08" {
+				switch channel {
+				case "C08":
 					return fail("not_in_channel")
+				case "G7", "D6":
+					return fail("no_permission")
 				}
 				return fail("channel_not_found")
 			}
@@ -473,5 +486,97 @@ func TestOwnerReplyCheckIgnoresMentionAttribution(t *testing.T) {
 	route := core.ConvKey{Interface: "slack", Chat: "C1", Thread: "980.000001"}
 	if err := s.CheckSlackOwnerReply(context.Background(), route, "980.000001", "bot"); err != nil {
 		t.Fatalf("AI attribution counted as owner reply: %v", err)
+	}
+}
+
+// Slack's no_permission is bot absence too: the tag keeps its owner-token
+// context, colleague-DM handling and reply fallback.
+func TestOwnerMentionNoPermission(t *testing.T) {
+	t.Run("context and admission", func(t *testing.T) {
+		e := ownerMentionSlack(t)
+		e.f.messages = append(e.f.messages, map[string]any{"channel": "G7", "ts": "999.000001", "user": "Umargarita", "text": "Which supplier ships Q1?"})
+		got, seen := authorizedEvent(t, e.s, e.f.event("G7", "group", "Uowner", "<@Ubot> answer her", ""), "Uowner")
+		if !seen || !got.SlackOwnerTag || !strings.Contains(got.Context, "Which supplier ships Q1?") || strings.Contains(got.Context, "live history fetch failed") {
+			t.Fatalf("no_permission context not read with the owner token: %+v", got)
+		}
+	})
+	t.Run("bot DM lookup", func(t *testing.T) {
+		e := ownerMentionSlack(t)
+		e.s.ownerBotDM = ""
+		got, seen := authorizedEvent(t, e.s, e.f.event("D6", "im", "Uowner", "<@Ubot> draft a reply", ""), "Uowner")
+		if !seen || got.Private || !got.SlackOwnerTag || !strings.Contains(got.Context, "1:1 DM with another person") {
+			t.Fatalf("no_permission DM not treated as a colleague DM: %+v", got)
+		}
+	})
+	t.Run("reply fallback", func(t *testing.T) {
+		e := ownerMentionSlack(t)
+		out := core.Outbound{Conv: core.ConvKey{Interface: "slack", Chat: "G7", Thread: "990.000001"}, ReplyTo: "990.000001", SlackOwnerTag: true, Text: "Summary."}
+		if err := e.s.Send(context.Background(), out); err != nil {
+			t.Fatal(err)
+		}
+		if posts := e.userPosts(); len(posts) != 1 || str(posts[0]["text"]) != "AI assistant covering for <@Uowner>.\n\nSummary." {
+			t.Fatalf("wrong no_permission fallback: %v", posts)
+		}
+	})
+}
+
+// A verification that may succeed later is no denial: the tagged event stays
+// pending and the reply stays retryable, then each goes through once.
+func TestOwnerMentionTransientVerification(t *testing.T) {
+	unreadable := func(t *testing.T, e *ownerEnv) func() {
+		restore := e.s.opt.Access
+		e.s.opt.Access = &core.Access{Dir: t.TempDir()} // no access files: ErrAccessUnavailable
+		return func() { e.s.opt.Access = restore }
+	}
+	t.Run("ingress waits for access files", func(t *testing.T) {
+		e := ownerMentionSlack(t)
+		m := e.f.event("G9", "mpim", "Uowner", "<@Ubot> summarize", "")
+		stageAuthorized(t, e.s, m, "Uowner")
+		restore := unreadable(t, e)
+		if got, seen := processStaged(t, e.s, m.TS, core.ErrAccessUnavailable); seen {
+			t.Fatalf("admitted while access unreadable: %+v", got)
+		}
+		if calls := e.userCalls(); len(calls) != 0 {
+			t.Fatalf("used the owner token while access unreadable: %v", calls)
+		}
+		restore()
+		got, seen := processStaged(t, e.s, m.TS, nil)
+		if !seen || !got.SlackOwnerTag {
+			t.Fatalf("event not kept pending for replay: %+v", got)
+		}
+	})
+	for _, tc := range []struct {
+		name    string
+		breakIt func(*testing.T, *ownerEnv) func()
+	}{
+		{"access files unreadable", unreadable},
+		{"owner lookup unavailable", func(t *testing.T, e *ownerEnv) func() {
+			e.mu.Lock()
+			e.usersFail = "service_unavailable"
+			e.mu.Unlock()
+			return func() { e.mu.Lock(); e.usersFail = ""; e.mu.Unlock() }
+		}},
+	} {
+		t.Run("reply retries: "+tc.name, func(t *testing.T) {
+			e := ownerMentionSlack(t)
+			out := core.Outbound{ID: 12, Conv: core.ConvKey{Interface: "slack", Chat: "G9", Thread: "990.000001"}, ReplyTo: "990.000001", SlackOwnerTag: true, Text: "Summary."}
+			restore := tc.breakIt(t, e)
+			err := e.s.Send(context.Background(), out)
+			var ae *apiError
+			if err == nil || errors.As(err, new(router.PermanentError)) || (errors.As(err, &ae) && ae.Code == "channel_not_found") {
+				t.Fatalf("want a retryable error, got %v", err)
+			}
+			if calls := e.userCalls(); len(calls) != 0 {
+				t.Fatalf("used the owner token before verification: %v", calls)
+			}
+			restore()
+			out.Attempt = 1
+			if err := e.s.Send(context.Background(), out); err != nil {
+				t.Fatal(err)
+			}
+			if posts := e.userPosts(); len(posts) != 1 || str(posts[0]["text"]) != "AI assistant covering for <@Uowner>.\n\nSummary." {
+				t.Fatalf("retry did not deliver once: %v", posts)
+			}
+		})
 	}
 }

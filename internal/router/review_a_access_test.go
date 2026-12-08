@@ -135,3 +135,31 @@ func TestMessageWaitsForUnreadableAccessFiles(t *testing.T) {
 		}
 	})
 }
+
+// A stored owner tag was admitted (and its context read) as the owner's: if
+// he is demoted before it runs, it is refused, never run as an employee turn.
+func TestQueuedOwnerTagRefusedAfterDemotion(t *testing.T) {
+	e, write := accessEnv(t, "omp", 4)
+	write(`{"users":["42"]}`) // still admitted as an employee once demoted
+	e.sendIn(accessBoss, accessChat, "!status")
+	e.reply()
+	t.Setenv("ADMIN_USER_IDS", "7")
+	row, _, err := e.st.AddInbound(core.Inbound{Conv: accessChat, MsgID: "tagged", From: accessBoss, Origin: core.OriginLive, Text: "tagged hello", SlackOwnerTag: true, Context: "read with the owner's token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.r.dispatch(row)
+	eventuallyTrue(t, "owner tag refused", func() bool {
+		o, ok, err := e.st.InboundOutcome(accessChat, "tagged")
+		return err == nil && ok && o.State == store.InRejected && o.Detail == "owner tag requires owner role"
+	})
+	e.noReply(300 * time.Millisecond)
+	// The same caller's untagged message still runs, as an employee.
+	e.sendIn(accessBoss, accessChat, "plain hello")
+	if out := e.reply(); strings.Contains(out.Text, "tagged hello") || out.SlackOwnerTag {
+		t.Fatalf("refused tag reached a turn: %+v", out)
+	}
+	if o, ok, err := e.st.InboundOutcome(accessChat, "tagged"); err != nil || !ok || o.State != store.InRejected {
+		t.Fatalf("tagged outcome changed: %+v %v", o, err)
+	}
+}

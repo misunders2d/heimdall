@@ -1094,6 +1094,14 @@ func (c *conv) routeRow(row store.InboundRow, choice *command) bool {
 		c.r.release(row.Inbound)
 		return false
 	}
+	if row.SlackOwnerTag && role != core.RoleOwner {
+		// Admitted as the owner's tag (context read with his token): a
+		// demotion before this row runs never makes it another role's turn.
+		c.r.log.Printf("message %d from %s in %s rejected: owner tag without the owner role", row.ID, row.From.Key(), c.key)
+		_ = c.r.store.SetInbound(row.ID, store.InRejected, "owner tag requires owner role")
+		c.r.release(row.Inbound)
+		return false
+	}
 	if row.InterfaceReply != "" {
 		c.answer(row, store.CommandEnd{Detail: "interface warning"}, row.InterfaceReply)
 		return false
@@ -1118,7 +1126,7 @@ func (c *conv) routeRow(row store.InboundRow, choice *command) bool {
 		text := "Durable commitments are not enabled here."
 		if w := c.r.opt.Work; w != nil {
 			// The same verified ingress caller as !job; scheduled runs are not live.
-			text = w.Command(durable.Caller{Principal: row.From, Role: role, Conv: c.key, MsgID: row.MsgID, Live: row.Origin == core.OriginLive, Private: row.Private, OAuthActor: row.OAuthActor, OAuthInstallation: row.OAuthInstallation}, cmd.Text)
+			text = w.Command(durable.Caller{Principal: row.From, Role: role, Conv: c.key, MsgID: row.MsgID, Live: row.Origin == core.OriginLive, Private: row.Private, SlackOwnerTag: row.SlackOwnerTag, OAuthActor: row.OAuthActor, OAuthInstallation: row.OAuthInstallation}, cmd.Text)
 		}
 		c.answer(row, store.CommandEnd{Detail: "work"}, text)
 		return false
@@ -2866,9 +2874,9 @@ func interruptedNotice(t store.Interrupted) core.Outbound {
 		h = "the harness"
 	}
 	if t.Messages == 0 {
-		return core.Outbound{Conv: t.Conv, ReplyTo: t.ReplyTo, Text: fmt.Sprintf("⚠ Heimdall restarted while %s background work was outstanding. It was interrupted and was not re-run; check existing results before resending.\n— heimdall", h)}
+		return core.Outbound{Conv: t.Conv, ReplyTo: t.ReplyTo, SlackOwnerTag: t.SlackOwnerTag, Text: fmt.Sprintf("⚠ Heimdall restarted while %s background work was outstanding. It was interrupted and was not re-run; check existing results before resending.\n— heimdall", h)}
 	}
-	return core.Outbound{Conv: t.Conv, ReplyTo: t.ReplyTo, Text: fmt.Sprintf("⚠ Heimdall restarted while %s was working on this (%d message(s)). The turn was not re-run; resend if still needed.\n— heimdall", h, t.Messages)}
+	return core.Outbound{Conv: t.Conv, ReplyTo: t.ReplyTo, SlackOwnerTag: t.SlackOwnerTag, Text: fmt.Sprintf("⚠ Heimdall restarted while %s was working on this (%d message(s)). The turn was not re-run; resend if still needed.\n— heimdall", h, t.Messages)}
 }
 
 func stripHarnessTag(text, tag string) string {

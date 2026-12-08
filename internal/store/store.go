@@ -1003,6 +1003,9 @@ type Interrupted struct {
 	Messages  int
 	Cutoffs   int
 	Stopped   bool // a stop or reset fenced it: it already had its answer
+	// SlackOwnerTag: ReplyTo is the owner's admitted Slack bot tag, read
+	// from that message's stored admission (no turns column).
+	SlackOwnerTag bool
 }
 
 // Recovered is what a restart cut off.
@@ -1288,7 +1291,9 @@ func legacyJobTarget(def string, created core.ConvKey) (core.ConvKey, string, st
 }
 
 func runningTurns(tx *sql.Tx, only int64) ([]Interrupted, error) {
-	rows, err := tx.Query(`SELECT t.id,t.iface,t.chat,t.thread,t.role,t.principal,t.harness,t.reply_to,(SELECT count(*) FROM inbound i WHERE i.turn_id=t.id AND i.state IN (?,?)),t.restart_count,t.no_resume FROM turns t WHERE t.state=? AND (?=0 OR t.id=?) ORDER BY t.id`, InRunning, InSteered, TurnRunning, only, only)
+	rows, err := tx.Query(`SELECT t.id,t.iface,t.chat,t.thread,t.role,t.principal,t.harness,t.reply_to,(SELECT count(*) FROM inbound i WHERE i.turn_id=t.id AND i.state IN (?,?)),t.restart_count,t.no_resume,
+		CASE WHEN t.reply_to='' THEN '' ELSE COALESCE((SELECT i.extra FROM inbound i WHERE i.iface=t.iface AND i.chat=t.chat AND i.msg_id=t.reply_to),'') END
+		FROM turns t WHERE t.state=? AND (?=0 OR t.id=?) ORDER BY t.id`, InRunning, InSteered, TurnRunning, only, only)
 	if err != nil {
 		return nil, err
 	}
@@ -1296,11 +1301,17 @@ func runningTurns(tx *sql.Tx, only int64) ([]Interrupted, error) {
 	var out []Interrupted
 	for rows.Next() {
 		var t Interrupted
-		var role string
-		if err := rows.Scan(&t.Turn, &t.Conv.Interface, &t.Conv.Chat, &t.Conv.Thread, &role, &t.Principal, &t.Harness, &t.ReplyTo, &t.Messages, &t.Cutoffs, &t.Stopped); err != nil {
+		var role, extra string
+		if err := rows.Scan(&t.Turn, &t.Conv.Interface, &t.Conv.Chat, &t.Conv.Thread, &role, &t.Principal, &t.Harness, &t.ReplyTo, &t.Messages, &t.Cutoffs, &t.Stopped, &extra); err != nil {
 			return nil, err
 		}
 		t.Role = core.Role(role)
+		if extra != "" {
+			var x inExtra
+			if json.Unmarshal([]byte(extra), &x) == nil {
+				t.SlackOwnerTag = x.SlackOwnerTag
+			}
+		}
 		out = append(out, t)
 	}
 	return out, rows.Err()

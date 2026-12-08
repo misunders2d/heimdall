@@ -969,6 +969,19 @@ func TestSlackOwnerTagReachesReply(t *testing.T) {
 	}
 }
 
+// A restart notice for a cut-off turn or detached work answers the owner's
+// tag the way the tag was admitted.
+func TestInterruptedNoticeKeepsSlackOwnerTag(t *testing.T) {
+	for _, n := range []int{0, 2} {
+		for _, tag := range []bool{true, false} {
+			out := interruptedNotice(store.Interrupted{Conv: core.ConvKey{Interface: "slack", Chat: "G9", Thread: "1.1"}, ReplyTo: "1.2", Harness: "codex", Messages: n, SlackOwnerTag: tag})
+			if out.SlackOwnerTag != tag || out.ReplyTo != "1.2" || out.Text == "" {
+				t.Fatalf("%d messages, tag %t: %+v", n, tag, out)
+			}
+		}
+	}
+}
+
 func TestRestartDuringSteerHandoverNeverReplays(t *testing.T) {
 	e, emp := employeeSetup(t, []string{"omp"}, "omp")
 	e.sendAs(emp, "-101", "work WAIT_STEER")

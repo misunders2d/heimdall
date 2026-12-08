@@ -530,3 +530,60 @@ func TestSessionPolicyFollowsBinding(t *testing.T) {
 		t.Fatal(err, policy())
 	}
 }
+
+// A restart notice answers the cut-off turn's message with that message's
+// stored owner-tag admission, for live turns and detached background work.
+func TestRecoverRunsCarriesSlackOwnerTag(t *testing.T) {
+	s := open(t)
+	tagged := msg("tagged")
+	tagged.SlackOwnerTag = true
+	row, _, err := s.AddInbound(tagged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, _, err := s.AddInbound(msg("plain"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartTurn(conv, core.RoleEmployee, "x:u", "tagged", []int64{row.ID}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartTurn(conv, core.RoleEmployee, "x:u", "plain", []int64{plain.ID}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartContinuation(conv, core.RoleEmployee, "x:u", "tagged", "codex", "s1"); err != nil {
+		t.Fatal(err)
+	}
+	notice := func(t Interrupted) core.Outbound {
+		return core.Outbound{Conv: t.Conv, ReplyTo: t.ReplyTo, SlackOwnerTag: t.SlackOwnerTag, Text: "restarted"}
+	}
+	rec, err := s.RecoverRuns(notice, nil)
+	if err != nil || len(rec.Turns) != 3 {
+		t.Fatalf("%+v %v", rec, err)
+	}
+	for _, it := range rec.Turns {
+		if it.SlackOwnerTag != (it.ReplyTo == "tagged") {
+			t.Fatalf("turn %d (reply to %q, %d messages): tag %t", it.Turn, it.ReplyTo, it.Messages, it.SlackOwnerTag)
+		}
+	}
+	got := map[bool]int{}
+	for {
+		out, ok, err := s.NextOutbound(conv.Interface)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		if out.SlackOwnerTag != (out.ReplyTo == "tagged") {
+			t.Fatalf("notice tag wrong: %+v", out)
+		}
+		got[out.SlackOwnerTag]++
+		if err := s.Sent(out.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got[true] != 2 || got[false] != 1 {
+		t.Fatalf("notices: %v", got)
+	}
+}

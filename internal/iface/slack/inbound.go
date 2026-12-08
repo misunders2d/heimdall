@@ -139,9 +139,15 @@ func (s *Slack) process(ctx context.Context, e store.InterfaceEvent, accept func
 		s.opt.Log.Print("slack: ignored unidentified caller")
 		return finish()
 	}
-	if tagged && !s.owner(principal) {
-		s.opt.Log.Print("slack: ignored owner-token tag from a caller without the owner role")
-		return finish()
+	if tagged {
+		isOwner, err := s.ownerCheck(principal)
+		if err != nil {
+			return err // access files unreadable: the event stays pending
+		}
+		if !isOwner {
+			s.opt.Log.Print("slack: ignored owner-token tag from a caller without the owner role")
+			return finish()
+		}
 	}
 	private := m.ChannelType == "im"
 	if tagged && private {
