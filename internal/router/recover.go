@@ -47,7 +47,7 @@ const panicNotice = "⚠ Something went wrong in Heimdall while handling this ch
 // is told once. An owner's durable run is claimed to continue, silently,
 // once its process exited (a counted cutoff); any other turn fails.
 func (c *conv) afterPanic(ctx context.Context) {
-	replyTo := ""
+	replyTo, ownerTag := "", false
 	notice := true
 	if t := c.turn; t != nil && !t.detached {
 		c.turn = nil
@@ -64,7 +64,7 @@ func (c *conv) afterPanic(ctx context.Context) {
 			run.Cancel()
 		}
 		c.r.warm.Invalidate(c.key, "") // never reuse a worker of the failed turn
-		replyTo = t.replyTo
+		replyTo, ownerTag = t.replyTo, t.ownerTag
 		var resume *store.ChatResume
 		if t.durable {
 			var err error
@@ -97,7 +97,7 @@ func (c *conv) afterPanic(ctx context.Context) {
 	}
 	c.releaseSlot()
 	if notice {
-		c.r.enqueue(core.Outbound{Conv: c.key, ReplyTo: replyTo, Text: panicNotice})
+		c.r.enqueue(core.Outbound{Conv: c.key, ReplyTo: replyTo, SlackOwnerTag: ownerTag, Text: panicNotice})
 	}
 }
 

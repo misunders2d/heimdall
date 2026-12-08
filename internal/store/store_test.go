@@ -385,6 +385,36 @@ func TestInboundOAuthActorInstallationRoundTrip(t *testing.T) {
 	}
 }
 
+// The owner-tag admission survives restart on both queues; nothing else carries it.
+func TestSlackOwnerTagRoundTrip(t *testing.T) {
+	s := open(t)
+	in := msg("tagged")
+	in.SlackOwnerTag = true
+	if _, _, err := s.AddInbound(in); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.Pending()
+	if err != nil || len(rows) != 1 || !rows[0].SlackOwnerTag {
+		t.Fatal(rows, err)
+	}
+	conv := core.ConvKey{Interface: "slack", Chat: "G9", Thread: "1.1"}
+	if _, err := s.Enqueue(core.Outbound{Conv: conv, ReplyTo: "1.1", Text: "tagged", SlackOwnerTag: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Enqueue(core.Outbound{Conv: core.ConvKey{Interface: "slack", Chat: "G8"}, Text: "plain"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []bool{true, false} {
+		row, ok, err := s.NextOutbound("slack")
+		if err != nil || !ok || row.SlackOwnerTag != want {
+			t.Fatalf("want tag %t: %+v %v", want, row, err)
+		}
+		if err := s.Sent(row.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestEarlierSessionCallerAndRecency(t *testing.T) {
 	s := open(t)
 	put := func(k core.ConvKey, who, h, id string, at int) {

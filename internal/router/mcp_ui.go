@@ -58,7 +58,7 @@ func (r *Router) mcpControl(ctx context.Context, in *core.Inbound, role core.Rol
 			notice = employeeMCPNotice
 		}
 		if iface := r.ifaces[in.Conv.Interface]; iface != nil {
-			_ = iface.Send(ctx, core.Outbound{Conv: in.Conv, ReplyTo: in.MsgID, Text: notice})
+			_ = iface.Send(ctx, core.Outbound{Conv: in.Conv, ReplyTo: in.MsgID, SlackOwnerTag: in.SlackOwnerTag, Text: notice})
 		}
 		return true
 	}

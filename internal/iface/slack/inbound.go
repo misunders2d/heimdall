@@ -3,7 +3,6 @@ package slack
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -99,6 +98,8 @@ func (s *Slack) process(ctx context.Context, e store.InterfaceEvent, accept func
 		Type           string
 		ControlIngress int `json:"heimdall_control_ingress,omitempty"`
 		Event          eventMessage
+		// Kept on the control receipt rewrite: replay must see the same admission.
+		Authorizations json.RawMessage `json:"authorizations,omitempty"`
 	}
 	if json.Unmarshal(raw, &payload) != nil {
 		return s.opt.Store.CompleteEvent(e.ID)
@@ -138,6 +139,20 @@ func (s *Slack) process(ctx context.Context, e store.InterfaceEvent, accept func
 		s.opt.Log.Print("slack: ignored unidentified caller")
 		return finish()
 	}
+	if tagged && !s.owner(principal) {
+		s.opt.Log.Print("slack: ignored owner-token tag from a caller without the owner role")
+		return finish()
+	}
+	private := m.ChannelType == "im"
+	if tagged && private {
+		// Only the owner's verified DM with the bot is private; any other
+		// 1:1 DM is his conversation with someone else.
+		withBot, err := s.botDM(ctx, m)
+		if err != nil {
+			return err
+		}
+		private, tagged = withBot, !withBot
+	}
 	thread := first(m.ThreadTS, m.TS)
 	watch, err := s.watch(m.Channel, thread)
 	if err != nil {
@@ -164,7 +179,7 @@ func (s *Slack) process(ctx context.Context, e store.InterfaceEvent, accept func
 	if text == "" && embedded == "" && len(m.Files) == 0 {
 		return finish()
 	}
-	in := core.Inbound{Conv: core.ConvKey{Interface: "slack", Chat: m.Channel, Thread: thread}, MsgID: m.TS, From: principal, Origin: core.OriginLive, Text: commandText, Private: m.ChannelType == "im" && !tagged, At: time.Now()}
+	in := core.Inbound{Conv: core.ConvKey{Interface: "slack", Chat: m.Channel, Thread: thread}, MsgID: m.TS, From: principal, Origin: core.OriginLive, Text: commandText, Private: private, SlackOwnerTag: tagged, At: time.Now()}
 	in.OAuthActor, in.OAuthInstallation = "sl_user_"+user.ID, "sl_user_"+s.botID
 	if in.Private && !conversationWork && !s.controlMessage(m) && s.owner(principal) {
 		in.SlackPrivateOwnerVerified = s.privateOwner(ctx, m, principal)
@@ -304,7 +319,7 @@ func (s *Slack) process(ctx context.Context, e store.InterfaceEvent, accept func
 		}
 		return finish()
 	}
-	contextText, prior := s.context(ctx, m, in.Conv)
+	contextText, prior := s.context(ctx, m, in.Conv, in.SlackOwnerTag)
 	surface := "channel"
 	if in.Private {
 		surface = "DM"
@@ -344,11 +359,45 @@ func (s *Slack) process(ctx context.Context, e store.InterfaceEvent, accept func
 	}
 	return finish()
 }
-func (s *Slack) context(ctx context.Context, m eventMessage, k core.ConvKey) (string, []slackFile) {
-	return s.contextWith(ctx, m, k, s.bot)
+
+// context reads history with the bot; an admitted owner tag may fall back
+// to the owner's token where the bot cannot read.
+func (s *Slack) context(ctx context.Context, m eventMessage, k core.ConvKey, ownerTag bool) (string, []slackFile) {
+	text, images, err := s.contextRead(ctx, m, k, s.bot)
+	if ownerTag && s.workUser != nil && botAbsent(err) {
+		text, images, _ = s.contextRead(ctx, m, k, s.workUser)
+	}
+	return text, images
 }
 
 func (s *Slack) contextWith(ctx context.Context, m eventMessage, k core.ConvKey, api *apiClient) (string, []slackFile) {
+	text, images, _ := s.contextRead(ctx, m, k, api)
+	return text, images
+}
+
+// botDM verifies with the bot's token that an im is the sender's DM with
+// the bot. Bot absence means another person's DM; other errors retry.
+func (s *Slack) botDM(ctx context.Context, m eventMessage) (bool, error) {
+	if s.ownerBotDM != "" {
+		return m.Channel == s.ownerBotDM, nil
+	}
+	var result struct {
+		Channel struct {
+			IsIM   bool   `json:"is_im"`
+			IsMPIM bool   `json:"is_mpim"`
+			User   string `json:"user"`
+		} `json:"channel"`
+	}
+	if err := s.bot.call(ctx, "conversations.info", map[string]any{"channel": m.Channel}, &result); err != nil {
+		if botAbsent(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return result.Channel.IsIM && !result.Channel.IsMPIM && result.Channel.User == m.User, nil
+}
+
+func (s *Slack) contextRead(ctx context.Context, m eventMessage, k core.ConvKey, api *apiClient) (string, []slackFile, error) {
 	var blocks []string
 	var images []slackFile
 	method := "conversations.history"
@@ -394,12 +443,6 @@ func (s *Slack) contextWith(ctx context.Context, m eventMessage, k core.ConvKey,
 			break
 		}
 		cursor = next
-	}
-	// The owner may tag the bot where only his token can read history.
-	var ae *apiError
-	if fetchErr != nil && api != s.workUser && s.workUser != nil && m.User == s.opt.WorkOwnerID &&
-		errors.As(fetchErr, &ae) && (ae.Code == "channel_not_found" || ae.Code == "not_in_channel") {
-		return s.contextWith(ctx, m, k, s.workUser)
 	}
 	if fetchErr != nil {
 		blocks = append(blocks, "[Slack live history fetch failed; verify history scopes and channel access.]")
@@ -473,7 +516,7 @@ func (s *Slack) contextWith(ctx context.Context, m eventMessage, k core.ConvKey,
 	if len(r) > budget {
 		combined = marker + string(r[len(r)-(budget-len([]rune(marker))):])
 	}
-	return router.Untrusted("Slack chat context", combined), images
+	return router.Untrusted("Slack chat context", combined), images, fetchErr
 }
 func compareTS(a, b string) int {
 	as, af, _ := strings.Cut(a, ".")

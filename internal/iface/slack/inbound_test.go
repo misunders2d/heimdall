@@ -163,7 +163,7 @@ func TestSlackContextCombinesSourcesAndImageOrder(t *testing.T) {
 	if err = st.Sent(id); err != nil {
 		t.Fatal(err)
 	}
-	text, images := s.context(context.Background(), eventMessage{Channel: "C1", TS: "1000.000020", ThreadTS: k.Thread}, k)
+	text, images := s.context(context.Background(), eventMessage{Channel: "C1", TS: "1000.000020", ThreadTS: k.Thread}, k, false)
 	for _, want := range []string{"live history", "prior delivered answer"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %s", want)
@@ -439,7 +439,7 @@ func TestThreadHistoryPagesKeepNewest(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "messages": messages, "response_metadata": map[string]string{"next_cursor": cursor}})
 		return true
 	})
-	text, _ := s.context(context.Background(), eventMessage{Channel: "C1", TS: "1000.000100", ThreadTS: "1000.000001"}, core.ConvKey{Interface: "slack", Chat: "C1", Thread: "1000.000001"})
+	text, _ := s.context(context.Background(), eventMessage{Channel: "C1", TS: "1000.000100", ThreadTS: "1000.000001"}, core.ConvKey{Interface: "slack", Chat: "C1", Thread: "1000.000001"}, false)
 	if calls != 2 || !strings.Contains(text, "message-080") || strings.Contains(text, "message-001") || len([]rune(text)) > 16000 {
 		t.Fatalf("calls=%d context=%s", calls, text)
 	}

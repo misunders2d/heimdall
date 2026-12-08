@@ -205,8 +205,8 @@ func (s *Slack) admission(raw json.RawMessage) (ok, ownerOnly, tagged bool, err 
 	if s.ownerBotDM != "" && m.Channel == s.ownerBotDM && m.ChannelType == "im" && m.User == s.opt.WorkOwnerID {
 		return true, false, false, nil
 	}
-	// A 1:1 DM is someone else's only when the bot DM is known.
-	if tag && (m.ChannelType != "im" || s.ownerBotDM != "") {
+	// A 1:1 DM tag is settled in process: only a verified bot DM is private.
+	if tag {
 		return true, false, true, nil
 	}
 	command := router.NormalizeSlash(stripBoundaryMention(strings.TrimSpace(unescape(m.Text)), s.mention()), s.botID)

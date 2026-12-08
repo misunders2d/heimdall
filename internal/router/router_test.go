@@ -953,6 +953,22 @@ func TestPrivateChatReachesHarness(t *testing.T) {
 	want(t, e.reply(), "never started", "PI_EXTERNAL_MCP_PRIVATE=1 ")
 }
 
+// A reply carries the answered message's Slack owner-tag admission through
+// the durable outbox, for turns and commands alike; nothing else does.
+func TestSlackOwnerTagReachesReply(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"omp"}, "omp")
+	boss := core.Principal{Platform: "fake", ID: "owner", Name: "owner"}
+	for i, tc := range []struct {
+		text string
+		tag  bool
+	}{{"hi", true}, {"hi", false}, {"!status", true}} {
+		e.f.in <- core.Inbound{Conv: core.ConvKey{Interface: "fake", Chat: "g"}, MsgID: fmt.Sprint("t", i), From: boss, Origin: core.OriginLive, Text: tc.text, SlackOwnerTag: tc.tag}
+		if out := e.reply(); out.SlackOwnerTag != tc.tag || out.ReplyTo != fmt.Sprint("t", i) {
+			t.Fatalf("%q: tag %t, want %t: %+v", tc.text, out.SlackOwnerTag, tc.tag, out)
+		}
+	}
+}
+
 func TestRestartDuringSteerHandoverNeverReplays(t *testing.T) {
 	e, emp := employeeSetup(t, []string{"omp"}, "omp")
 	e.sendAs(emp, "-101", "work WAIT_STEER")

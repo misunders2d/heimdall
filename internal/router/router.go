@@ -716,6 +716,7 @@ type turn struct {
 	firstPrompt string
 	firstImages []harness.Image
 	replyTo     string
+	ownerTag    bool // replyTo is the owner's Slack bot tag, as admitted
 	started     time.Time
 
 	// loop-owned
@@ -1016,13 +1017,13 @@ func (c *conv) armAlbum(ctx context.Context, key string, a *album, wait time.Dur
 }
 
 func (c *conv) reply(row store.InboundRow, text string) {
-	c.r.enqueue(core.Outbound{Conv: c.key, ReplyTo: row.MsgID, Text: c.r.scrub(text)})
+	c.r.enqueue(core.Outbound{Conv: c.key, ReplyTo: row.MsgID, SlackOwnerTag: row.SlackOwnerTag, Text: c.r.scrub(text)})
 }
 
 // answer settles a ! command and its reply together. If that cannot be
 // recorded the message stays pending and is answered after a restart.
 func (c *conv) answer(row store.InboundRow, e store.CommandEnd, text string) {
-	e.Reply = core.Outbound{Conv: c.key, ReplyTo: row.MsgID, Text: c.r.scrub(text) + "\n— heimdall", Formatted: (e.Detail == "job" || e.Detail == "job answer") && scheduler.Formatted(text)}
+	e.Reply = core.Outbound{Conv: c.key, ReplyTo: row.MsgID, SlackOwnerTag: row.SlackOwnerTag, Text: c.r.scrub(text) + "\n— heimdall", Formatted: (e.Detail == "job" || e.Detail == "job answer") && scheduler.Formatted(text)}
 	if err := c.r.store.AnswerCommand(row.ID, c.key, e); err != nil {
 		c.r.log.Printf("message %d: command %s not recorded: %v", row.ID, e.Detail, err)
 		return
@@ -1618,18 +1619,18 @@ func (c *conv) start(ctx context.Context) {
 	}
 	c.generation[who] = c.generation[who]
 	startCtx, startCancel := context.WithCancel(ctx)
-	t := &turn{startCtx: startCtx, startCancel: startCancel, generation: c.generation[who], id: id, attempt: 1, resume: first.resume, role: first.role, from: first.row.From, who: who, private: first.row.Private, replyTo: first.row.MsgID, started: time.Now(), batch: batch, job: job, review: review}
+	t := &turn{startCtx: startCtx, startCancel: startCancel, generation: c.generation[who], id: id, attempt: 1, resume: first.resume, role: first.role, from: first.row.From, who: who, private: first.row.Private, replyTo: first.row.MsgID, ownerTag: first.row.SlackOwnerTag, started: time.Now(), batch: batch, job: job, review: review}
 	t.durable = durableRun(first, job, review)
 	if first.resume != nil {
 		t.attempt, t.started, t.refused, t.failed = first.resume.Attempt, first.resume.Started, first.resume.Refused, first.resume.Failed
 	}
 	t.candidates, t.explicit = cands, explicit
 	if review != nil {
-		t.private, t.replyTo = false, ""
+		t.private, t.replyTo, t.ownerTag = false, "", false
 	}
 	c.turn = t
 	if job != nil {
-		t.private, t.replyTo = false, ""
+		t.private, t.replyTo, t.ownerTag = false, "", false
 		c.r.mu.Lock()
 		c.r.jobs[job.Job] = t
 		c.r.mu.Unlock()
@@ -2086,7 +2087,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		if t.job == nil && t.review == nil {
 			notify = func(text string) {
 				if iface := c.r.ifaces[c.key.Interface]; iface != nil {
-					_ = iface.Send(ctx, core.Outbound{Conv: c.key, ReplyTo: t.replyTo, Text: text})
+					_ = iface.Send(ctx, core.Outbound{Conv: c.key, ReplyTo: t.replyTo, SlackOwnerTag: t.ownerTag, Text: text})
 				}
 			}
 		}
@@ -2584,7 +2585,7 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		e.State, e.ItemState, e.Clean = store.TurnDone, store.InDone, !res.Unclean
 		text = strings.TrimSpace(res.Answer)
 	}
-	e.Reply = &core.Outbound{TurnID: t.id, Conv: c.key, ReplyTo: t.replyTo, Formatted: e.State == store.TurnDone}
+	e.Reply = &core.Outbound{TurnID: t.id, Conv: c.key, ReplyTo: t.replyTo, SlackOwnerTag: t.ownerTag, Formatted: e.State == store.TurnDone}
 	if r, ok := c.r.ifaces[c.key.Interface].(Reactor); ok && e.State == store.TurnDone {
 		t.mu.Lock()
 		var directives bool
@@ -2610,7 +2611,7 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 	if e.State == store.TurnDone {
 		e.Files = c.fileReplies(t, d.files)
 		if card != "" {
-			e.Draft, e.Job, e.Notices = draft, jobChange, []core.Outbound{{Conv: c.key, ReplyTo: t.replyTo, Text: c.r.scrub(card), Formatted: scheduler.Formatted(card)}}
+			e.Draft, e.Job, e.Notices = draft, jobChange, []core.Outbound{{Conv: c.key, ReplyTo: t.replyTo, SlackOwnerTag: t.ownerTag, Text: c.r.scrub(card), Formatted: scheduler.Formatted(card)}}
 			if e.Reply != nil && e.Reply.Text == "" && len(e.Reply.Reactions) == 0 {
 				e.Reply = nil // only the block: Heimdall's notice says it
 			}
@@ -2850,7 +2851,7 @@ func clipAll(in []string, n int) []string {
 }
 
 func unconfirmedNotice(m store.InboundRow) core.Outbound {
-	return core.Outbound{Conv: m.Conv, ReplyTo: m.MsgID, Text: "⚠ Heimdall restarted during handoff, so the running turn may or may not have received this message. If the turn resumes, Heimdall includes this message as context. Resend it if still needed.\n— heimdall"}
+	return core.Outbound{Conv: m.Conv, ReplyTo: m.MsgID, SlackOwnerTag: m.SlackOwnerTag, Text: "⚠ Heimdall restarted during handoff, so the running turn may or may not have received this message. If the turn resumes, Heimdall includes this message as context. Resend it if still needed.\n— heimdall"}
 }
 
 func interruptedNotice(t store.Interrupted) core.Outbound {

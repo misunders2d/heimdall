@@ -100,7 +100,7 @@ func (c *conv) continuation(ctx context.Context, e continuationEvent) {
 				}
 			}
 		}
-		c.r.enqueue(core.Outbound{Conv: c.key, ReplyTo: source.replyTo, Text: c.r.scrub(e.native.Notice)})
+		c.r.enqueue(core.Outbound{Conv: c.key, ReplyTo: source.replyTo, SlackOwnerTag: source.ownerTag, Text: c.r.scrub(e.native.Notice)})
 		return
 	}
 	if e.native.Phase == "start" {
@@ -124,7 +124,7 @@ func (c *conv) continuation(ctx context.Context, e continuationEvent) {
 		for k, v := range source.refs {
 			refs[k] = v
 		}
-		t = &turn{id: id, attempt: 1, role: source.role, from: source.from, who: source.who, private: source.private, replyTo: source.replyTo, started: time.Now(), harness: e.harness, dir: source.dir, launch: source.launch, refs: refs, detached: true}
+		t = &turn{id: id, attempt: 1, role: source.role, from: source.from, who: source.who, private: source.private, replyTo: source.replyTo, ownerTag: source.ownerTag, started: time.Now(), harness: e.harness, dir: source.dir, launch: source.launch, refs: refs, detached: true}
 		source.mu.Unlock()
 		c.nativeTurns[key] = t
 		accepted = true
