@@ -29,6 +29,105 @@ type leaseDir struct {
 
 var errLeaseUnsafe = errors.New("employee agent directory is unsafe")
 
+// newBrokerLeaseDir makes a fresh, empty, root-owned 0700 lease directory
+// with a 128-bit random name under a broker-owned root directory (base,
+// mode 0710 root:<employee gid>: traversable by exact name, never listable
+// or writable by the employee). Every ancestor from / down is broker-owned
+// and non-writable by the employee, so no sibling employee process can
+// swap or displace the lease path before launch or cleanup.
+func newBrokerLeaseDir(l Launch, base, prefix string) (*leaseDir, error) {
+	if err := ensureBrokerLeaseRoot(base, l); err != nil {
+		return nil, errors.New("employee agent root unavailable")
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return nil, errors.New("employee agent root unavailable")
+	}
+	var name string
+	for range 16 {
+		b := make([]byte, 16)
+		if _, err = rand.Read(b); err != nil {
+			root.Close()
+			return nil, err
+		}
+		name = prefix + hex.EncodeToString(b)
+		if err = root.Mkdir(name, 0700); !errors.Is(err, fs.ErrExist) {
+			break
+		}
+	}
+	root.Close()
+	if err != nil {
+		return nil, err
+	}
+	d, err := openLeaseDir(base, name)
+	if err == nil {
+		var names []string
+		if names, err = d.names(); err == nil && len(names) != 0 {
+			err = errLeaseUnsafe
+		}
+		if err != nil {
+			d.close()
+		}
+	}
+	if err != nil {
+		removeLease(base, name)
+		return nil, err
+	}
+	return d, nil
+}
+
+// ensureBrokerLeaseRoot creates (if absent) and verifies base as a
+// broker-owned 0710 directory (group = employee gid) whose entire ancestor
+// chain from / is real directories (no symlinks) owned by root and not
+// writable by the employee.
+func ensureBrokerLeaseRoot(base string, l Launch) error {
+	if base == "" || base == "/" || !filepath.IsAbs(base) || filepath.Clean(base) != base {
+		return errLeaseUnsafe
+	}
+	euid := uint32(os.Geteuid())
+	// Walk every ancestor above base up to /.
+	for anc := filepath.Dir(base); ; anc = filepath.Dir(anc) {
+		st, err := os.Lstat(anc)
+		if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+			return errLeaseUnsafe
+		}
+		sys, ok := st.Sys().(*syscall.Stat_t)
+		if !ok || (sys.Uid != 0 && sys.Uid != euid) {
+			return errLeaseUnsafe
+		}
+		perm := st.Mode().Perm()
+		// Production /run/heimdall-leases requires strictly non-group/world-writable
+		// ancestors; test temp roots under /tmp may traverse sticky /tmp.
+		if perm&0022 != 0 && !(base != defaultBrokerLeaseRoot && st.Mode()&os.ModeSticky != 0) {
+			return errLeaseUnsafe
+		}
+		if anc == "/" {
+			break
+		}
+	}
+	if err := os.Mkdir(base, 0710); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	fd, err := syscall.Open(base, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return errLeaseUnsafe
+	}
+	f := os.NewFile(uintptr(fd), base)
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.IsDir() {
+		return errLeaseUnsafe
+	}
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	if !ok || sys.Uid != euid {
+		return errLeaseUnsafe
+	}
+	if err = f.Chown(-1, int(l.Cred.Gid)); err != nil {
+		return err
+	}
+	return f.Chmod(0710)
+}
+
 // newLeaseDir makes a fresh, empty, root-owned 0700 lease directory with a
 // random name under home/parent (an employee-owned 0700 directory). The
 // caller checks the root broker and the employee uid first.

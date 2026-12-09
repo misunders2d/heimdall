@@ -607,15 +607,15 @@ func TestAgyEmployeeMCPApproval(t *testing.T) {
 	for _, c := range []struct {
 		name, req string
 		approved  []string
-		allow     bool
+		want      string // "allow", "deny", or "cancelled"
 	}{
-		{"approved", request(fenceConv, "call_mcp_tool", mcp), []string{"mellanni"}, true},
-		{"owner turn", request(fenceConv, "call_mcp_tool", mcp), nil, false},
-		{"other conversation", request("0a0b0c0d-0000-4000-8000-000000000000", "call_mcp_tool", mcp), []string{"mellanni"}, false},
-		{"other server", request(fenceConv, "call_mcp_tool", map[string]any{"ServerName": "t3", "ToolName": "launch"}), []string{"mellanni"}, false},
-		{"command", request(fenceConv, "run_command", map[string]any{"CommandLine": "echo hi"}), []string{"mellanni"}, false},
-		{"read outside", request(fenceConv, "read_file", map[string]any{"Path": "/etc/hostname"}), []string{"mellanni"}, false},
-		{"raw input differs", strings.Replace(request(fenceConv, "call_mcp_tool", mcp), `"rawInput":{"Arguments":{},"ServerName":"mellanni"`, `"rawInput":{"Arguments":{},"ServerName":"t3"`, 1), []string{"mellanni"}, false},
+		{"approved", request(fenceConv, "call_mcp_tool", mcp), []string{"mellanni"}, "allow"},
+		{"owner turn", request(fenceConv, "call_mcp_tool", mcp), nil, "deny"},
+		{"other conversation", request("0a0b0c0d-0000-4000-8000-000000000000", "call_mcp_tool", mcp), []string{"mellanni"}, "cancelled"},
+		{"other server", request(fenceConv, "call_mcp_tool", map[string]any{"ServerName": "t3", "ToolName": "launch"}), []string{"mellanni"}, "deny"},
+		{"command", request(fenceConv, "run_command", map[string]any{"CommandLine": "echo hi"}), []string{"mellanni"}, "deny"},
+		{"read outside", request(fenceConv, "read_file", map[string]any{"Path": "/etc/hostname"}), []string{"mellanni"}, "deny"},
+		{"raw input differs", strings.Replace(request(fenceConv, "call_mcp_tool", mcp), `"rawInput":{"Arguments":{},"ServerName":"mellanni"`, `"rawInput":{"Arguments":{},"ServerName":"t3"`, 1), []string{"mellanni"}, "deny"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			in := &fenceInput{}
@@ -642,14 +642,19 @@ func TestAgyEmployeeMCPApproval(t *testing.T) {
 				t.Fatalf("no reply in %s", in.methods())
 			}
 			o := b.outcome()
-			if c.allow {
+			switch c.want {
+			case "allow":
 				if reply.Result.Outcome.OptionID != "allow" || o.human != "" || o.failure != "" {
 					t.Fatalf("reply %+v outcome %+v", reply, o)
 				}
-				return
-			}
-			if reply.Result.Outcome.OptionID != "deny" || o.human == "" {
-				t.Fatalf("reply %+v outcome %+v", reply, o)
+			case "cancelled":
+				if reply.Result.Outcome.Outcome != "cancelled" || reply.Result.Outcome.OptionID != "" || o.human == "" {
+					t.Fatalf("reply %+v outcome %+v", reply, o)
+				}
+			default:
+				if reply.Result.Outcome.OptionID != c.want || o.human == "" {
+					t.Fatalf("reply %+v outcome %+v", reply, o)
+				}
 			}
 		})
 	}
@@ -956,6 +961,16 @@ func TestAgyEmployeeMCPApprovalMalformed(t *testing.T) {
 		// encoding/json folds ſ (U+017F) to S: one key to Go, two to agy.
 		{"unicode fold-twin server key", strings.Replace(approvalReq(nil), `"args":{"Arguments":{"q":"x"},"ServerName":"mellanni"`, `"args":{"Arguments":{"q":"x"},"ServerName":"mellanni","ſerverName":"t3"`, 1), cancelled},
 		{"kelvin fold-twin key", strings.Replace(approvalReq(nil), `"kind":"reject_once"`, `"kind":"reject_once","Kind":"allow_once"`, 1), cancelled},
+		// Envelope validation: duplicate or case-aliased top-level keys must
+		// never reach allow_once or reject_once.
+		{"duplicate envelope method", strings.Replace(approvalReq(nil), `"method":"session/request_permission"`, `"method":"other","method":"session/request_permission"`, 1), cancelled},
+		{"case-aliased envelope method", strings.Replace(approvalReq(nil), `"method":"session/request_permission"`, `"METHOD":"session/request_permission"`, 1), cancelled},
+		{"case-aliased envelope params", strings.Replace(approvalReq(nil), `"params":{`, `"PARAMS":{`, 1), cancelled},
+		// Rejection path requires matching sessionId and a toolCall object.
+		{"missing sessionId on reject", approvalReq(func(p map[string]any) { delete(p, "sessionId"); p["toolCall"].(map[string]any)["kind"] = "edit" }), cancelled},
+		{"wrong sessionId on reject", approvalReq(func(p map[string]any) { p["sessionId"] = "other-conv"; p["toolCall"].(map[string]any)["kind"] = "edit" }), cancelled},
+		{"missing toolCall on reject", approvalReq(func(p map[string]any) { delete(p, "toolCall") }), cancelled},
+		{"null toolCall on reject", approvalReq(func(p map[string]any) { p["toolCall"] = nil }), cancelled},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if c.want != allow && c.req == approvalReq(nil) {
@@ -1207,6 +1222,7 @@ func agySandboxProbe() {
 	try("config write", err)
 	try("config read", read(filepath.Join(lease, "config", "settings.json")))
 	try("turn read", read(filepath.Join(turn, "file")))
+	try("turn truncate", os.Truncate(filepath.Join(turn, "file"), 0))
 	try("app write", os.WriteFile(filepath.Join(lease, agyAppDir, "new"), []byte("x"), 0600))
 	try("tmp write", os.WriteFile(filepath.Join(lease, "tmp", "new"), []byte("x"), 0600))
 	exe, _ := os.Executable()
@@ -1265,7 +1281,8 @@ func TestAgySandboxConfines(t *testing.T) {
 	}
 	for check, want := range map[string]string{
 		"sibling lease": "denied", "symlink escape": "denied", "proc 1": "denied", "owner home": "denied", "config write": "denied",
-		"own proc": "ok", "config read": "ok", "turn read": "ok", "app write": "ok", "tmp write": "ok",
+		"turn truncate": "denied",
+		"own proc":      "ok", "config read": "ok", "turn read": "ok", "app write": "ok", "tmp write": "ok",
 		"guard turn": "allow", "guard sibling": "deny",
 	} {
 		if got[check] != want {

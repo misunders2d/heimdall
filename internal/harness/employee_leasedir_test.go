@@ -129,3 +129,45 @@ func TestLeaseDirPinned(t *testing.T) {
 		t.Fatal("removal followed a link out of the lease", err)
 	}
 }
+
+// Broker-controlled leases sit under a broker-owned 0710 directory (never
+// listable or writable by the employee) with no symlinked ancestors.
+func TestBrokerLeaseDirAncestry(t *testing.T) {
+	parent := t.TempDir()
+	base := filepath.Join(parent, "heimdall-leases")
+	l := Launch{Home: t.TempDir(), Cred: &syscall.Credential{Uid: uint32(os.Getuid()), Gid: uint32(os.Getgid())}}
+	if os.Getuid() == 0 {
+		l.Cred.Uid, l.Cred.Gid = 65534, 65534
+	}
+	gid, broker := int(l.Cred.Gid), uint32(os.Geteuid())
+	d, err := newBrokerLeaseDir(l, base, "agy-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, g, perm := owner(t, base); u != broker || g != uint32(gid) || perm != 0710 {
+		t.Fatalf("broker root: uid=%d gid=%d perm=%v", u, g, perm)
+	}
+	if !strings.HasPrefix(d.path, filepath.Join(base, "agy-")) {
+		t.Fatal(d.path)
+	}
+	if err = d.handOver(-1, gid, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if u, g, perm := owner(t, d.path); u != broker || g != uint32(gid) || perm != 0750 {
+		t.Fatalf("broker lease: uid=%d gid=%d perm=%v", u, g, perm)
+	}
+	d.close()
+	d.remove()
+	if _, err = os.Lstat(d.path); !os.IsNotExist(err) {
+		t.Fatal("broker lease not removed", err)
+	}
+
+	// Symlinked base is refused.
+	target := filepath.Join(parent, "real")
+	os.Mkdir(target, 0700)
+	linked := filepath.Join(parent, "linked-leases")
+	os.Symlink(target, linked)
+	if _, err = newBrokerLeaseDir(l, linked, "agy-"); err == nil {
+		t.Fatal("symlinked broker root accepted")
+	}
+}

@@ -577,7 +577,19 @@ func (b *agyBridge) event(raw []byte) {
 	hasID := len(m.ID) > 0 && !bytes.Equal(m.ID, []byte("null"))
 	switch {
 	case m.Method != "" && hasID:
-		b.requestLocked(m.ID, m.Method, m.Params)
+		strictEnv := false
+		if !jsonDuplicateKeys(raw) {
+			if env, ok := jsonFields(raw, "jsonrpc", "id", "method", "params", "result", "error"); ok {
+				if method, ok := jsonField(env, "method"); ok && method == m.Method {
+					if idRaw, ok := env["id"]; ok && len(idRaw) > 0 && !bytes.Equal(bytes.TrimSpace(idRaw), []byte("null")) {
+						if ver, ok := jsonOptionalString(env, "jsonrpc"); ok && (ver == "" || ver == "2.0") {
+							strictEnv = true
+						}
+					}
+				}
+			}
+		}
+		b.requestLocked(m.ID, m.Method, m.Params, strictEnv)
 	case m.Method == "session/update":
 		b.updateLocked(m.Params)
 	case m.Method != "":
@@ -594,28 +606,33 @@ func (b *agyBridge) event(raw []byte) {
 // requestLocked answers what agy asks of its client. Nothing is allowed on
 // the caller's behalf: a permission is rejected once (never "always") and
 // any other request is refused; either way the turn needs a human.
-func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json.RawMessage) {
+func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json.RawMessage, strictEnv bool) {
 	reply := map[string]any{"jsonrpc": "2.0", "id": id}
 	why := "Antigravity is waiting for native input; this turn was not retried."
 	if method == "session/request_permission" {
-		if option := b.mcpApprovalLocked(params); option != "" {
-			// The side-effect boundary comes first: once allowed, the call
-			// may run, so no fallback may re-run this turn elsewhere.
-			b.readyLocked()
-			b.approved = true
-			reply["result"] = map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": option}}
-			b.writeLocked(reply, "Antigravity did not accept the tool approval")
-			return
+		if strictEnv {
+			if option := b.mcpApprovalLocked(params); option != "" {
+				// The side-effect boundary comes first: once allowed, the call
+				// may run, so no fallback may re-run this turn elsewhere.
+				b.readyLocked()
+				b.approved = true
+				reply["result"] = map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": option}}
+				b.writeLocked(reply, "Antigravity did not accept the tool approval")
+				return
+			}
 		}
-		// reject_once only from a well-formed request naming exactly one,
-		// by an id no other option shares; anything malformed, duplicated
-		// or ambiguous is cancelled.
+		// reject_once only from a well-formed envelope and request naming
+		// this session, a toolCall object, and exactly one reject_once
+		// option by an id no other option shares; anything malformed,
+		// duplicated or ambiguous is cancelled.
 		outcome := map[string]string{"outcome": "cancelled"}
-		if !jsonDuplicateKeys(params) {
+		if strictEnv && !jsonDuplicateKeys(params) {
 			if p, ok := jsonFields(params, "sessionId", "toolCall", "options"); ok {
-				if options, ok := agyOptions(p["options"]); ok {
-					if id, ok := agyUniqueOption(options, "reject_once"); ok {
-						outcome = map[string]string{"outcome": "selected", "optionId": id}
+				if session, ok := jsonField(p, "sessionId"); ok && session != "" && session == b.session && acpObject(p["toolCall"]) {
+					if options, ok := agyOptions(p["options"]); ok {
+						if id, ok := agyUniqueOption(options, "reject_once"); ok {
+							outcome = map[string]string{"outcome": "selected", "optionId": id}
+						}
 					}
 				}
 			}

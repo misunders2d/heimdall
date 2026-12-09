@@ -42,6 +42,18 @@ func AgySandbox(argv []string) error {
 	if err != nil {
 		return fmt.Errorf("agy-sandbox: %v", err)
 	}
+	// Verify the lease directory itself is not a symlink (and sits on a
+	// real directory path) before building rules beneath it.
+	if fd, err := unix.Open(lease, unix.O_PATH|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0); err != nil {
+		return fmt.Errorf("agy-sandbox: lease %s: %v", lease, err)
+	} else {
+		var st unix.Stat_t
+		err = unix.Fstat(fd, &st)
+		unix.Close(fd)
+		if err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			return fmt.Errorf("agy-sandbox: lease %s is not a directory", lease)
+		}
+	}
 	abi, err := landlockABI()
 	if err != nil {
 		return fmt.Errorf("agy-sandbox: Landlock unavailable (%v); refusing to run agy unconfined", err)
@@ -66,6 +78,7 @@ type sandboxRule struct {
 	path     string
 	access   uint64
 	required bool
+	noFollow bool
 }
 
 const (
@@ -104,23 +117,27 @@ func agySandboxRules(lease, turn, self, agy string) []sandboxRule {
 		rules = append(rules, sandboxRule{path: p, access: llRead})
 	}
 	rules = append(rules,
-		sandboxRule{path: turn, access: llRead, required: true},
-		sandboxRule{path: filepath.Join(lease, "config"), access: llRead, required: true},
-		sandboxRule{path: filepath.Join(lease, agyAppDir), access: llWrite, required: true},
-		sandboxRule{path: filepath.Join(lease, "tmp"), access: llWrite, required: true},
+		sandboxRule{path: turn, access: llRead, required: true, noFollow: true},
+		sandboxRule{path: filepath.Join(lease, "config"), access: llRead, required: true, noFollow: true},
+		sandboxRule{path: filepath.Join(lease, agyAppDir), access: llWrite, required: true, noFollow: true},
+		sandboxRule{path: filepath.Join(lease, "tmp"), access: llWrite, required: true, noFollow: true},
 		sandboxRule{path: "/dev/null", access: llWrite, required: true},
 	)
 	return rules
 }
 
-// landlockABI is the kernel's Landlock ABI version.
+// landlockMinABI is the minimum Landlock ABI required: ABI 3 adds
+// LANDLOCK_ACCESS_FS_TRUNCATE so read-only grants also block truncation.
+const landlockMinABI = 3
+
+// landlockABI is the kernel's Landlock ABI version (must be >= 3).
 func landlockABI() (int, error) {
 	v, _, e := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, 0, 0, unix.LANDLOCK_CREATE_RULESET_VERSION)
 	if e != 0 {
 		return 0, e
 	}
-	if int(v) < 1 {
-		return 0, fmt.Errorf("Landlock ABI %d", int(v))
+	if int(v) < landlockMinABI {
+		return 0, fmt.Errorf("Landlock ABI %d (< %d: truncate confinement required)", int(v), landlockMinABI)
 	}
 	return int(v), nil
 }
@@ -165,7 +182,11 @@ func landlockRestrict(abi int, rules []sandboxRule) error {
 }
 
 func landlockAdd(ruleset int, handled uint64, r sandboxRule) error {
-	fd, err := unix.Open(r.path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	flags := unix.O_PATH | unix.O_CLOEXEC
+	if r.noFollow {
+		flags |= unix.O_NOFOLLOW
+	}
+	fd, err := unix.Open(r.path, flags, 0)
 	if err != nil {
 		if !r.required && errors.Is(err, unix.ENOENT) {
 			return nil

@@ -113,11 +113,14 @@ the launch: agy never runs unconfined. A fixed system path that does not
 exist is skipped, which only grants less. A subprocess test applies the
 real ruleset and checks that another lease, a symlink out of the turn
 directory, `/proc/1`, `/root` and writes to `config/` are denied while the
-turn, the app data, `tmp` and the guard (run as a child) work. Under it,
-the real agy 1.5.27 starts and answers `initialize` and `session/new` up to
-its sign-in check (checked on Contabo 2026-12-09 as an unprivileged user
-with a scratch lease); a signed-in turn under the ruleset has not been run
-yet.
+turn, the app data, `tmp` and the guard (run as a child) work. Landlock ABI
+3 or newer is required so `LANDLOCK_ACCESS_FS_TRUNCATE` blocks truncation
+of read-only files too; older kernels refuse to start employee AGY. On
+Contabo (Linux 6.8, Landlock ABI 4, 2026-12-09), a live signed-in `agy
+1.5.27` turn inside `heimdall hook agy-sandbox` + `heimdall hook
+agy-employee-guard` completed `initialize`, `session/new`, `read_file` on
+cached MCP `instructions.md` and tool schema, `call_mcp_tool` approval, and
+`end_turn` (`rc=0`).
 
 The lease holds the owner's access token with an empty refresh token.
 agy renews its 1-hour token only after it expires: `agy usage --json` left
@@ -139,11 +142,12 @@ server rotated the refresh token, the renewed login replaces the owner's
 file: Heimdall writes, syncs and closes a 0600 temp file in the same
 directory first, then reads the owner's file again and renames the temp
 file over it only if it is still the one renewed from. If the owner's file
-changed meanwhile (the owner's own agy renewed it), it is never clobbered:
-a login there that outlives the lease is leased instead, and anything else
-refuses the launch. agy itself does not take the lock, so this narrows the
-race with the owner's own agy (to the moment between that compare and the
-rename) but does not close it. Root memory caches only the access token, its type and expiry,
+changed meanwhile (the owner's own agy renewed it), Heimdall does not
+rename over it: a login there that outlives the lease is leased instead,
+and anything else refuses the launch. Because agy itself does not take the
+lock, this write-back is best-effort recovery that narrows the race with
+the owner's own agy (to the window between that compare and the rename)
+rather than closing it. Root memory caches only the access token, its type and expiry,
 keyed by the refresh token's hash, never the refresh token itself. One
 renewal serves every turn until it is short too. A turn re-reads the
 owner's file and the clock after it waits for the renewal lock. The launch
@@ -164,15 +168,16 @@ with triggers, inserts the access-only credential in a root-private copy,
 and writes the result into the lease. Root never opens SQLite on a path in
 the employee home.
 
-An AGY lease never becomes the employee's. The lease itself, `config/`,
+An AGY lease never sits in the employee home and never becomes the
+employee's. It is created under `/run/heimdall-leases` (`root:<employee
+group>` 0710 — traversable by exact 128-bit random name, neither listable
+nor writable by the employee, under broker-owned `/run` tmpfs so stale
+leases also vanish on reboot). The lease itself, `config/`,
 `config/agents/` and `config/agents/heimdall-employee/` stay
 `root:<employee group>` 0750; `config/hooks.json`, `agent.md` and
 `antigravity-cli/settings.json` stay `root:<employee group>` 0640, so no
-employee process can edit the hook, the agent or the settings in place.
-The lease's parent (`~/.heimdall/turn-agents`) is the employee's, though:
-a process of that uid outside this turn's sandbox (another employee turn)
-could rename the lease and put its own directory at the path before agy
-starts. The contents are immutable; the path binding is not. Only
+employee process can edit the hook, the agent or the settings in place, nor
+swap or displace the lease path before launch or cleanup. Only
 `antigravity-cli/` (agy's app data: the access-only login, caches,
 `conversations/`) and `tmp/` are `<employee>:<employee group>` 0700.
 agy 1.5.27 reads `settings.json` only from `antigravity-cli/` (strace,

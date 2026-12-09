@@ -37,11 +37,23 @@ var ownerHome = "/root"
 // employeeLeaseLimit is the model lease and employee process limit.
 const employeeLeaseLimit = 25 * time.Minute
 
+// defaultBrokerLeaseRoot is the root-owned 0710 parent for broker-confined
+// leases (AGY): /run is root:root 0755 tmpfs, so no employee process can
+// list, rename, swap or displace a lease path, and stale leases vanish on
+// reboot. Tests may point brokerLeaseRoot at a temp dir.
+const defaultBrokerLeaseRoot = "/run/heimdall-leases"
+
+var brokerLeaseRoot = defaultBrokerLeaseRoot
+
 // newEmployeeLease makes the disposable directory: root-owned 0700 and
-// pinned while root fills it (employee_leasedir.go).
+// pinned while root fills it (employee_leasedir.go). AGY leases sit under
+// brokerLeaseRoot (broker-controlled ancestry through launch and cleanup).
 func newEmployeeLease(l Launch, engine string) (*leaseDir, error) {
 	if os.Getuid() != 0 || l.Cred == nil || l.Cred.Uid == 0 || l.Home == ownerHome || l.Home == "/root" {
 		return nil, errors.New("employee " + engine + " requires the root broker and a separate non-root uid")
+	}
+	if engine == "agy" {
+		return newBrokerLeaseDir(l, brokerLeaseRoot, engine+"-")
 	}
 	return newLeaseDir(l, employeeLeaseParents[0], engine+"-")
 }
@@ -294,6 +306,7 @@ func ompEmployeeSettings(home string) map[string]any {
 	for _, d := range append(slices.Clone(employeeHomeDenied), employeeLeaseParents...) {
 		restricted = append(restricted, filepath.Join(home, d))
 	}
+	restricted = append(restricted, brokerLeaseRoot)
 	return map[string]any{
 		"disabledProviders": []string{"claude", "claude-plugins", "codex", "cursor", "gemini", "opencode", "mcp-json", "vscode", "windsurf"},
 		"mcp":               map[string]any{"enableProjectConfig": false},

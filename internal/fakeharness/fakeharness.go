@@ -1129,7 +1129,8 @@ func (f *fake) agyTurn(id any, params map[string]any, conv, path string, update 
 	}
 	if f.has("ASK_HUMAN") || f.has("ASK_INPUT") {
 		req := map[string]any{"jsonrpc": "2.0", "id": "ask-1", "method": "session/request_permission", "params": map[string]any{"sessionId": conv,
-			"options": []any{map[string]any{"optionId": "allow", "kind": "allow_once"}, map[string]any{"optionId": "deny", "kind": "reject_once"}}}}
+			"toolCall": map[string]any{"name": "run_command", "kind": "execute", "status": "pending"},
+			"options":  []any{map[string]any{"optionId": "allow", "kind": "allow_once"}, map[string]any{"optionId": "deny", "kind": "reject_once"}}}}
 		if f.has("ASK_INPUT") {
 			req["method"] = "session/elicit"
 		}

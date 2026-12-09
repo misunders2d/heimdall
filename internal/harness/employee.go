@@ -110,7 +110,7 @@ func employeeArgs(name string, l Launch, servers []employeeServer, lease string)
 			return nil, err
 		}
 		command := "'" + strings.ReplaceAll(executable, "'", "'\\''") + "' hook employee-guard"
-		deny := []string{"Read(//root/**)"}
+		deny := []string{"Read(//root/**)", "Read(/" + brokerLeaseRoot + "/**)"}
 		for _, d := range employeeHomeDenied {
 			deny = append(deny, "Read(/"+filepath.Join(l.Home, d)+"/**)")
 		}
