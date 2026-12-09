@@ -71,7 +71,7 @@ const (
 	sessionDir          sessionStyle = iota // pi/omp: --session-dir DIR --continue
 	sessionID                               // claude: --session-id UUID creates, --resume UUID continues
 	sessionThread                           // codex: app-server thread/start, thread/resume
-	sessionConversation                     // agy: reports conversation_id; --conversation ID continues
+	sessionConversation                     // agy acp: session/new names it; session/resume continues
 )
 
 type def struct {
@@ -82,13 +82,15 @@ type def struct {
 }
 
 // The native launch flags follow AgentNet's Harnesses table: native
-// automatic approval/review for owners. Employee controls are appended separately.
+// automatic approval/review for owners. Employee controls are appended
+// separately. AGY runs `agy acp`, which ignores --mode (checked on 1.5.27);
+// owner launches add --dangerously-skip-permissions in Start, never here.
 var defs = map[string]def{
 	"omp":    {bin: "omp", args: []string{"--mode", "rpc", "--auto-approve"}, style: sessionDir, steer: true},
 	"pi":     {bin: "pi", args: []string{"--mode", "rpc"}, style: sessionDir, steer: true},
 	"claude": {bin: "claude", args: []string{"-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--replay-user-messages", "--permission-mode", "auto"}, style: sessionID, steer: true},
 	"codex":  {bin: "codex", args: []string{"app-server"}, style: sessionThread, steer: true},
-	"agy":    {bin: "agy", args: []string{"--mode", "auto", "--input-format", "stream-json", "--output-format", "stream-json"}, style: sessionConversation},
+	"agy":    {bin: "agy", args: []string{"acp"}, style: sessionConversation, steer: true},
 }
 
 // Known reports whether name is a supported harness.
@@ -184,9 +186,9 @@ type Spec struct {
 }
 
 // Image is a picture passed to the harness natively, as the hub passes
-// Telegram photos: inline (Data) to pi, omp and claude; by Path to codex,
-// which reads the file as the turn's OS user. AGY takes no images. The
-// prompt also names the file, so a harness that cannot see it can open it.
+// Telegram photos: inline (Data) to pi, omp, claude and agy (ACP image
+// blocks); by Path to codex, which reads the file as the turn's OS user.
+// The prompt also names the file, so a harness that cannot see it can open it.
 type Image struct {
 	Path string
 	MIME string
@@ -325,12 +327,8 @@ func sessionArgs(name string, s Session, home string) ([]string, error) {
 			return []string{"--resume", s.ID}, nil
 		}
 		return []string{"--session-id", s.ID}, nil
-	case sessionConversation:
-		if s.Resume {
-			return []string{"--conversation", s.ID}, nil
-		}
 	}
-	return nil, nil
+	return nil, nil // agy: the conversation is chosen in the protocol
 }
 
 // Start launches one turn. A returned error means nothing ran.
@@ -353,6 +351,12 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 	}
 	if spec.Harness == "claude" && spec.Progress != nil {
 		extra = append(extra, "--include-partial-messages")
+	}
+	if spec.Harness == "agy" && spec.Caller.Role == core.RoleOwner {
+		// agy acp ignores --mode and asks for permissions an owner's native
+		// automatic mode would take (Contabo, 1.5.27): owners run trusted,
+		// as Claude's auto mode and OMP's --auto-approve. Employees never.
+		extra = append(extra, "--dangerously-skip-permissions")
 	}
 	slackArgs, err := ownerSlackArgs(spec.Harness, spec.Caller, spec.OwnerSlack, spec.Launch.Env)
 	if err != nil {
@@ -475,7 +479,7 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 			return nil, err
 		}
 	}
-	if spec.SessionOpened != nil && spec.Harness != "codex" {
+	if spec.SessionOpened != nil && spec.Harness != "codex" && spec.Harness != "agy" {
 		if err := spec.SessionOpened(spec.Session.ID); err != nil {
 			return nil, fmt.Errorf("%s session binding: %w", spec.Harness, err)
 		}
@@ -508,10 +512,6 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 	r := &Run{policy: spec.Policy, schedulerControl: spec.SchedulerControl, scheduledJob: spec.ScheduledJob, scheduledRun: spec.ScheduledRun, contextDir: contextDir, caller: spec.Caller, harness: spec.Harness, cmd: cmd, ctx: runCtx, cancel: cancel, done: make(chan struct{}), exited: make(chan struct{}), grace: ExitGrace, term: TermGrace, log: spec.Log}
 	r.stderr.max = 4 << 10
 	cmd.Stderr = &r.stderr
-	expected := ""
-	if spec.Session.Resume {
-		expected = spec.Session.ID
-	}
 	var nativeStdin io.Reader
 	if spec.warm {
 		input, e := cmd.StdinPipe()
@@ -537,7 +537,13 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 			r.bridge.(*codexBridge).sessionOpened = spec.SessionOpened
 		}
 	case sessionConversation:
-		r.bridge = newAgyBridge(runCtx, cmd, spec.Prompt, expected)
+		var b *agyBridge
+		b, err = newAgyBridge(bridgeCtx, cmd, spec.Prompt, spec.Images, spec.Session, spec.sessionRules())
+		if err == nil {
+			b.progress, b.sessionOpened = spec.Progress, spec.SessionOpened
+			b.begin()
+			r.bridge = b
+		}
 	}
 	if err != nil {
 		cancel()

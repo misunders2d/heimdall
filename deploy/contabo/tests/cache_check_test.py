@@ -148,41 +148,71 @@ class Codex(unittest.TestCase):
         self.assertEqual(status, cc.FAIL)
 
 
-def agy_events(steps2=1, r2=(40000, 30000)):
-    ev = [{"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 1}},
-          {"event": "result", "result": {"usage": {"input_tokens": 22000, "cache_read_tokens": 0}, "response": "hi"}}]
-    for i in range(steps2):
-        ev.append({"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 10 + i}})
-    ev.append({"event": "result", "result": {"usage": {"input_tokens": r2[0], "cache_read_tokens": r2[1]}, "response": "ok"}})
+def acp_update(su, **kw):
+    return {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "c1", "update": dict(sessionUpdate=su, **kw)}}
+
+
+def acp_text(text):
+    return acp_update("agent_message_chunk", content={"type": "text", "text": text})
+
+
+def acp_result(rid, inp=None, read=None, write=0, usage=True):
+    r = {"stopReason": "end_turn"}
+    if usage:
+        r["usage"] = {"inputTokens": inp, "outputTokens": 60, "cachedReadTokens": read, "cachedWriteTokens": write, "thoughtTokens": 50, "totalTokens": 1}
+    return {"jsonrpc": "2.0", "id": rid, "result": r}
+
+
+def agy_events(tools2=0, r1=(19700, 15100), r2=(1500, 33500)):
+    """`agy acp` stdout as agy 1.5.27 wrote it (probe 2026-12-09): per-turn
+    usage in each session/prompt result, uncached input apart from reads."""
+    ev = [{"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+          {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "c1"}},
+          acp_update("available_commands_update", availableCommands=[]),
+          acp_update("usage_update", used=0, size=1048576),
+          acp_text("hi"), acp_result(3, *r1)]
+    for i in range(tools2):
+        ev.append(acp_text("checking "))
+        ev.append(acp_update("tool_call", toolCallId=f"t{i}", name="run_command", kind="execute", status="in_progress"))
+        ev.append(acp_update("tool_call_update", toolCallId=f"t{i}", name="run_command", kind="execute", status="completed"))
+    ev += [acp_text("ok"), acp_result(4, *r2)]
     return ev
 
 
 class Agy(unittest.TestCase):
-    def test_single_request_uses_delta(self):
-        turns, prompts = cc.parse_agy(agy_events(r2=(22600, 21700)))
-        self.assertEqual(turns[1]["requests"], [(600, 21700, None)])
+    def test_single_request_turns_pass(self):
+        turns, prompts = cc.parse_agy(agy_events())
+        self.assertEqual([t["requests"] for t in turns], [[(19700, 15100, 0)], [(1500, 33500, 0)]])
+        self.assertEqual([t["answer"] for t in turns], ["hi", "ok"])
         status, lines = cc.verdict("agy", turns, prompts, False, JOBS_OK)
         self.assertEqual(status, cc.PASS, lines)
 
+    def test_handover_end_turn_is_not_a_turn(self):
+        ev = agy_events()
+        ev.insert(5, acp_result(9, usage=False))  # a steer took the turn over
+        turns, _ = cc.parse_agy(ev)
+        self.assertEqual(len(turns), 2)
+
     def test_cold_turn1_partial_reuse_is_inconclusive_not_pass(self):
-        # Codex Round 2: turn 1 read nothing (input 22300), turn 2 read
-        # 20300. The old bar (0 + 90% of 22300 = 20070) passed it, but cold
+        # Turn 1 read nothing (22300 uncached); turn 2 read 20300: cold
         # telemetry cannot tell the vendor's own prefix from conversation
-        # reuse: 2000 tokens short of the whole prompt is never a pass.
-        ev = [{"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 1}},
-              {"event": "result", "result": {"usage": {"input_tokens": 22300, "cache_read_tokens": 0}, "response": "hi"}},
-              {"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 2}},
-              {"event": "result", "result": {"usage": {"input_tokens": 22300 + 2400, "cache_read_tokens": 20300}, "response": "ok"}}]
-        turns, prompts = cc.parse_agy(ev)
+        # reuse, so 2000 tokens short of the whole prompt is never a pass.
+        turns, prompts = cc.parse_agy(agy_events(r1=(22300, 0), r2=(2400, 20300)))
         status, lines = cc.verdict("agy", turns, prompts, False, JOBS_OK)
-        self.assertNotEqual(status, cc.PASS, lines)
         self.assertEqual(status, cc.INCONCLUSIVE, lines)
 
-    def test_multi_request_turn_is_inconclusive_not_pass(self):
-        turns, prompts = cc.parse_agy(agy_events(steps2=4, r2=(37000, 9000)))
+    def test_tool_turn_is_aggregate_inconclusive_not_pass(self):
+        turns, prompts = cc.parse_agy(agy_events(tools2=1))
+        self.assertTrue(turns[1]["aggregate"])
+        self.assertEqual(turns[1]["answer"], "ok")
         status, lines = cc.verdict("agy", turns, prompts, False, JOBS_OK)
         self.assertEqual(status, cc.INCONCLUSIVE, lines)
         self.assertEqual(cc.EXIT[status], 3)
+
+    def test_low_reuse_fails(self):
+        turns, prompts = cc.parse_agy(agy_events(r2=(20000, 15100)))
+        status, _ = cc.verdict("agy", turns, prompts, False, JOBS_OK)
+        self.assertEqual(status, cc.FAIL)
 
     def test_missing_usage_fails(self):
         ev = agy_events()

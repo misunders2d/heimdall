@@ -207,9 +207,9 @@ func TestForwardedGIFReachesClaudeAndAGY(t *testing.T) {
 					t.Fatalf("%s: %q missing from %q", h, want, seen)
 				}
 			}
-			// AGY takes no images (prompt only, harness/agy.go): it gets the
-			// preview as a saved file path, as for photos.
-			if want := map[string]int{"claude": 1, "agy": 0}[h]; inputs[0].Images != want {
+			// The preview reaches both natively (AGY: ACP image blocks) and
+			// as a saved file path, as for photos.
+			if want := map[string]int{"claude": 1, "agy": 1}[h]; inputs[0].Images != want {
 				t.Fatalf("%s: inline images %d, want %d", h, inputs[0].Images, want)
 			}
 			if h == "claude" && strings.Contains(inputs[0].Text, "waylay") {

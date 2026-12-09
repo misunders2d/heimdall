@@ -1,203 +1,828 @@
 package harness
 
-// Ported from AgentNet internal/client/agystream.go. Antigravity's native
-// stream-json contract, checked by AgentNet against agy 1.2.10:
-// https://antigravity.google/docs/cli/headless/
-// Launch flags follow AgentNet 28fe4fc8 (responder.go): stream-json input
-// needs no -p. agy 1.5.25 takes -p's next word as its prompt ("-p took
-// --mode as its prompt") and never started; checked live 2026-12-06.
-// Each process gets one user event and stdin closes. Only the terminal result
-// is an answer; tool output and streamed commentary never become replies.
-// AGY has no steering: mid-turn input becomes a follow-up. Changes: results
-// map onto answer/failure/needs-human; the conversation's init event is the
-// ready signal; activity telemetry is not ported.
+// Ported from AgentNet internal/client/agyacp.go at revision
+// 28fe4fc8 (Antigravity's Agent Client Protocol server, `agy acp`):
+// JSON-RPC 2.0, one message per line on stdio. initialize, then
+// session/new, or session/resume (session/load when only that is offered;
+// its replayed updates arrive before the prompt and are not read), then
+// session/prompt. A prompt sent while a turn runs joins that turn: agy
+// answers the earlier session/prompt at once with a bare end_turn (no
+// usage, no answer text since the correction) and ends the turn with the
+// newer prompt's reply, so that handover is the native acceptance of the
+// steer. Checked live on agy 1.5.27 (2026-12-09): the handover shape,
+// subagent updates staying off the parent sessionId, images
+// (promptCapabilities.image), _meta.antigravity.systemPrompt.append on
+// session/new kept across a cold session/resume, and per-turn usage in the
+// prompt result.
+//
+// Changes for Heimdall: the bridge serves warm workers (a retained process
+// takes later turns as attached bridges with only session/prompt, and its
+// stdin stays open between turns); images go natively as ACP image blocks;
+// the conversation's session rules go in _meta.antigravity.systemPrompt.append
+// at session/new (never the owner's policy: agy loads the owner's files
+// itself); mcpServers is passed through (empty for now); public tool
+// progress is reported; ready (the side-effect boundary) is agy's first
+// update after the prompt. A permission request is rejected once (never
+// allowed) and any other client request is refused (-32601); either ends
+// the turn as needs human. Owner launches add --dangerously-skip-permissions
+// (Heimdall's choice, not AgentNet's: agy acp ignores --mode); employees
+// never get it.
 
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
-func agyInput(prompt string) string {
-	raw, _ := json.Marshal(struct {
-		Event   string `json:"event"`
-		Message struct {
-			Content string `json:"content"`
-		} `json:"message"`
-	}{Event: "user", Message: struct {
-		Content string `json:"content"`
-	}{Content: prompt}})
-	return string(raw) + "\n"
+// agyTurns keeps each bridge's JSON-RPC ids apart on a shared process.
+var agyTurns atomic.Int64
+
+var errAgySkipped = errors.New("not written: the request already ended")
+
+type agySteer struct {
+	id, text string
+	images   []Image
+	result   chan SteerOutcome
+	said     int  // the request's said when this steer was made
+	writing  bool // its write has begun
+	sent     bool // its write succeeded
+	taken    bool // agy handed the turn over to it
+	resolved bool
+}
+
+func (s *agySteer) resolveLocked(o SteerOutcome) {
+	if !s.resolved {
+		s.resolved = true
+		s.result <- o
+	}
 }
 
 type agyBridge struct {
-	mu                       sync.Mutex
-	ready                    chan struct{}
-	readyOnce                sync.Once
-	diag                     agyDiagnostics
-	line                     []byte
-	skipping, damaged        bool
-	conversation, expected   string
-	complete                 bool
-	status, response, detail string
+	warm          bool
+	progress      func(Progress)
+	sessionOpened func(string) error
+
+	writes                         sync.WaitGroup
+	ctx                            context.Context
+	input                          io.WriteCloser
+	ready, answered, closed        chan struct{}
+	readyOnce, answerOnce, closeOn sync.Once
+	mu, writeMu, readMu            sync.Mutex
+	writeTurn                      *sync.Cond // on writeMu: messages leave in the order they were made
+	madeWrites, sentWrites         uint64
+	buf                            []byte
+
+	dir, prompt, rules string
+	images             []Image
+	mcpServers         []any
+	session            string // expected (resume, warm) or assigned by session/new
+	resume, attached   bool
+	imageOK            bool // agy takes image blocks (promptCapabilities.image)
+	next               int64
+	initID, sessionID  int64
+	prompts            []int64             // unanswered session/prompt ids, oldest first
+	steers             map[int64]*agySteer // steers not yet taken, by prompt id
+	seen               map[string]string   // steers agy took: id → text
+
+	active, done, published, failed bool
+	run                             limitedBuffer
+	answer                          string
+	said                            int // answer text bytes read this request
+	late                            bool
+	running                         bool
+	failure, human, stop            string
 }
 
-func newAgyBridge(_ context.Context, cmd *exec.Cmd, prompt, expected string) *agyBridge {
-	b := &agyBridge{ready: make(chan struct{}), expected: expected}
-	cmd.Stdin = strings.NewReader(agyInput(prompt))
-	if cmd.Stderr != nil {
-		cmd.Stderr = io.MultiWriter(cmd.Stderr, &b.diag)
-	} else {
-		cmd.Stderr = &b.diag
+func newAgyBridge(ctx context.Context, cmd *exec.Cmd, prompt string, images []Image, session Session, rules string) (*agyBridge, error) {
+	input, err := turnInput(cmd)
+	if err != nil {
+		return nil, err
 	}
+	b := attachAgyBridge(ctx, input, cmd.Dir, prompt, images, session.ID, session.Resume, false)
+	b.rules = rules
+	return b, nil
+}
+
+// attachAgyBridge decodes one request over input. A warm worker attaches a
+// new bridge per turn to its running process, which already serves session
+// (attached): only session/prompt is sent.
+func attachAgyBridge(ctx context.Context, input io.WriteCloser, dir, prompt string, images []Image, session string, resume, attached bool) *agyBridge {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs // ACP takes an absolute working directory
+	}
+	b := &agyBridge{warm: isWarmInput(input), ctx: ctx, input: input, dir: dir, prompt: prompt, images: images, mcpServers: []any{},
+		session: session, resume: resume, attached: attached, next: agyTurns.Add(1) << 20,
+		ready: make(chan struct{}), answered: make(chan struct{}), closed: make(chan struct{}),
+		steers: map[int64]*agySteer{}, seen: map[string]string{}, run: limitedBuffer{max: maxAnswer + 1}}
+	b.writeTurn = sync.NewCond(&b.writeMu)
 	return b
 }
 
-func (b *agyBridge) readyCh() <-chan struct{} { return b.ready }
-
-// answeredCh is nil: AGY's outcome is read when its process ends.
-func (b *agyBridge) answeredCh() <-chan struct{} { return nil }
-
-func (b *agyBridge) steer(context.Context, string, string, []Image) SteerOutcome {
-	return SteerUnsupported
+// begin sends the first message; called once the bridge's callbacks are set.
+func (b *agyBridge) begin() {
+	b.mu.Lock()
+	if b.attached {
+		b.promptLocked()
+	} else {
+		b.initID = b.idLocked()
+		b.writeLocked(acpCall(b.initID, "initialize", map[string]any{
+			"protocolVersion":    1,
+			"clientCapabilities": map[string]any{"fs": map[string]bool{"readTextFile": false, "writeTextFile": false}, "terminal": false},
+			"clientInfo":         map[string]string{"name": "heimdall", "version": "1"},
+		}), "Antigravity did not accept the protocol start", nil)
+	}
+	b.mu.Unlock()
+	go func() {
+		select {
+		case <-b.ctx.Done():
+			b.close()
+		case <-b.closed:
+		}
+	}()
 }
 
-func (b *agyBridge) settled() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.complete && !b.damaged }
+func acpCall(id int64, method string, params any) map[string]any {
+	return map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}
+}
 
-func (b *agyBridge) finish() { b.mu.Lock(); defer b.mu.Unlock(); b.flush() }
+func (b *agyBridge) idLocked() int64 { b.next++; return b.next }
 
-func (b *agyBridge) close() {}
+// writeLocked sends v in order without holding the bridge: agy may answer
+// before the write returns. A failed write with a reason ends the request;
+// sent, if set, runs after a successful write.
+func (b *agyBridge) writeLocked(v any, why string, sent func()) {
+	if b.done {
+		return
+	}
+	turn := b.madeWrites
+	b.madeWrites++
+	b.writes.Add(1)
+	go func() {
+		defer b.writes.Done()
+		err := b.send(turn, v, nil)
+		switch {
+		case err == nil && sent != nil:
+			sent()
+		case err != nil && why != "":
+			b.fail(why)
+		}
+	}()
+}
 
-func (b *agyBridge) Write(p []byte) (int, error) {
+// send writes v in its turn; keep, when set, decides then whether it is
+// still to be written. v nil closes the input in its turn instead.
+func (b *agyBridge) send(turn uint64, v any, keep func() bool) error {
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	for b.sentWrites != turn {
+		b.writeTurn.Wait()
+	}
+	defer func() {
+		b.sentWrites++
+		b.writeTurn.Broadcast()
+	}()
+	if keep != nil && !keep() {
+		return errAgySkipped
+	}
+	if v == nil {
+		return b.input.Close()
+	}
+	if b.ctx.Err() != nil {
+		return b.ctx.Err()
+	}
+	return json.NewEncoder(b.input).Encode(v)
+}
+
+// closeAfterWritesLocked closes the input after the writes already made, so
+// a reply to agy (a rejected permission) leaves first. A warm worker's
+// shared input is not closed for a clean answer.
+func (b *agyBridge) closeAfterWritesLocked() {
+	turn := b.madeWrites
+	b.madeWrites++
+	b.writes.Add(1)
+	go func() {
+		defer b.writes.Done()
+		_ = b.send(turn, nil, nil)
+	}()
+}
+
+func (b *agyBridge) content(text string, images []Image) []map[string]any {
+	out := []map[string]any{{"type": "text", "text": text}}
+	if b.imageOK {
+		for _, im := range images {
+			out = append(out, map[string]any{"type": "image", "mimeType": im.MIME, "data": base64.StdEncoding.EncodeToString(im.Data)})
+		}
+	}
+	return out
+}
+
+func (b *agyBridge) promptLocked() {
+	id := b.idLocked()
+	b.prompts = append(b.prompts, id)
+	b.active = true
+	b.writeLocked(acpCall(id, "session/prompt", map[string]any{"sessionId": b.session, "prompt": b.content(b.prompt, b.images)}),
+		"Antigravity did not accept the request input", nil)
+}
+
+// readyLocked: agy took the prompt (its first update for this conversation
+// after the prompt, or the prompt's reply), as Pi's agent_start. Before it,
+// a failed start may fall back to another engine.
+func (b *agyBridge) readyLocked() { b.readyOnce.Do(func() { close(b.ready) }) }
+
+func (b *agyBridge) readyCh() <-chan struct{}    { return b.ready }
+func (b *agyBridge) answeredCh() <-chan struct{} { return b.answered }
+
+// steer sends input into the running turn. It is taken only when agy hands
+// the turn over to it; a refused prompt stays queued as a follow-up.
+func (b *agyBridge) steer(ctx context.Context, id, text string, images []Image) SteerOutcome {
+	b.mu.Lock()
+	if b.done || !b.active || b.ctx.Err() != nil || ctx.Err() != nil || id == "" || text == "" {
+		b.mu.Unlock()
+		return SteerQueued
+	}
+	if prior, ok := b.seen[id]; ok {
+		b.mu.Unlock()
+		if prior == text {
+			return SteerAccepted
+		}
+		return SteerUnknown
+	}
+	for _, s := range b.steers {
+		if s.id == id {
+			b.mu.Unlock()
+			return SteerUnknown
+		}
+	}
+	s := &agySteer{id: id, text: text, images: images, result: make(chan SteerOutcome, 1), said: b.said}
+	rpc := b.idLocked()
+	b.steers[rpc] = s
+	b.prompts = append(b.prompts, rpc) // before the write: the handover can come first
+	turn := b.madeWrites
+	b.madeWrites++
+	b.writes.Add(1)
+	call := acpCall(rpc, "session/prompt", map[string]any{"sessionId": b.session, "prompt": b.content(text, images)})
+	b.mu.Unlock()
+	go func() {
+		defer b.writes.Done()
+		keep := func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.steers[rpc] != s {
+				return false // the request ended first: it is a follow-up
+			}
+			s.writing = true
+			return true
+		}
+		err := b.send(turn, call, keep)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		switch {
+		case err == nil:
+			s.sent = true
+			if s.taken {
+				b.acceptLocked(s) // the handover was read before the write returned
+			}
+		case !errors.Is(err, errAgySkipped):
+			if b.steers[rpc] == s {
+				delete(b.steers, rpc)
+			}
+			b.dropPromptLocked(rpc)
+			s.resolveLocked(SteerUnknown)
+			if s.taken {
+				b.failLocked("Antigravity did not accept the steer input")
+				return
+			}
+			b.settleIfOpenLocked()
+		}
+	}()
+	select {
+	case result := <-s.result:
+		return result
+	case <-ctx.Done():
+	case <-b.ctx.Done():
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	n := len(p)
-	for len(p) > 0 {
-		i := bytes.IndexByte(p, '\n')
-		chunk := p
+	select {
+	case result := <-s.result:
+		return result // given before the wait ended: it stands
+	default:
+	}
+	if b.steers[rpc] == s && !s.writing {
+		delete(b.steers, rpc) // never written: not part of the turn
+		b.dropPromptLocked(rpc)
+	}
+	s.resolved = true
+	return SteerUnknown
+}
+
+func (b *agyBridge) acceptLocked(s *agySteer) {
+	b.seen[s.id] = s.text
+	s.resolveLocked(SteerAccepted)
+}
+
+// settleIfOpenLocked completes a request that agy already handed over to a
+// steer that then left the turn: nothing else will answer it.
+func (b *agyBridge) settleIfOpenLocked() {
+	if !b.done && b.stop != "" && len(b.prompts) == 0 {
+		b.completeLocked(b.stop)
+	}
+}
+
+func (b *agyBridge) dropPromptLocked(id int64) {
+	b.prompts = slices.DeleteFunc(b.prompts, func(p int64) bool { return p == id })
+}
+
+// sendCancel asks agy to cancel the session's running prompt (a stop).
+func (b *agyBridge) sendCancel() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.session == "" {
+		return
+	}
+	turn := b.madeWrites
+	b.madeWrites++
+	b.writes.Add(1)
+	go func() {
+		defer b.writes.Done()
+		_ = b.send(turn, map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": b.session}}, nil)
+	}()
+}
+
+func (b *agyBridge) close() {
+	b.closeOn.Do(func() {
+		b.mu.Lock()
+		b.endLocked()
+		b.mu.Unlock()
+		_ = b.input.Close() // not behind writeMu: a blocked write must not hold it
+		go func() {
+			b.writes.Wait()
+			close(b.closed)
+		}()
+	})
+}
+
+// settled reports a terminal native outcome; closing the bridge is not one.
+func (b *agyBridge) settled() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.published || b.failed
+}
+
+// finish: the process exited; a missing terminal is a failure.
+func (b *agyBridge) finish() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.done {
+		b.failLocked("Antigravity ended before its request settled")
+	}
+}
+
+func (b *agyBridge) fail(why string) { b.mu.Lock(); defer b.mu.Unlock(); b.failLocked(why) }
+
+func (b *agyBridge) failLocked(why string)  { b.stopLocked(why, false) }
+func (b *agyBridge) humanLocked(why string) { b.stopLocked(why, true) }
+
+// stopLocked ends the request with a technical failure or a genuine native
+// approval/input wait. The input closes after the writes already made: the
+// process ends, warm or not, and its session is never resumed unclean.
+func (b *agyBridge) stopLocked(why string, human bool) {
+	if b.done {
+		return
+	}
+	b.failed = true
+	if human {
+		b.human = why
+	} else {
+		b.failure = why
+	}
+	b.endLocked()
+	b.closeAfterWritesLocked()
+}
+
+func (b *agyBridge) endLocked() {
+	b.done, b.active = true, false
+	for rpc, s := range b.steers {
+		s.resolveLocked(SteerUnknown)
+		delete(b.steers, rpc)
+	}
+}
+
+func (b *agyBridge) Write(data []byte) (int, error) {
+	b.readMu.Lock()
+	defer b.readMu.Unlock()
+	for rest := data; len(rest) > 0; {
+		i := bytes.IndexByte(rest, '\n')
+		n := len(rest)
 		if i >= 0 {
-			chunk = p[:i]
+			n = i
 		}
-		if !b.skipping {
-			if len(b.line)+len(chunk) > lineMax {
-				b.skipping, b.line = true, nil
-			} else {
-				b.line = append(b.line, chunk...)
-			}
+		if len(b.buf)+n > lineMax {
+			b.buf = nil
+			b.fail("Antigravity sent a protocol line over the size bound")
+			return len(data), nil
 		}
+		b.buf = append(b.buf, rest[:n]...)
 		if i < 0 {
 			break
 		}
-		b.flush()
-		p = p[i+1:]
+		if line := bytes.TrimSpace(b.buf); len(line) > 0 {
+			b.event(line)
+		}
+		b.buf = nil
+		rest = rest[i+1:]
 	}
-	return n, nil
+	return len(data), nil
 }
 
-func (b *agyBridge) flush() {
-	defer func() { b.line, b.skipping = b.line[:0], false }()
-	if b.skipping {
-		b.damaged = true
+type acpError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+const agyDamaged = "Antigravity's result or conversation identity could not be verified; no partial answer was used."
+
+func (b *agyBridge) event(raw []byte) {
+	var m struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+		Result json.RawMessage `json:"result"`
+		Error  *acpError       `json:"error"`
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.done {
 		return
 	}
-	if len(bytes.TrimSpace(b.line)) == 0 {
+	if json.Unmarshal(raw, &m) != nil {
+		b.failLocked(agyDamaged)
 		return
 	}
-	var ev struct {
-		Event        string `json:"event"`
-		Conversation string `json:"conversation_id"`
-		Result       *struct {
-			Conversation string `json:"conversation_id"`
-			Status       string `json:"status"`
-			Response     string `json:"response"`
-			Error        string `json:"error"`
-		} `json:"result"`
+	hasID := len(m.ID) > 0 && !bytes.Equal(m.ID, []byte("null"))
+	switch {
+	case m.Method != "" && hasID:
+		b.requestLocked(m.ID, m.Method, m.Params)
+	case m.Method == "session/update":
+		b.updateLocked(m.Params)
+	case m.Method != "":
+		// Other notifications carry no answer.
+	case hasID:
+		var id int64
+		if json.Unmarshal(m.ID, &id) != nil {
+			return // not one of this request's ids
+		}
+		b.responseLocked(id, m.Result, m.Error)
 	}
-	if json.Unmarshal(b.line, &ev) != nil || ev.Event == "" {
-		b.damaged = true
-		return
+}
+
+// requestLocked answers what agy asks of its client. Nothing is allowed on
+// the caller's behalf: a permission is rejected once (never "always") and
+// any other request is refused; either way the turn needs a human.
+func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json.RawMessage) {
+	reply := map[string]any{"jsonrpc": "2.0", "id": id}
+	why := "Antigravity is waiting for native input; this turn was not retried."
+	if method == "session/request_permission" {
+		var p struct {
+			Options []struct {
+				OptionID string `json:"optionId"`
+				Kind     string `json:"kind"`
+			} `json:"options"`
+		}
+		_ = json.Unmarshal(params, &p)
+		outcome := map[string]string{"outcome": "cancelled"}
+		for _, o := range p.Options {
+			if o.Kind == "reject_once" && o.OptionID != "" {
+				outcome = map[string]string{"outcome": "selected", "optionId": o.OptionID}
+				break
+			}
+		}
+		reply["result"] = map[string]any{"outcome": outcome}
+		why = "Antigravity could not obtain a native tool approval. Review the request in its native setup; Heimdall did not change permissions or retry it."
+	} else {
+		reply["error"] = acpError{Code: -32601, Message: "Heimdall does not answer this; it needs a person in the native setup"}
 	}
-	switch ev.Event {
-	case "init":
-		b.setConversation(ev.Conversation)
-	case "result":
-		if b.complete || ev.Result == nil {
-			b.damaged = true
+	b.writeLocked(reply, "", nil)
+	b.humanLocked(why)
+}
+
+func (b *agyBridge) updateLocked(raw json.RawMessage) {
+	var p struct {
+		Session string `json:"sessionId"`
+		Update  struct {
+			Kind    string `json:"sessionUpdate"`
+			Name    string `json:"name"`
+			Tool    string `json:"kind"`
+			Status  string `json:"status"`
+			Content struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(raw, &p) != nil || !b.active || p.Session != b.session {
+		return // a loaded conversation's replay, or not this conversation
+	}
+	u := p.Update
+	switch u.Kind {
+	case "available_commands_update", "current_mode_update", "config_option_update":
+		return // session setup, not the prompt's
+	}
+	b.readyLocked()
+	if !b.running {
+		b.running = true
+		b.emit(Progress{Phase: "running"})
+	}
+	switch u.Kind {
+	case "agent_message_chunk":
+		if u.Content.Type == "text" {
+			b.said += len(u.Content.Text)
+			b.run.Write([]byte(u.Content.Text))
+		}
+	case "tool_call":
+		// Text before a tool call is commentary; the answer is the last text.
+		b.keepRunLocked()
+		b.emit(Progress{Phase: "tools", Tool: agyToolName(u.Name, u.Tool)})
+	case "tool_call_update":
+		if u.Status == "completed" || u.Status == "failed" {
+			b.emit(Progress{Phase: "tools", Tool: agyToolName(u.Name, u.Tool), Completed: true, Error: u.Status == "failed"})
+		}
+	}
+}
+
+func (b *agyBridge) emit(p Progress) {
+	if b.progress != nil {
+		b.progress(p)
+	}
+}
+
+// agyToolName is a bounded tool identifier (agy's name, else its ACP
+// kind); never a title, which can carry the command or its arguments.
+func agyToolName(name, kind string) string {
+	for _, s := range []string{name, kind} {
+		if s != "" && len(s) <= 80 && !strings.ContainsFunc(s, func(c rune) bool {
+			return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.')
+		}) {
+			return s
+		}
+	}
+	return "tool"
+}
+
+func (b *agyBridge) responseLocked(id int64, result json.RawMessage, e *acpError) {
+	switch {
+	case id == b.initID && b.initID != 0:
+		b.initID = 0
+		if b.errorLocked(e, "Antigravity refused the protocol start") {
 			return
 		}
-		b.complete = true
-		b.setConversation(ev.Result.Conversation)
-		b.status, b.response, b.detail = ev.Result.Status, ev.Result.Response, ev.Result.Error
+		var r struct {
+			Version int `json:"protocolVersion"`
+			Caps    struct {
+				Load    bool                 `json:"loadSession"`
+				Prompt  struct{ Image bool } `json:"promptCapabilities"`
+				Session struct {
+					Resume *struct{} `json:"resume"`
+				} `json:"sessionCapabilities"`
+				Meta struct {
+					Antigravity struct {
+						SystemPrompt struct{ Append bool } `json:"systemPrompt"`
+					} `json:"antigravity"`
+				} `json:"_meta"`
+			} `json:"agentCapabilities"`
+		}
+		if json.Unmarshal(result, &r) != nil || r.Version != 1 {
+			b.failLocked("Antigravity does not speak ACP protocol version 1")
+			return
+		}
+		b.imageOK = r.Caps.Prompt.Image
+		b.sessionID = b.idLocked()
+		params := map[string]any{"cwd": b.dir, "mcpServers": b.mcpServers}
+		method := "session/new"
+		if b.resume {
+			// The rules given at session/new stay with the conversation
+			// (checked on 1.5.27): a resume does not send them again.
+			params["sessionId"] = b.session
+			switch {
+			case r.Caps.Session.Resume != nil:
+				method = "session/resume"
+			case r.Caps.Load:
+				method = "session/load" // its replay arrives before the prompt and is not read
+			default:
+				b.failLocked("Antigravity cannot continue its saved conversation over ACP")
+				return
+			}
+		} else if b.rules != "" {
+			if !r.Caps.Meta.Antigravity.SystemPrompt.Append {
+				b.failLocked("Antigravity cannot take Heimdall's session rules over ACP (no systemPrompt.append)")
+				return
+			}
+			params["_meta"] = map[string]any{"antigravity": map[string]any{"systemPrompt": map[string]any{"append": b.rules}}}
+		}
+		b.writeLocked(acpCall(b.sessionID, method, params), "Antigravity did not accept the conversation start", nil)
+	case id == b.sessionID && b.sessionID != 0:
+		b.sessionID = 0
+		why := "Antigravity could not start a conversation"
+		if b.resume {
+			why = "Antigravity could not continue its conversation"
+		}
+		if b.errorLocked(e, why) {
+			return
+		}
+		var r struct {
+			Session string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(result, &r)
+		switch {
+		case b.resume && r.Session != "" && r.Session != b.session:
+			b.failLocked(agyDamaged)
+			return
+		case !b.resume:
+			if !validAgyConversation(r.Session) || b.session != "" && r.Session != b.session {
+				b.failLocked(agyDamaged)
+				return
+			}
+			b.session = r.Session
+			if b.sessionOpened != nil && b.sessionOpened(r.Session) != nil {
+				b.failLocked("Antigravity session binding failed")
+				return
+			}
+		}
+		b.promptLocked()
+	case slices.Contains(b.prompts, id):
+		b.readyLocked()
+		b.promptResponseLocked(id, result, e)
 	}
 }
 
-func (b *agyBridge) setConversation(id string) {
+func validAgyConversation(id string) bool {
 	compact := strings.ReplaceAll(id, "-", "")
 	_, err := hex.DecodeString(compact)
-	if len(id) != 36 || len(compact) != 32 || id[8] != '-' || id[13] != '-' || id[18] != '-' || id[23] != '-' || err != nil ||
-		b.conversation != "" && b.conversation != id || b.expected != "" && b.expected != id {
-		b.damaged = true
+	return len(id) == 36 && len(compact) == 32 && id[8] == '-' && id[13] == '-' && id[18] == '-' && id[23] == '-' && err == nil
+}
+
+// errorLocked ends the request on a refused step: sign-in is the native
+// user's, anything else is a technical failure with agy's reason.
+func (b *agyBridge) errorLocked(e *acpError, why string) bool {
+	if e == nil {
+		return false
+	}
+	msg := strings.ToLower(e.Message)
+	if strings.Contains(msg, "authentication required") || strings.Contains(msg, "unauthenticated") || strings.Contains(msg, "not authenticated") {
+		b.failLocked("Antigravity requires sign-in for this OS user; sign in natively, then retry.")
+		return true
+	}
+	if m := clip([]byte(e.Message)); m != "" {
+		why += ": " + m
+	}
+	b.failLocked(why)
+	return true
+}
+
+func (b *agyBridge) promptResponseLocked(id int64, result json.RawMessage, e *acpError) {
+	if s := b.steers[id]; s != nil && e != nil {
+		delete(b.steers, id)
+		b.dropPromptLocked(id)
+		if !s.taken {
+			// agy refused the steer: the turn goes on, the input stays queued.
+			s.resolveLocked(SteerUnsupported)
+			b.settleIfOpenLocked()
+			return
+		}
+		// agy ended the request for this steer: its error is the outcome.
+		s.resolveLocked(SteerUnknown)
+	}
+	if b.errorLocked(e, "Antigravity refused the request") {
 		return
 	}
-	b.conversation = id
-	b.readyOnce.Do(func() { close(b.ready) })
+	var r struct {
+		Stop  string          `json:"stopReason"`
+		Usage json.RawMessage `json:"usage"`
+	}
+	if json.Unmarshal(result, &r) != nil || r.Stop == "" {
+		b.failLocked(agyDamaged)
+		return
+	}
+	b.dropPromptLocked(id)
+	if s := b.steers[id]; s != nil {
+		// The steer's own reply: agy ran the turn with it.
+		delete(b.steers, id)
+		b.acceptLocked(s)
+	}
+	if len(b.prompts) > 0 {
+		if i := slices.IndexFunc(b.prompts, func(p int64) bool { return p > id }); i >= 0 {
+			next := b.steers[b.prompts[i]]
+			if len(r.Usage) > 0 && string(r.Usage) != "null" || next == nil || !next.writing || b.said != next.said {
+				// agy finished this prompt with its own answer before it
+				// read the steer (or before it was written): the request is
+				// answered; the steer is the caller's next turn.
+				b.completeLocked(r.Stop)
+				return
+			}
+			// The handover (agy 1.5.18, 1.5.27): a bare end_turn, no usage
+			// and no answer text since the steer, because a newer prompt
+			// joined the turn. That prompt is taken, accepted once its
+			// write succeeded; the earlier text is not the answer.
+			next.taken, b.stop = true, r.Stop
+			if next.sent {
+				b.acceptLocked(next)
+			}
+			b.run.reset()
+			b.answer = ""
+			return
+		}
+		// A newer prompt answered before an older one: keep what it said
+		// and wait for the rest of the turn.
+		b.keepRunLocked()
+		return
+	}
+	b.completeLocked(r.Stop)
 }
 
-// Diagnostics are read on stderr's own goroutine, independently of stdout.
-// Keep scanning after the bounded buffer fills: a late soft denial must not
-// become success merely because native progress used its first bytes.
-type agyDiagnostics struct {
-	mu                       sync.Mutex
-	tail                     string
-	permission, auth, failed bool
+// completeLocked ends the request with its own result. A steer still open
+// was not taken: one never written returns queued (the linked follow-up);
+// one whose write began may have run, so its outcome is unknown (never
+// repeated), agy is asked to cancel it and the session is not resumed.
+func (b *agyBridge) completeLocked(stop string) {
+	b.keepRunLocked()
+	b.stop = stop
+	for rpc, s := range b.steers {
+		delete(b.steers, rpc)
+		switch {
+		case s.taken && s.sent:
+			b.acceptLocked(s)
+		case s.taken || s.writing:
+			b.late = true
+			s.resolveLocked(SteerUnknown)
+		default:
+			s.resolveLocked(SteerQueued)
+		}
+	}
+	b.prompts = nil
+	switch {
+	case stop == "cancelled":
+		b.failLocked("Antigravity cancelled the run.")
+		return
+	case stop != "end_turn":
+		b.failLocked("Antigravity did not complete the run (" + clip([]byte(strings.ToUpper(stop))) + ").")
+		return
+	case strings.TrimSpace(b.answer) == "":
+		b.failLocked("Antigravity completed without an answer.")
+		return
+	}
+	b.published = true
+	b.endLocked()
+	if b.late {
+		turn := b.madeWrites
+		b.madeWrites++
+		b.writes.Add(1)
+		go func() {
+			defer b.writes.Done()
+			_ = b.send(turn, map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": b.session}}, nil)
+		}()
+	}
+	if !b.warm || b.late {
+		b.closeAfterWritesLocked()
+	}
+	b.answerOnce.Do(func() { close(b.answered) })
 }
 
-func (d *agyDiagnostics) Write(p []byte) (int, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	text := d.tail + strings.ToLower(string(p))
-	d.permission = d.permission || strings.Contains(text, "headless mode cannot prompt for") && strings.Contains(text, "auto-denied")
-	d.auth = d.auth || strings.Contains(text, "authentication required") || strings.Contains(text, "unauthenticated")
-	d.failed = d.failed || strings.Contains(text, "agy_error:")
-	d.tail = text[max(0, len(text)-512):]
-	return len(p), nil
+// keepRunLocked remembers the last nonempty text block; later text can
+// replace it.
+func (b *agyBridge) keepRunLocked() {
+	if text := b.run.String(); strings.TrimSpace(text) != "" {
+		b.answer = text
+	}
+	b.run.reset()
+}
+
+func (l *limitedBuffer) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.b.Reset()
+	l.truncated = false
 }
 
 func (b *agyBridge) outcome() outcome {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.diag.mu.Lock()
-	permission, auth, failed := b.diag.permission, b.diag.auth, b.diag.failed
-	b.diag.mu.Unlock()
-	o := outcome{session: b.conversation}
-	if b.damaged {
-		o.session = ""
-	}
-	detail := strings.ToLower(b.detail)
-	switch {
-	case !b.complete && !b.damaged && !permission && !auth:
-		// Not settled: the run reports the process outcome.
-	case permission:
-		o.human = "Antigravity could not obtain a native tool approval. Review the request in its native setup; Heimdall did not change permissions or retry it."
-	case auth || strings.Contains(detail, "authentication required") || strings.Contains(detail, "unauthenticated"):
-		o.failure = "Antigravity requires sign-in for this OS user; sign in natively, then retry."
-	case b.status == "WAITING" && b.complete && !b.damaged:
-		o.human = "Antigravity is waiting for native input; this turn was not retried."
-	case b.damaged:
-		o.failure = "Antigravity's result or conversation identity could not be verified; no partial answer was used."
-	case b.status == "CANCELED":
-		o.failure = "Antigravity cancelled the run."
-	case b.status != "SUCCESS" || failed:
-		o.failure = "Antigravity did not complete the run (" + clip([]byte(b.status)) + ")."
-	case strings.TrimSpace(b.response) == "":
-		o.failure = "Antigravity completed without an answer."
-	default:
-		o.answer = b.response
+	o := outcome{failure: b.failure, human: b.human, session: b.session}
+	if b.published {
+		o.answer = b.answer
+		if b.late {
+			o.unclean = true
+			o.warning = "A message reached Antigravity after its answer; it was cancelled, not re-run, and the session will start fresh."
+		}
 	}
 	return o
 }

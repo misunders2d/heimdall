@@ -446,19 +446,6 @@ func TestStopEndsTheExitGraceNow(t *testing.T) {
 	}
 }
 
-func TestAgyHasNoSteering(t *testing.T) {
-	bin, _ := fakeharness.Install(t, "agy")
-	l := launch(t, bin, "agy", true)
-	r, err := harness.Start(context.Background(), harness.Spec{Harness: "agy", Prompt: "hi", Launch: l, Caller: protocolCaller})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := r.Steer(context.Background(), "s1", "x", nil); got != harness.SteerUnsupported {
-		t.Fatalf("agy steer: %s", got)
-	}
-	r.Result()
-}
-
 func TestFailureBeforeReadyIsNotReady(t *testing.T) {
 	bin, _ := fakeharness.Install(t, all...)
 	for _, name := range all {

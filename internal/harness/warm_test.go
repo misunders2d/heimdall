@@ -292,37 +292,6 @@ func TestWarmInvalidationDuringTurnCannotRepool(t *testing.T) {
 	}
 }
 
-func TestWarmAgyRemainsPerTurn(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	bin, _ := fakeharness.Install(t, "agy")
-	s := harness.Spec{Harness: "agy", Prompt: "hello", Launch: launch(t, bin, "agy", true), Caller: protocolCaller}
-	p := harness.NewPool(harness.WarmConfig{})
-	first, err := p.Start(ctx, s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r := first.Result(); r.Failure != "" || r.Answer == "" {
-		t.Fatalf("first %+v", r)
-	}
-	if first.Warm() {
-		t.Fatal("AGY retained")
-	}
-	<-first.Exited()
-	s.Session = harness.Session{ID: first.Result().SessionID, Resume: true}
-	second, err := p.Start(ctx, s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r := second.Result(); r.Failure != "" || !strings.HasPrefix(r.Answer, "agy#2 resumed=true") {
-		t.Fatalf("second %+v", r)
-	}
-	if first.Process() == second.Process() {
-		t.Fatal("AGY reused process")
-	}
-	<-second.Exited()
-}
-
 func TestOneShotIgnoresWarmLifetime(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

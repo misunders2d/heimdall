@@ -360,12 +360,14 @@ and [selector source](https://github.com/can1357/oh-my-pi/blob/v18.16.0/packages
 message work without the `!`. Only the turn's sender or the owner can stop
 a turn; the owner's `stop` and `cancel` clear everyone's queued messages.
 A turn's reply goes out at its native result. Pi/OMP, Claude and Codex keep
-session processes warm for 15 idle minutes; AGY stays per-turn. `max_parallel`
+session processes warm for 15 idle minutes; AGY too, over `agy acp` (at most
+2 idle by default). `max_parallel`
 counts running turns; above 1, one slot is reserved for the owner's live
 turns. A caller who must wait for a slot is told once ("Queued — starting
 when a slot frees. — heimdall"). Optional `harness` limits: `idle_timeout_seconds` (900),
 `max_lifetime_seconds` (14400), `max_warm` (8 idle workers, LRU),
-`run_timeout_seconds` (1200). Changed launch identity/settings, reset or
+`max_warm_per_harness` (per-harness idle cap inside `max_warm`, default
+`{"agy": 2}`, merged; 0 keeps none), `run_timeout_seconds` (1200). Changed launch identity/settings, reset or
 harness selection discards workers. `!status` shows warm harnesses and idle ages.
 Stop uses native interrupt, discards the unclean session and sends one reply.
 At shutdown all processes receive SIGTERM, then SIGKILL after 5 s if needed;

@@ -180,8 +180,9 @@ func TestPolicyEditKeepsSession(t *testing.T) {
 	}
 }
 
-// AGY loads the owner's files itself: Heimdall never adds the policy, not
-// in its prompt and not anywhere else.
+// AGY loads the owner's files itself (its GEMINI.md includes the policy):
+// Heimdall never adds the policy, not in its prompt and not anywhere else.
+// Its session rules still go natively (systemPrompt.append), once.
 func TestPolicyNeverReachesAGY(t *testing.T) {
 	e, _ := policyEnv(t, "agy", policyBody("1"))
 	e.ask(ownerDM, "hey")
@@ -192,6 +193,9 @@ func TestPolicyNeverReachesAGY(t *testing.T) {
 	for _, x := range in {
 		if strings.Contains(x.Text, routerPolicyStart) || strings.Contains(x.Instructions, routerPolicyStart) || strings.Contains(x.Context, routerPolicyStart) {
 			t.Fatalf("policy reached agy: %+v", x)
+		}
+		if x.Instructions == "" || strings.Contains(x.Text, x.Instructions) {
+			t.Fatalf("agy session rules not native: %+v", x)
 		}
 	}
 }

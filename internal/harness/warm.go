@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -31,7 +32,16 @@ type WarmConfig struct {
 	MaxLifetimeSeconds int `json:"max_lifetime_seconds,omitempty"`
 	MaxWarm            int `json:"max_warm,omitempty"`
 	RunTimeoutSeconds  int `json:"run_timeout_seconds,omitempty"`
+	// MaxWarmPerHarness caps idle processes of one harness inside MaxWarm
+	// (oldest idle first). Harnesses not listed have only MaxWarm; "agy"
+	// defaults to 2 unless listed. 0 retains none: that harness's process
+	// ends with its turn.
+	MaxWarmPerHarness map[string]int `json:"max_warm_per_harness,omitempty"`
 }
+
+// defaultWarmPerHarness applies where max_warm_per_harness does not list
+// the harness: agy acp holds a large resident process per conversation.
+var defaultWarmPerHarness = map[string]int{"agy": 2}
 
 func (c WarmConfig) defaults() WarmConfig {
 	if c.IdleTimeoutSeconds == 0 {
@@ -46,13 +56,37 @@ func (c WarmConfig) defaults() WarmConfig {
 	if c.RunTimeoutSeconds == 0 {
 		c.RunTimeoutSeconds = int(defaultRunTimeout / time.Second)
 	}
+	caps := make(map[string]int, len(defaultWarmPerHarness)+len(c.MaxWarmPerHarness))
+	for k, v := range defaultWarmPerHarness {
+		caps[k] = v
+	}
+	for k, v := range c.MaxWarmPerHarness {
+		caps[k] = v
+	}
+	c.MaxWarmPerHarness = caps
 	return c
 }
 func (c WarmConfig) Validate() error {
 	if c.IdleTimeoutSeconds < 0 || c.MaxLifetimeSeconds < 0 || c.MaxWarm < 0 || c.RunTimeoutSeconds < 0 {
 		return errors.New("harness limits must be non-negative")
 	}
+	for k, v := range c.MaxWarmPerHarness {
+		if !Known(k) {
+			return fmt.Errorf("harness.max_warm_per_harness: unknown harness %q", k)
+		}
+		if v < 0 {
+			return fmt.Errorf("harness.max_warm_per_harness: %s must be non-negative", k)
+		}
+	}
 	return nil
+}
+
+// harnessCap is the idle-process cap for one harness, or -1 for none.
+func (c WarmConfig) harnessCap(name string) int {
+	if v, ok := c.MaxWarmPerHarness[name]; ok {
+		return v
+	}
+	return -1
 }
 
 type warmInput struct {
@@ -105,6 +139,8 @@ func bridgeStdin(b bridge) io.WriteCloser {
 	case *claudeStreamBridge:
 		return b.input
 	case *codexBridge:
+		return b.input
+	case *agyBridge:
 		return b.input
 	}
 	return nil
@@ -259,6 +295,20 @@ func (w *worker) next(spec Spec, deadline time.Time, born time.Time) (*Run, erro
 		r.bridge, err = newClaudeStreamBridge(ctx, cmd, spec.Prompt, spec.Images, spec.Session.ID)
 	case "codex":
 		r.bridge, err = newCodexBridge(ctx, cmd, spec.Prompt, spec.Images, spec.Session, spec.sessionRules(), nativeContext)
+	case "agy":
+		// The process already serves this conversation: only session/prompt.
+		input, e := turnInput(cmd)
+		if err = e; err == nil {
+			b := attachAgyBridge(ctx, input, spec.Launch.Dir, spec.Prompt, spec.Images, spec.Session.ID, true, true)
+			if prev, ok := old.bridge.(*agyBridge); ok {
+				prev.mu.Lock()
+				b.imageOK = prev.imageOK
+				prev.mu.Unlock()
+			}
+			b.progress = spec.Progress
+			b.begin()
+			r.bridge = b
+		}
 	}
 	if err != nil {
 		cancel()
@@ -296,6 +346,8 @@ func (r *Run) interrupt() {
 		thread, turn := b.thread, b.turn
 		b.stateMu.Unlock()
 		b.send(map[string]any{"id": "heimdall-interrupt", "method": "turn/interrupt", "params": map[string]any{"threadId": thread, "turnId": turn}})
+	case *agyBridge:
+		b.sendCancel()
 	}
 }
 
@@ -420,7 +472,7 @@ func (p *Pool) Start(ctx context.Context, s Spec) (*Run, error) {
 		return nil, err
 	}
 	// Employee Pi gets a new access-only handoff and confined cwd every turn.
-	s.warm = warmable(s)
+	s.warm = warmable(s) && p.cfg.harnessCap(s.Harness) != 0
 	r, err := Start(ctx, s)
 	if err == nil {
 		p.watch(r, key, fp, time.Now(), epoch, s.Timeout)
@@ -489,6 +541,26 @@ func (p *Pool) watch(r *Run, key warmKey, fp [32]byte, born time.Time, epoch uin
 		}
 		p.entries[key] = e
 		r.retained.Store(true)
+		if limit := p.cfg.harnessCap(key.Harness); limit >= 0 {
+			for {
+				var oldest *warmEntry
+				n := 0
+				for _, v := range p.entries {
+					if v.key.Harness == key.Harness {
+						n++
+						if oldest == nil || v.idle.Before(oldest.idle) {
+							oldest = v
+						}
+					}
+				}
+				if n <= limit {
+					break
+				}
+				delete(p.entries, oldest.key)
+				close(oldest.retired)
+				p.retire(oldest, "warm per-harness LRU eviction")
+			}
+		}
 		for len(p.entries) > p.cfg.MaxWarm {
 			var oldest *warmEntry
 			for _, v := range p.entries {
@@ -637,6 +709,8 @@ func nativeSettings(s Spec) string {
 		paths = []string{filepath.Join(s.Launch.Home, ".codex", "config.toml"), filepath.Join(s.Launch.Dir, ".codex", "config.toml")}
 	case "pi", "omp":
 		paths = []string{filepath.Join(s.Launch.Home, "."+s.Harness, "agent", "settings.json"), filepath.Join(s.Launch.Dir, "."+s.Harness, "settings.json")}
+	case "agy":
+		paths = []string{filepath.Join(s.Launch.Home, ".gemini", "settings.json"), filepath.Join(s.Launch.Home, ".gemini", "GEMINI.md")}
 	}
 	h := sha256.New()
 	for _, path := range paths {
@@ -789,11 +863,11 @@ func (p *Pool) claimCleanRotation(e *warmEntry, s Spec, epoch uint64) bool {
 	return true
 }
 
-// warmable: AGY has no multi-turn protocol; an employee process that holds
-// access-only leases (Pi always, every engine once Heimdall switches to the
-// employee uid) ends with its turn.
+// warmable: an employee process that holds access-only leases (Pi always,
+// every engine once Heimdall switches to the employee uid) ends with its
+// turn. AGY is warm over ACP like the others.
 func warmable(s Spec) bool {
-	return s.Harness != "agy" && !employeeLeased(s)
+	return !employeeLeased(s)
 }
 
 func employeeLeased(s Spec) bool {

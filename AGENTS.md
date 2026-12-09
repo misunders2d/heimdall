@@ -261,14 +261,16 @@ the `heimdall-live` unit.
   told and nothing is replayed.
   The reply keeps what the harness answered to every input it took (the
   prompt, then each accepted steer), never only the last answer. A turn
-  ends, and its reply goes out, at the native result event. Pi/OMP, Claude
-  and Codex retain a process per conversation + verified caller + harness;
-  AGY remains per-turn because its adapter has no multi-turn protocol.
+  ends, and its reply goes out, at the native result event. Pi/OMP, Claude,
+  Codex and AGY (`agy acp`) retain a process per conversation + verified
+  caller + harness.
   Launch fingerprints cover caller/role/private/Slack scope, OS credentials,
   environment, executable/directory/home and native settings. Changed launch,
   reset or harness selection discards the worker. Config reload is restart.
   `harness.idle_timeout_seconds` defaults to 900, `max_lifetime_seconds`
-  to 14400, `max_warm` to 8 (idle LRU), `run_timeout_seconds` to 1200.
+  to 14400, `max_warm` to 8 (idle LRU), `run_timeout_seconds` to 1200;
+  `max_warm_per_harness` caps one harness's idle workers inside that
+  (default `{"agy": 2}`, merged with config; 0 keeps none).
   Idle workers hold no `max_parallel` slot; native results release slots.
   Stop sends native interrupt (Pi/OMP abort, Claude control request, Codex
   turn/interrupt), then discards the unclean process/session with bounded
@@ -446,7 +448,7 @@ the `heimdall-live` unit.
 
 `internal/harness` ports AgentNet's proven adapters (`internal/client`:
 `pirpc.go`, `claudestream.go`, the Codex app-server bridge in
-`codexroom.go`, `agystream.go`, `harnesslaunch.go`, `proc_unix.go`). Port
+`codexroom.go`, `agyacp.go`, `harnesslaunch.go`, `proc_unix.go`). Port
 behaviour; do not reinvent. When a harness protocol changes, compare with
 AgentNet's current adapter first and record the source revision in the file
 header. Left out on purpose: AgentNet's room tool, approval relay UI,
@@ -462,9 +464,20 @@ thinking stream and live-session reply registration.
 - Sessions: Pi and OMP use a per-session `--session-dir` with `--continue`
   (verified: an empty directory starts fresh, the same directory resumes);
   Claude `--session-id` / `--resume`; Codex app-server `thread/start` /
-  `thread/resume`; AGY `--conversation`.
+  `thread/resume`; AGY ACP `session/new` / `session/resume` (`session/load`
+  fallback, its replay not read). AGY's session rules go once in
+  `_meta.antigravity.systemPrompt.append` at `session/new` (kept across a
+  resume, checked on 1.5.27), never the owner's policy (its `GEMINI.md`
+  includes it). Owner AGY launches add `--dangerously-skip-permissions`
+  (`agy acp` ignores `--mode`); employee AGY stays refused. An ACP
+  permission request is answered `reject_once` (else `cancelled`), any other
+  client request `-32601`; both end the turn *needs human*.
 - Steering: Pi/OMP RPC `steer`, Claude stream-json user input confirmed by
-  its replay, Codex `turn/steer`. AGY has none (follow-up only). OMP answers
+  its replay, Codex `turn/steer`, AGY a second `session/prompt`: agy ends
+  the earlier prompt with a bare `end_turn` (the handover, accepted) and
+  the turn with the steered answer; a prompt agy answered with usage before
+  reading the steer leaves it unknown, `session/cancel` is sent and the
+  session is not resumed. OMP answers
   the prompt and each steer with separate final texts; all are kept. A
   Claude steer written while Claude produced its result runs as Claude's
   next turn in the stream: no more input is sent and that turn is waited

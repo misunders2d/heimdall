@@ -2041,10 +2041,10 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 				t.mu.Unlock()
 			}
 		}
-		// Session rules are launch instructions on every engine that takes
-		// them (identical every turn: warm fingerprint and provider cache);
-		// AGY has no such channel and reads them ahead of its prompt.
-		nativePrompt, instructions, turnContext, inline := prompt, t.instructions, "", ""
+		// Session rules are launch instructions on every engine (identical
+		// every turn: warm fingerprint and provider cache); AGY takes them
+		// as ACP systemPrompt.append at session/new.
+		nativePrompt, instructions, turnContext := prompt, t.instructions, ""
 		takesContext := harness.TakesContext(h)
 		switch h {
 		case "codex", "claude", "pi":
@@ -2052,9 +2052,6 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			if batch[0].row.MCPControl {
 				nativePrompt = prompt
 			}
-		case "omp":
-		default:
-			inline, instructions = instructions, ""
 		}
 		note := ""
 		if t.fallbackNote != "" {
@@ -2088,10 +2085,6 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 				nativePrompt = n + "\n\n" + nativePrompt
 			}
 		}
-		if inline != "" {
-			// The static rules first, then this turn's notes and prompt.
-			nativePrompt = inline + "\n\n" + nativePrompt
-		}
 		var notify func(string)
 		if t.job == nil && t.review == nil {
 			notify = func(text string) {
@@ -2103,7 +2096,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		progress, notify = guarded(c.r, "harness progress", progress), guarded(c.r, "harness notice", notify)
 		spec := harness.Spec{SchedulerControl: t.job == nil && !batch[0].row.MCPControl && batch[0].row.Origin == core.OriginLive || t.job != nil && t.role == core.RoleOwner, StartContext: t.startCtx, LiveWorkerOnly: liveWorker, MCPNotify: notify, OwnerSlack: c.r.opt.OwnerSlack, Harness: h, Prompt: nativePrompt, Instructions: instructions, Policy: policy, Context: turnContext, Images: images, Session: sess, Launch: launch, Caller: caller, Log: logf, Progress: progress}
 		spec.RecordClaudeTools = h == "claude" && (ownerLive(batch[0]) || t.durable)
-		if (liveOwnerChat(t, batch[0].row) || t.durable) && (h == "codex" || h == "omp" || h == "claude" || h == "pi") {
+		if (liveOwnerChat(t, batch[0].row) || t.durable) && (h == "codex" || h == "omp" || h == "claude" || h == "pi" || h == "agy") {
 			// The native ID is recorded, fenced by this attempt, before the
 			// engine gets any input: a cutoff can always find its record.
 			spec.SessionOpened = func(id string) error {
