@@ -8,8 +8,8 @@ import (
 )
 
 // instructions are a launch's session rules: Pi, OMP and Claude get them as
-// --append-system-prompt, Codex as developerInstructions, AGY (no such
-// channel) ahead of its prompt. They depend only on what is fixed for a
+// --append-system-prompt, Codex as developerInstructions, AGY as ACP
+// _meta.antigravity.systemPrompt.append at session/new. They depend only on what is fixed for a
 // conversation, its caller, role and privacy: the interface, the
 // conversation's class (live chat, scheduled job, review)
 // and static configuration. Never on the message, a resumed session, a

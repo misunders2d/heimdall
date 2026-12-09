@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Real-engine release check (not CI). Sends one trivial prompt through each
-# installed adapter (codex, claude, pi, omp, agy) with `heimdall local` and an
+# installed adapter (codex, claude, pi, omp, agy over `agy acp`) with `heimdall local` and an
 # explicit `!<engine>` (so fallback cannot hide a failure), then runs the
 # prompt-cache gate (cache-check.py: two warm turns; turn 2 must read the
 # cache, the stored prompt must be the person's text, turn 2 must still see

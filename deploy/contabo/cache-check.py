@@ -16,8 +16,8 @@ session record:
     conversation reuse, so turn 2 must read all of turn 1's prompt but
     max(512, 2%) tokens; at least 85% of it is INCONCLUSIVE, never a
     pass; less fails. Usage is per request; where only a turn's total is
-    known (AGY) and the turn made more than one request, the result is
-    INCONCLUSIVE, never a pass;
+    known (AGY: its ACP prompt result) and the turn made more than one
+    request (it called a tool), the result is INCONCLUSIVE, never a pass;
   - the stored user prompts are exactly the person's two texts, in order,
     nothing added (pi, claude, codex; omp and agy carry Heimdall's frame
     in the prompt by design, and AGY keeps no readable record);
@@ -61,7 +61,8 @@ Native records are read where the engine keeps them (Pi and OMP through
 Heimdall under ~/.local/state/heimdall, bare in SCRATCH; Claude under
 CLAUDE_CONFIG_DIR or ~/.claude; Codex under CODEX_HOME or ~/.codex; more
 roots, colon-separated, in CACHE_CHECK_ROOTS). AGY has no readable record:
-its stream-json events are copied by a shim in SCRATCH. The records the run
+its ACP (`agy acp`) output is copied by a shim in SCRATCH; bare, the check
+drives `agy acp` itself (one process, two prompts, as a warm worker). The records the run
 created are listed in SCRATCH/created.txt for the caller to remove with
 SCRATCH. Standard library only.
 """
@@ -203,30 +204,32 @@ def parse_codex(events):
 
 
 def parse_agy(events):
-    """AGY stream-json events, as the shim copied them. Usage is cumulative
-    for the conversation: a turn's usage is the difference from the
-    previous result, and is one request's only when the turn made one
-    model request (agent_response steps)."""
-    turns, prev, responses = [], None, set()
+    """AGY ACP (`agy acp`) JSON-RPC lines, as the shim copied them. A
+    session/prompt result with usage ends a turn; its usage is that turn's
+    total (agy 1.5.27: inputTokens uncached, cachedReadTokens,
+    cachedWriteTokens), one request's only when the turn called no tool. A
+    bare end_turn without usage is a steer handover, not a turn. The answer
+    is the last text after the turn's last tool call."""
+    turns, tools, text = [], 0, ""
     for e in events:
-        if e.get("event") == "step_update":
-            s = e.get("step_update") or {}
-            if s.get("step_type") == "agent_response":
-                responses.add(s.get("step_index"))
-        elif e.get("event") == "result":
-            r = e.get("result") or {}
-            u = r.get("usage") or {}
-            cur = (u.get("input_tokens"), u.get("cache_read_tokens"))
-            t = turn()
-            if all(isinstance(x, int) for x in cur) and (prev is None or all(isinstance(x, int) for x in prev)):
-                base = prev or (0, 0)
-                t["requests"].append((cur[0] - base[0], cur[1] - base[1], None))
-            else:
-                t["requests"].append(None)
-            t["aggregate"] = len(responses) != 1
-            t["answer"] = r.get("response") or ""
-            turns.append(t)
-            prev, responses = cur, set()
+        if e.get("method") == "session/update":
+            u = (e.get("params") or {}).get("update") or {}
+            kind = u.get("sessionUpdate")
+            if kind == "tool_call":
+                tools, text = tools + 1, ""
+            elif kind == "agent_message_chunk" and (u.get("content") or {}).get("type") == "text":
+                text += u["content"].get("text") or ""
+            continue
+        r = e.get("result")
+        if "method" in e or not isinstance(r, dict) or not r.get("stopReason") or "usage" not in r:
+            continue
+        u = r.get("usage") or {}
+        t = turn()
+        t["requests"].append(usage(u.get("inputTokens"), u.get("cachedReadTokens"), u.get("cachedWriteTokens")))
+        t["aggregate"] = tools > 0
+        t["answer"] = text
+        turns.append(t)
+        tools, text = 0, ""
     return turns, None
 
 
@@ -818,16 +821,7 @@ def drive_bare(engine, work, limit):
                     if e.get("type") == "thread.started":
                         sid = e.get("thread_id")
             elif engine == "agy":
-                cmd = ["agy", "--mode", "auto", "--input-format", "stream-json", "--output-format", "stream-json"] + (["--conversation", sid] if i else [])
-                r = run(cmd, work, limit, stdin=json.dumps({"event": "user", "message": {"content": text}}) + "\n")
-                with open(work + "/agy-events.jsonl", "a") as f:
-                    f.write(r.stdout)
-                for line in r.stdout.splitlines():
-                    try:
-                        e = json.loads(line)
-                    except ValueError:
-                        continue
-                    sid = e.get("conversation_id") or sid
+                return drive_bare_agy(work, limit)
             else:
                 raise SystemExit(2)
         except subprocess.TimeoutExpired:
@@ -835,6 +829,78 @@ def drive_bare(engine, work, limit):
         if r.returncode != 0:
             break
         replied += 1
+    return replied, sid, None
+
+
+def drive_bare_agy(work, limit):
+    """Two prompts on one `agy acp` process (a warm worker's path), owner
+    flags as Heimdall launches them. A permission request is rejected once
+    and any other request refused, as Heimdall does; that turn then fails."""
+    import queue
+    cwd = work + "/cwd"
+    with open(work + "/err", "a") as err:
+        p = subprocess.Popen(["agy", "acp", "--dangerously-skip-permissions"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=err, text=True, env=clean_env(), cwd=cwd)
+    q, log = queue.Queue(), open(work + "/agy-events.jsonl", "a")
+
+    def read():
+        for line in p.stdout:
+            log.write(line)
+            log.flush()
+            try:
+                q.put(json.loads(line))
+            except ValueError:
+                pass
+        q.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    ids = iter(range(1, 100))
+
+    def call(method, params):
+        rid = next(ids)
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n")
+        p.stdin.flush()
+        end, asked = time.time() + limit, False
+        while time.time() < end:
+            try:
+                m = q.get(timeout=max(0.1, end - time.time()))
+            except queue.Empty:
+                break
+            if m is None:
+                return None
+            if "method" in m and "id" in m:
+                asked = True
+                reply = {"jsonrpc": "2.0", "id": m["id"]}
+                opts = (m.get("params") or {}).get("options") or []
+                pick = next((o.get("optionId") for o in opts if o.get("kind") == "reject_once"), None)
+                if m["method"] == "session/request_permission":
+                    reply["result"] = {"outcome": {"outcome": "selected", "optionId": pick} if pick else {"outcome": "cancelled"}}
+                else:
+                    reply["error"] = {"code": -32601, "message": "not answered"}
+                p.stdin.write(json.dumps(reply) + "\n")
+                p.stdin.flush()
+            elif m.get("id") == rid and "method" not in m:
+                return None if asked or "error" in m else m.get("result")
+        return None
+
+    sid, replied = None, 0
+    try:
+        init = {"protocolVersion": 1, "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+                "clientInfo": {"name": "cache-check", "version": "1"}}
+        if call("initialize", init) is not None:
+            r = call("session/new", {"cwd": cwd, "mcpServers": []})
+            sid = (r or {}).get("sessionId")
+            for text in TURNS if sid else []:
+                if call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]}) is None:
+                    break
+                replied += 1
+    finally:
+        try:
+            p.stdin.close()
+            p.wait(timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            p.kill()
+        log.close()
     return replied, sid, None
 
 

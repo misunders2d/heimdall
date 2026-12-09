@@ -1,6 +1,6 @@
 // Package fakeharness provides test doubles for the native harness CLIs. Each
 // fake speaks its harness's real protocol (Pi/OMP RPC, Claude stream-json,
-// Codex app-server JSON-RPC, AGY stream-json) and keeps session state on
+// Codex app-server JSON-RPC, AGY ACP) and keeps session state on
 // disk, so the adapters and the router run unchanged against them.
 //
 // Behaviour is driven by words in the prompt, scoped to one harness where
@@ -125,7 +125,7 @@ func Main() {
 	if _, err := os.Stat(filepath.Join(f.state, "lingering")); err == nil {
 		_ = os.WriteFile(filepath.Join(f.state, "overlap"), nil, 0o600)
 	}
-	if os.Getenv("FAKE_WARM") == "1" {
+	if os.Getenv("FAKE_WARM") == "1" && name != "agy" {
 		f.warm()
 		os.Exit(0)
 	}
@@ -992,33 +992,259 @@ func (f *fake) codex() {
 	}
 }
 
+// agy speaks Antigravity's ACP server (`agy acp`) as checked on 1.5.27:
+// initialize, session/new (its _meta.antigravity.systemPrompt.append kept
+// with the conversation; a resume's own append replaces it), session/resume or session/load (FAKE_AGY_LOAD=1:
+// load only, replaying an update first), then session/prompt, many per
+// process. A prompt that arrives while WAIT_STEER runs is a steer: the
+// earlier prompt is answered with a bare end_turn (the handover), unless
+// FINALFIRST answers it first with usage; session/cancel ends the running
+// prompt as cancelled (recorded in STATE/agy-cancel). ASK_HUMAN asks
+// session/request_permission and records the reply in STATE/agy-permission;
+// ASK_INPUT sends another client request. REFUSESTEER refuses the next
+// prompt (a steer) with an error, then answers. TOOL reports one tool call after
+// commentary text; TOOLONLY ends after the tool with no text after it;
+// TOOLEXIT exits after the tool completed, before any reply. BARESTOP=WHY
+// (with WAIT_STEER) ends the earlier prompt with a bare WHY stop reason
+// when a steer arrives. STALEREJECT sends session-level updates, then
+// refuses the prompt with an error. A prompt is taken with a thought
+// chunk (usage_update alone is session-level). FAKE_AGY_AUTH=1 refuses
+// session/new as unauthenticated; FAKE_AGY_RESUME_RESULT=RAW answers
+// session/resume and session/load with that raw JSON result. A file
+// STATE/agy-hang-init makes the next process hang in initialize (removed).
+// FAKE_AGY_NEW_RESULT=RAW answers session/new with that raw JSON result.
 func (f *fake) agy() {
-	m, ok := f.read()
-	if !ok || m["event"] != "user" {
-		os.Exit(5)
+	if file, err := os.OpenFile(filepath.Join(f.state, "pids"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); err == nil {
+		fmt.Fprintln(file, os.Getpid())
+		file.Close()
 	}
-	msg, _ := m["message"].(map[string]any)
-	f.prompt, _ = msg["content"].(string)
-	f.record("prompt", f.prompt, 0)
+	conv, path := "", ""
+	update := func(u map[string]any) {
+		f.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": conv, "update": u}})
+	}
+	chunk := func(text string) {
+		update(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": text}})
+	}
+	result := func(id any, v any) { f.emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": v}) }
+	usage := map[string]any{"inputTokens": 100, "outputTokens": 10, "cachedReadTokens": 50, "cachedWriteTokens": 0, "totalTokens": 160}
+	open := func(m map[string]any) map[string]any { p, _ := m["params"].(map[string]any); return p }
+	for {
+		m, ok := f.read()
+		if !ok {
+			return
+		}
+		id, method, params := m["id"], m["method"], open(m)
+		switch method {
+		case "initialize":
+			if os.Remove(filepath.Join(f.state, "agy-hang-init")) == nil {
+				// Once: this process never answers its protocol start.
+				time.Sleep(30 * time.Second)
+				return
+			}
+			caps := map[string]any{"loadSession": true, "promptCapabilities": map[string]any{"image": true},
+				"sessionCapabilities": map[string]any{"resume": map[string]any{}},
+				"_meta":               map[string]any{"antigravity": map[string]any{"systemPrompt": map[string]any{"append": true}}}}
+			if os.Getenv("FAKE_AGY_LOAD") == "1" {
+				caps["sessionCapabilities"] = map[string]any{}
+			}
+			result(id, map[string]any{"protocolVersion": 1, "agentCapabilities": caps})
+		case "session/new":
+			if os.Getenv("FAKE_AGY_AUTH") == "1" {
+				f.emit(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32000, "message": "Authentication required"}})
+				continue
+			}
+			conv = uuid()
+			path = filepath.Join(f.state, "agy-"+conv)
+			meta, _ := params["_meta"].(map[string]any)
+			ag, _ := meta["antigravity"].(map[string]any)
+			sp, _ := ag["systemPrompt"].(map[string]any)
+			f.instructions, _ = sp["append"].(string)
+			_ = os.WriteFile(path+".rules", []byte(f.instructions), 0o600)
+			_ = os.WriteFile(path, []byte("0"), 0o600)
+			f.turn, f.resumed = 0, false
+			if raw := os.Getenv("FAKE_AGY_NEW_RESULT"); raw != "" {
+				result(id, json.RawMessage(raw))
+				continue
+			}
+			result(id, map[string]any{"sessionId": conv})
+		case "session/resume", "session/load":
+			conv, _ = params["sessionId"].(string)
+			path = filepath.Join(f.state, "agy-"+conv)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				f.emit(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32002, "message": "conversation not found"}})
+				continue
+			}
+			rules, _ := os.ReadFile(path + ".rules")
+			f.instructions = string(rules)
+			if meta, ok := params["_meta"].(map[string]any); ok {
+				// A resume's append replaces the conversation's rules.
+				ag, _ := meta["antigravity"].(map[string]any)
+				sp, _ := ag["systemPrompt"].(map[string]any)
+				f.instructions, _ = sp["append"].(string)
+				_ = os.WriteFile(path+".rules", []byte(f.instructions), 0o600)
+			}
+			f.turn, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+			f.resumed = true
+			if method == "session/load" {
+				chunk("REPLAYED old answer")
+			}
+			if raw := os.Getenv("FAKE_AGY_RESUME_RESULT"); raw != "" {
+				result(id, json.RawMessage(raw))
+				continue
+			}
+			result(id, map[string]any{"sessionId": conv})
+		case "session/prompt":
+			if !f.agyTurn(id, params, conv, path, update, chunk, result, usage) {
+				return
+			}
+		}
+	}
+}
+
+// agyTurn runs one session/prompt; false ends the fake.
+func (f *fake) agyTurn(id any, params map[string]any, conv, path string, update func(map[string]any), chunk func(string), result func(any, any), usage map[string]any) bool {
+	f.steers = nil
+	f.prompt, _ = acpContent(params["prompt"])
+	_, images := acpContent(params["prompt"])
+	f.record("prompt", f.prompt, images)
+	if f.has("STALEREJECT") {
+		update(map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 1000})
+		update(map[string]any{"sessionUpdate": "session_info_update", "title": "old"})
+		f.emit(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32603, "message": "prompt rejected"}})
+		return true
+	}
 	f.failPre()
-	conv := arg("--conversation")
-	if conv == "" {
-		conv = uuid()
-		_ = f.session(filepath.Join(f.state, "agy-"+conv), false)
-	} else if f.session(filepath.Join(f.state, "agy-"+conv), true) != nil {
-		os.Exit(6)
-	}
-	f.emit(map[string]any{"event": "init", "conversation_id": conv})
+	f.turn++
+	_ = os.WriteFile(path, []byte(strconv.Itoa(f.turn)), 0o600)
+	update(map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 1000})
+	update(map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "thinking"}})
 	f.failPost()
 	if f.has("SLOW") {
 		time.Sleep(2 * time.Second)
 	}
-	if f.has("ASK_HUMAN") {
-		// Headless AGY auto-denies the approval on stderr and still reports
-		// SUCCESS: a soft denial that must not become an answer.
-		fmt.Fprintln(os.Stderr, "Headless mode cannot prompt for tool approval: run_command was auto-denied.")
+	if f.has("ASK_HUMAN") || f.has("ASK_INPUT") {
+		req := map[string]any{"jsonrpc": "2.0", "id": "ask-1", "method": "session/request_permission", "params": map[string]any{"sessionId": conv,
+			"options": []any{map[string]any{"optionId": "allow", "kind": "allow_once"}, map[string]any{"optionId": "deny", "kind": "reject_once"}}}}
+		if f.has("ASK_INPUT") {
+			req["method"] = "session/elicit"
+		}
+		f.emit(req)
+		reply, ok := f.read()
+		if ok {
+			raw, _ := json.Marshal(reply)
+			_ = os.WriteFile(filepath.Join(f.state, "agy-permission"), raw, 0o600)
+		}
+		chunk("done after the reply")
+		result(id, map[string]any{"stopReason": "end_turn", "usage": usage})
+		return ok
 	}
-	f.emit(map[string]any{"event": "result", "result": map[string]any{"conversation_id": conv, "status": "SUCCESS", "response": f.answer()}})
+	if f.has("TOOL") {
+		chunk("Let me check. ")
+		update(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "c1", "name": "run_command", "kind": "execute", "status": "in_progress", "title": "echo private-args"})
+		update(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "c1", "name": "run_command", "kind": "execute", "status": "completed", "title": "echo private-args"})
+		if f.has("TOOLEXIT") {
+			fmt.Fprintln(os.Stderr, "fake: exited after a tool")
+			os.Exit(4)
+		}
+		if f.has("TOOLONLY") {
+			result(id, map[string]any{"stopReason": "end_turn", "usage": usage})
+			return true
+		}
+	}
+	current := id
+	if f.has("REFUSESTEER") {
+		// Busy: the next prompt is refused, as agy refuses one it cannot
+		// take now; this prompt then answers.
+		if m, ok := f.read(); ok && m["method"] == "session/prompt" {
+			f.emit(map[string]any{"jsonrpc": "2.0", "id": m["id"], "error": map[string]any{"code": -32000, "message": "busy"}})
+		}
+	}
+	if f.has("SLEEP") {
+		time.Sleep(30 * time.Second)
+	}
+	if f.has("WAIT_STEER") && !f.has("FINISH") {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			m, ok := f.read()
+			if !ok {
+				return false
+			}
+			switch m["method"] {
+			case "session/cancel":
+				_ = os.WriteFile(filepath.Join(f.state, "agy-cancel"), nil, 0o600)
+				result(current, map[string]any{"stopReason": "cancelled"})
+				return true
+			case "session/prompt":
+				text, n := acpContent(m["params"].(map[string]any)["prompt"])
+				f.record("steer", text, n)
+				if f.has("FINALFIRST") {
+					// Answered before reading the steer: its own result with
+					// usage; the steer waits as the next prompt until cancelled.
+					chunk("early answer: " + lastLine(f.prompt))
+					result(current, map[string]any{"stopReason": "end_turn", "usage": usage})
+					for {
+						c, ok := f.read()
+						if !ok {
+							return false
+						}
+						if c["method"] == "session/cancel" {
+							_ = os.WriteFile(filepath.Join(f.state, "agy-cancel"), nil, 0o600)
+							result(m["id"], map[string]any{"stopReason": "cancelled"})
+							return true
+						}
+					}
+				}
+				if _, why, ok := strings.Cut(f.prompt, "BARESTOP="); ok {
+					// A bare stop that is no handover: the steer is not taken.
+					result(current, map[string]any{"stopReason": strings.Fields(why + " ")[0]})
+					for {
+						if _, ok := f.read(); !ok {
+							return false
+						}
+					}
+				}
+				// The handover: the earlier prompt ends bare.
+				result(current, map[string]any{"stopReason": "end_turn"})
+				current = m["id"]
+				f.steers = append(f.steers, text)
+			}
+			if len(f.steers) > 0 && strings.Contains(f.steers[len(f.steers)-1], "FINISH") {
+				if f.has("STEERFAIL=" + f.name) {
+					fmt.Fprintln(os.Stderr, "fake: crashed after a steer")
+					os.Exit(4)
+				}
+				break
+			}
+		}
+	}
+	chunk(f.answer())
+	result(current, map[string]any{"stopReason": "end_turn", "usage": usage})
+	return !f.has("LINGER=")
+}
+
+// acpContent is an ACP prompt's text and image count: text blocks, then
+// {type:"image", mimeType, data:<base64>}; a malformed one ends the fake.
+func acpContent(raw any) (string, int) {
+	blocks, _ := raw.([]any)
+	text, images := "", 0
+	for _, b := range blocks {
+		block, _ := b.(map[string]any)
+		switch block["type"] {
+		case "text":
+			t, _ := block["text"].(string)
+			text += t
+		case "image":
+			if !isImageType(block["mimeType"]) || !isBase64(block["data"]) {
+				fmt.Fprintln(os.Stderr, "fake: malformed image")
+				os.Exit(8)
+			}
+			images++
+		default:
+			os.Exit(8)
+		}
+	}
+	return text, images
 }
 
 // piImages counts a Pi/OMP RPC prompt or steer's images, each

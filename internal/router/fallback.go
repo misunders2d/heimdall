@@ -17,8 +17,8 @@ import (
 var connectionLost = regexp.MustCompile(`(?i)socket|econnreset|econnrefused|connection (?:was )?(?:closed|reset|refused|lost|dropped)|network error|fetch failed|stream (?:error|closed|disconnected)`)
 
 // telemetry: engines whose adapters report native tool starts, so "no tool
-// started" is evidence (AGY reports none).
-var telemetry = map[string]bool{"pi": true, "omp": true, "claude": true, "codex": true}
+// started" is evidence (AGY: ACP tool_call updates).
+var telemetry = map[string]bool{"pi": true, "omp": true, "claude": true, "codex": true, "agy": true}
 
 // fallback picks the engine that finishes an employee's live turn its
 // engine could not: Claude's native safety check refused a step, or the

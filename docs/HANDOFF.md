@@ -8,11 +8,11 @@
 > read the cache on turn 2; Claude did on one run and on another read 32133
 > of 58959 after its MCP servers connected late (turn 2 added a 136 KB
 > `deferred_tools_delta`); whether Heimdall could avoid that (not tested)
-> is open. AGY answers again (no `-p`) but misses: its usage is cumulative
-> per conversation, and turn 2's own usage (2557 input, 22185 read) reads
-> only about the vendor prefix that turn 1 also read; turn 1's text is
-> not reused. Cause not found; AGY gets Instructions ahead of its prompt
-> each turn (no system prompt flag), which is the first thing to test.
+> is open. AGY (stream-json then) answered again (no `-p`) but missed: turn
+> 2's own usage (2557 input, 22185 read) read only about the vendor prefix;
+> Instructions then went ahead of each prompt. Since 2026-12-09 AGY runs
+> ACP, warm, with the rules in systemPrompt.append; its cache gate has not
+> been re-run on Contabo yet.
 > Pi misses on
 > turn 2 of a new session, also without Heimdall's extension: the Pi pack's
 > `omp-upstream-notice` custom message is stored ahead of the system prompt
@@ -46,7 +46,7 @@ callers are denied; missing/malformed snapshots fail closed. Owners config is
 ignored unless non-hub `standalone_access` is explicitly selected.
 Employee Memento is disabled in both modes. Native launch controls preserve
 skill readers, restrict file roots and remove owner MCPs; AGY employees are
-refused. AGY owner headless launch uses `--mode auto` with stream-json input (no `-p` since 2026-12-06: agy 1.5.25 reads `-p`'s next word as the prompt). Default harness
+refused. AGY owner launch is `agy acp --dangerously-skip-permissions` (ACP, ported from AgentNet `agyacp.go@28fe4fc8`; `agy acp` ignores `--mode`, Contabo 1.5.27; the bypass flag is Heimdall's choice, AgentNet keeps agy's native policy). Default harness
 order is Codex → Claude → Pi; staged live configuration needs a later approved
 migration.
 
@@ -178,7 +178,17 @@ per-turn adapters/state are replaced on the same pipe, with Codex thread
 initialization performed once. Router releases `max_parallel` on native result,
 retains every process for shutdown, and lists idle workers in status.
 Defaults/config and hook timing: see hub-parity's warm native workers section.
-AGY retains the single-turn adapter because no multi-turn protocol is exposed.
+AGY is warm and steerable over ACP (`agy acp`, 2026-12-09): one process per
+conversation + caller, attached turns send only `session/prompt`, steers are
+a second `session/prompt` (bare `end_turn` handover), stop sends
+`session/cancel`; `max_warm_per_harness` defaults to `{"agy": 2}`. Session
+rules go in `_meta.antigravity.systemPrompt.append` at every cold start
+(never the policy). Local probe on agy 1.5.27 (laptop, 2026-12-09): the
+append is honoured, kept across a cold `session/resume`, and a resume's own
+append replaces it (no duplicate); `agy acp` exits ~0.1 s after stdin EOF; prompt results carry per-turn usage
+(`inputTokens` uncached, `cachedReadTokens`); images work; with or without
+the bypass flag that laptop's agy asked no permission for `echo`, so the
+flag's effect is shown only by the Contabo P1 probe.
 
 Stop now emits one command acknowledgement across interfaces, suppressing the
 cancelled turn's extra final reply while preserving storage/status completion.
@@ -984,8 +994,9 @@ are in `docs/hub-parity.md`.
   - A test that edits the SQLite file through a second connection must wait
     until the router answers once and use `busy_timeout`.
   - Fake-harness prompt words: `FAILPRE=`, `FAILPOST=`, `HANGPRE=`,
-    `WAIT_STEER`, `NOACK`, `SLEEP`, `ASK_HUMAN` (AGY: stderr auto-deny +
-    SUCCESS), `REACT=<emoji>` and `REACTONLY` (reaction directives),
+    `WAIT_STEER`, `NOACK`, `SLEEP`, `ASK_HUMAN` (AGY: ACP
+    `session/request_permission`; `ASK_INPUT` another request; `REFUSESTEER`,
+    `FINALFIRST`, `TOOL`, `FAKE_AGY_LOAD=1`, `FAKE_AGY_AUTH=1`), `REACT=<emoji>` and `REACTONLY` (reaction directives),
     `WRITE=<name>:<content>` (a file in the outbox the prompt names), `SLOW`
     (AGY sleeps 2 s), `STEERREPLY` (pi/omp: a final text for each input
     before the next steer is taken), `SLOWACK` (pi/omp: each steer taken

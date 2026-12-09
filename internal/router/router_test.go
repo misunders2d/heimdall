@@ -1390,10 +1390,10 @@ func TestAttachmentsReachTheTurnDirectory(t *testing.T) {
 }
 
 // A picture reaches every image-taking harness natively, in that harness's
-// own format (the fakes reject a malformed one), as well as by path. AGY
-// takes no images: it gets the path only.
+// own format (the fakes reject a malformed one), as well as by path (AGY:
+// ACP image blocks).
 func TestImagesReachHarnessesNatively(t *testing.T) {
-	for h, images := range map[string]int{"omp": 1, "pi": 1, "claude": 1, "codex": 1, "agy": 0} {
+	for h, images := range map[string]int{"omp": 1, "pi": 1, "claude": 1, "codex": 1, "agy": 1} {
 		t.Run(h, func(t *testing.T) {
 			e := setup(t, core.ModeCorporate, []string{h}, h)
 			photo := filepath.Join(e.uploads, "u1")
@@ -1697,12 +1697,12 @@ func TestOutboxFilesAreSentAfterTheAnswer(t *testing.T) {
 	}
 }
 
-// A message whose steer is not handed over (AGY takes none) runs as a
-// follow-up with its files: Heimdall's copy stays until the message is
+// A message whose steer is not handed over (AGY refused it while busy) runs
+// as a follow-up with its files: Heimdall's copy stays until the message is
 // final, then goes.
 func TestFilesSurviveASteerNotHandedOver(t *testing.T) {
 	e := setup(t, core.ModeCorporate, []string{"agy"}, "agy")
-	e.send(owner, "c1", "work SLOW")
+	e.send(owner, "c1", "work REFUSESTEER")
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		e.send(owner, "c1", "!status")
 		if strings.Contains(e.reply().Text, "Running: agy turn") {

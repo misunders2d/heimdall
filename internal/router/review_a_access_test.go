@@ -108,22 +108,22 @@ func TestMessageWaitsForUnreadableAccessFiles(t *testing.T) {
 	})
 	t.Run("turn start", func(t *testing.T) {
 		// One turn slot, held by a turn in another chat that ends by itself
-		// (AGY answers when its process exits, a second later). The message
+		// (the AGY fake answers SLOW, two seconds after it is ready). The message
 		// here is routed while the files read, then its turn starts while
 		// they do not.
 		e, write := accessEnv(t, "agy", 1)
 		other := core.ConvKey{Interface: "telegram", Chat: "-100"}
-		e.sendIn(accessBoss, other, "busy LINGER=1")
+		e.sendIn(accessBoss, other, "busy SLOW")
 		time.Sleep(200 * time.Millisecond)
 		e.sendIn(accessBoss, accessChat, "second")
 		time.Sleep(300 * time.Millisecond)
 		write(`{"users":[`)
 		// The one slot is busy: this chat is told it waits (item 10).
 		if out := e.reply(); out.Conv != accessChat || !strings.HasPrefix(out.Text, "Queued") {
-			want(t, out, `last="busy LINGER=1"`)
+			want(t, out, `last="busy SLOW"`)
 			want(t, e.reply(), "Queued")
 		} else {
-			want(t, e.reply(), `last="busy LINGER=1"`)
+			want(t, e.reply(), `last="busy SLOW"`)
 		}
 		eventuallyTrue(t, "turn waits for access", func() bool { return strings.Contains(e.logs.String(), "waits: access files unavailable") })
 		e.noReply(200 * time.Millisecond)

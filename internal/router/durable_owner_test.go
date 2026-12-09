@@ -18,8 +18,8 @@ import (
 // Owner turns are told of every job run: by name in the owner's private
 // chat, as counts in a shared chat. Never message text; employees are told
 // nothing.
-// OMP and AGY have no turn-context channel: the note is in their prompt
-// (AGY: after its static rules), never dropped.
+// OMP and AGY have no turn-context channel: the note is in their prompt,
+// never dropped; their static rules are launch instructions, not prompt.
 func TestOwnerTurnsSeeLiveWork(t *testing.T) {
 	for _, h := range []string{"omp", "agy"} {
 		t.Run(h, func(t *testing.T) { ownerTurnsSeeLiveWork(t, h) })
@@ -47,8 +47,13 @@ func ownerTurnsSeeLiveWork(t *testing.T, h string) {
 	e.ask(ownerDM, "private hello")
 	if p := prompt("private hello"); !strings.Contains(p, "other live work") || !strings.Contains(p, `Job runs: "nightly-x" running.`) || strings.Contains(p, "secret task") {
 		t.Fatalf("private prompt:\n%s", p)
-	} else if h == "agy" && (!strings.HasPrefix(p, "[") || strings.Index(p, "other live work") < strings.Index(p, "heimdall-job")) {
-		t.Fatalf("agy prompt: static rules must come first:\n%s", p)
+	} else if strings.Contains(p, "heimdall-job") {
+		t.Fatalf("%s prompt carries the static rules:\n%s", h, p)
+	}
+	for _, in := range fakeharness.Inputs(e.state) {
+		if strings.Contains(in.Text, "private hello") && !strings.Contains(in.Instructions, "heimdall-job") {
+			t.Fatalf("%s: static rules not in the launch instructions: %q", h, in.Instructions)
+		}
 	}
 	e.ask(group, "@bot shared hello")
 	if p := prompt("shared hello"); !strings.Contains(p, "Job runs: 1 running, 0 waiting.") || strings.Contains(p, "nightly-x") {
