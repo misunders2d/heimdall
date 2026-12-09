@@ -168,7 +168,11 @@ An AGY lease never becomes the employee's. The lease itself, `config/`,
 `config/agents/` and `config/agents/heimdall-employee/` stay
 `root:<employee group>` 0750; `config/hooks.json`, `agent.md` and
 `antigravity-cli/settings.json` stay `root:<employee group>` 0640, so no
-employee process can change the hook, the agent or the settings. Only
+employee process can edit the hook, the agent or the settings in place.
+The lease's parent (`~/.heimdall/turn-agents`) is the employee's, though:
+a process of that uid outside this turn's sandbox (another employee turn)
+could rename the lease and put its own directory at the path before agy
+starts. The contents are immutable; the path binding is not. Only
 `antigravity-cli/` (agy's app data: the access-only login, caches,
 `conversations/`) and `tmp/` are `<employee>:<employee group>` 0700.
 agy 1.5.27 reads `settings.json` only from `antigravity-cli/` (strace,

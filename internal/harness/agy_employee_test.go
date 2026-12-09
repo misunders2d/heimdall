@@ -1199,7 +1199,7 @@ func agySandboxProbe() {
 	try("symlink escape", read(filepath.Join(turn, "escape")))
 	try("proc 1", read("/proc/1/cmdline"))
 	try("own proc", read("/proc/self/status"))
-	try("owner home", read("/root/.bashrc"))
+	try("owner home", func() error { _, err := os.ReadDir("/root"); return err }())
 	f, err := os.OpenFile(filepath.Join(lease, "config", "settings.json"), os.O_WRONLY, 0)
 	if err == nil {
 		f.Close()
