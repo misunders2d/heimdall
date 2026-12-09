@@ -2607,7 +2607,12 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		text = "⚠ " + refusalNote(t, d.harness, res) + "."
 	case res.NeedsHuman != "":
 		e.State, e.ItemState, e.Detail = store.TurnNeedsHuman, store.InNeedsHuman, res.NeedsHuman
-		text = "⚠ " + d.harness + " needs a native approval or input that this turn cannot collect. Nothing was approved.\n" + res.NeedsHuman
+		approved := "Nothing was approved."
+		if res.Approved {
+			// An earlier allowed call (employee AGY's business MCP) ran.
+			approved = "Earlier allowed tool calls may have run; this step was not approved."
+		}
+		text = "⚠ " + d.harness + " needs a native approval or input that this turn cannot collect. " + approved + "\n" + res.NeedsHuman
 	case res.Cancelled:
 		e.State, e.ItemState, e.Detail = store.TurnCancelled, store.InCancelled, "cancelled"
 		text = "⏹ The turn was cancelled."

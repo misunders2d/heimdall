@@ -239,12 +239,17 @@ type Result struct {
 	// prompt was never written, e.g. a limit or stop during initialize or
 	// session/new), so it cannot have acted. False when unknown.
 	NotSent bool
+	// Approved: Heimdall allowed a native tool call in this turn (employee
+	// AGY's approved business MCP), so a later NeedsHuman must not claim
+	// nothing was approved.
+	Approved bool
 }
 
 // Run is one started native turn.
 type Run struct {
 	policy           PolicySnapshot // the owner's policy this process was launched with
 	contextTaken     func()
+	secrets          []string // the turn's bearers, redacted from every result text
 	contextOnce      sync.Once
 	schedulerControl bool
 	scheduledJob     string // trusted scheduled origin; see Spec.ScheduledJob
@@ -293,6 +298,7 @@ type outcome struct {
 	refusal                         string   // Claude's native safety check refused a step (Result.Refusal)
 	atExit                          bool     // the answer was published when the process exited, so its exit status counts
 	unsent                          bool     // the request provably never reached native input (AGY: its prompt's write never began)
+	approved                        bool     // Heimdall allowed a native tool call this request (Result.Approved)
 }
 
 // bridge is one native protocol adapter: it reads the harness's stdout and
@@ -440,7 +446,7 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 		env = employeeEnv(env, spec.Caller, servers)
 		env = setEnv(env, "HEIMDALL_TURN_DIR", spec.Launch.Dir)
 		lease := ""
-		if spec.Harness == "pi" || switched {
+		if spec.Harness == "pi" || switched || leaseUnswitched {
 			var leaseArgs []string
 			env, leaseArgs, lease, leaseRelease, err = prepareEmployeeTurn(ctx, spec, env, servers)
 			extra = append(extra, leaseArgs...)
@@ -515,7 +521,7 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 	cmd.Dir, cmd.Env = spec.Launch.Dir, env
 	setProcAttr(cmd, spec.Launch.Cred)
 	cmd.WaitDelay = 5 * time.Second
-	r := &Run{policy: spec.Policy, schedulerControl: spec.SchedulerControl, scheduledJob: spec.ScheduledJob, scheduledRun: spec.ScheduledRun, contextDir: contextDir, caller: spec.Caller, harness: spec.Harness, cmd: cmd, ctx: runCtx, cancel: cancel, done: make(chan struct{}), exited: make(chan struct{}), grace: ExitGrace, term: TermGrace, log: spec.Log}
+	r := &Run{secrets: serverTokens(servers), policy: spec.Policy, schedulerControl: spec.SchedulerControl, scheduledJob: spec.ScheduledJob, scheduledRun: spec.ScheduledRun, contextDir: contextDir, caller: spec.Caller, harness: spec.Harness, cmd: cmd, ctx: runCtx, cancel: cancel, done: make(chan struct{}), exited: make(chan struct{}), grace: ExitGrace, term: TermGrace, log: spec.Log}
 	r.stderr.max = 4 << 10
 	cmd.Stderr = &r.stderr
 	var nativeStdin io.Reader
@@ -544,12 +550,22 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 		}
 	case sessionConversation:
 		var b *agyBridge
-		b, err = newAgyBridge(bridgeCtx, cmd, spec.Prompt, spec.Images, spec.Session, spec.sessionRules())
+		employee := spec.Caller.Role == core.RoleEmployee
+		session := spec.Session
+		if employee {
+			// Its conversation (and the caller's bearer agy keeps there)
+			// lives only in the turn's lease: always a new one, never bound.
+			session = Session{}
+		}
+		b, err = newAgyBridge(bridgeCtx, cmd, spec.Prompt, spec.Images, session, spec.sessionRules())
 		if err == nil {
-			b.progress, b.sessionOpened = spec.Progress, spec.SessionOpened
-			if spec.Caller.Role == core.RoleEmployee {
+			b.progress = spec.Progress
+			if employee {
 				// In-band only: never argv or a config file.
 				b.mcpServers, b.approvedMCP = agyMCPServers(servers), serverNames(servers)
+				b.ephemeral, b.secrets = true, serverTokens(servers)
+			} else {
+				b.sessionOpened = spec.SessionOpened
 			}
 			b.begin()
 			r.bridge = b
@@ -630,7 +646,7 @@ func (r *Run) finishExit(runErr error) {
 	if r.cause == "" && r.ctx != nil && errors.Is(r.ctx.Err(), context.DeadlineExceeded) {
 		r.cause = CauseTimeout
 	}
-	res := Result{Answer: o.answer, Answers: o.answers, Failure: o.failure, NeedsHuman: o.human, SessionID: o.session, Warning: o.warning, Unclean: o.unclean, Refusal: o.refusal}
+	res := Result{Answer: o.answer, Answers: o.answers, Failure: o.failure, NeedsHuman: o.human, SessionID: o.session, Warning: o.warning, Unclean: o.unclean, Refusal: o.refusal, Approved: o.approved}
 	select {
 	case <-r.bridge.readyCh():
 		res.Ready = true
@@ -646,7 +662,7 @@ func (r *Run) finishExit(runErr error) {
 			// The bridge's missing-result fallback is not a native failure.
 			res.Failure = ""
 		}
-		res = Result{Cancelled: true, Cause: r.cause, Failure: res.Failure, NeedsHuman: res.NeedsHuman, Ready: res.Ready, SessionID: res.SessionID}
+		res = Result{Cancelled: true, Cause: r.cause, Failure: res.Failure, NeedsHuman: res.NeedsHuman, Ready: res.Ready, SessionID: res.SessionID, Approved: res.Approved}
 	case settled && res.Failure == "" && o.atExit && runErr != nil:
 		// The answers stand; the work after them ended in a failed exit.
 		res.Unclean = true
@@ -761,6 +777,9 @@ func (r *Run) finalize(res Result) {
 		res.Answers = clipAnswers(res.Answers, maxAnswer)
 		res.Answer = joinAnswers(res.Answers)
 		res.NotSent = res.Answer == "" && res.NeedsHuman == "" && r.PromptUnsent()
+		res.Failure = redactBearers(res.Failure, r.secrets)
+		res.Warning = redactBearers(res.Warning, r.secrets)
+		res.NeedsHuman = redactBearers(res.NeedsHuman, r.secrets)
 		r.result = res
 		close(r.done)
 	})

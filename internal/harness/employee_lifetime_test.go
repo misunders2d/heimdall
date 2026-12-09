@@ -278,7 +278,12 @@ func TestEmployeeAgyStartCarriesMCPAndRules(t *testing.T) {
 	l := launchFor("agy")
 	l.Env = append(l.Env, "FAKE_CAPTURE_LAUNCH="+capture)
 	c := Caller{Role: core.RoleEmployee, Principal: core.Principal{Platform: core.PlatformSlack, Team: "T1", ID: "worker@example.com", Email: "worker@example.com", SlackUserID: "U123ABC"}, Conv: core.ConvKey{Interface: "slack", Chat: "D1"}, Private: true}
-	r, err := Start(context.Background(), Spec{Harness: "agy", Caller: c, Launch: l, Prompt: "synthetic", Instructions: "CONV-RULES", Policy: PolicySnapshot{Text: "OWNER-POLICY", Hash: "h"}})
+	// A stored session (an older Heimdall's) is never resumed or bound: the
+	// conversation and the bearer agy keeps in it live only in the lease.
+	bound := false
+	r, err := Start(context.Background(), Spec{Harness: "agy", Caller: c, Launch: l, Prompt: "synthetic", Instructions: "CONV-RULES", Policy: PolicySnapshot{Text: "OWNER-POLICY", Hash: "h"},
+		Session:       Session{ID: "0a0b0c0d-0000-4000-8000-000000000000", Resume: true},
+		SessionOpened: func(string) error { bound = true; return nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,6 +291,9 @@ func TestEmployeeAgyStartCarriesMCPAndRules(t *testing.T) {
 	<-r.Exited()
 	if res.Failure != "" || res.Answer == "" {
 		t.Fatalf("%+v", res)
+	}
+	if res.SessionID != "" || bound {
+		t.Fatalf("employee AGY session kept: %q, bound %v", res.SessionID, bound)
 	}
 	gone(t, "agy", leases.last(t))
 	ins := fakeharness.Inputs(state)
@@ -302,7 +310,7 @@ func TestEmployeeAgyStartCarriesMCPAndRules(t *testing.T) {
 		t.Fatalf("mcpServers %s", raw)
 	}
 	launched, _ := os.ReadFile(capture)
-	if bytes.Contains(launched, []byte("hw1.")) || bytes.Contains(launched, []byte("dangerously")) || !bytes.Contains(launched, []byte("--sandbox")) {
+	if bytes.Contains(launched, []byte("hw1.")) || bytes.Contains(launched, []byte("dangerously")) || !bytes.Contains(launched, []byte("--sandbox")) || !bytes.Contains(launched, []byte(`"--agent","heimdall-employee"`)) {
 		t.Fatalf("launch %s", launched)
 	}
 }

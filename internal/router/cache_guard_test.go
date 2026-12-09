@@ -9,6 +9,7 @@ import (
 
 	"github.com/misunders2d/heimdall/internal/core"
 	"github.com/misunders2d/heimdall/internal/fakeharness"
+	"github.com/misunders2d/heimdall/internal/harness"
 	"github.com/misunders2d/heimdall/internal/scheduler"
 )
 
@@ -84,8 +85,12 @@ func TestCacheStableOwnerTurns(t *testing.T) {
 }
 
 func TestCacheStableEmployeeTurns(t *testing.T) {
-	for _, h := range []string{"claude", "codex"} {
+	for _, h := range []string{"claude", "codex", "agy"} {
 		t.Run(h, func(t *testing.T) {
+			if h == "agy" {
+				// Employee AGY starts only with its lease (no root here).
+				t.Cleanup(harness.StubEmployeeLeases(t.TempDir()))
+			}
 			e := schedEnv(t, []string{h}, h)
 			e.stop()
 			e.platform, e.sched.Interfaces = "slack", []string{"slack"}

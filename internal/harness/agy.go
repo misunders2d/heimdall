@@ -42,6 +42,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -92,6 +93,8 @@ type agyBridge struct {
 	images             []Image
 	mcpServers         []any
 	approvedMCP        []string // employee: the servers whose MCP calls Heimdall approves
+	secrets            []string // employee: the turn's bearers, never in a failure text
+	ephemeral          bool     // employee: its conversation dies with the lease; never resumed
 	session            string   // expected (resume, warm) or assigned by session/new
 	resume, attached   bool
 	imageOK            bool // agy takes image blocks (promptCapabilities.image)
@@ -103,6 +106,7 @@ type agyBridge struct {
 	seen               map[string]string   // steers agy took: id → text
 
 	active, done, published, failed bool
+	approved                        bool // Heimdall allowed a tool call this request
 	// A stop and the prompt's write are fenced: a stop before the write
 	// began (cancelled, set without the bridge lock; read under mu) means
 	// the prompt is never written; once it began (promptBegun, under mu)
@@ -595,6 +599,10 @@ func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json
 	why := "Antigravity is waiting for native input; this turn was not retried."
 	if method == "session/request_permission" {
 		if option := b.mcpApprovalLocked(params); option != "" {
+			// The side-effect boundary comes first: once allowed, the call
+			// may run, so no fallback may re-run this turn elsewhere.
+			b.readyLocked()
+			b.approved = true
 			reply["result"] = map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": option}}
 			b.writeLocked(reply, "Antigravity did not accept the tool approval")
 			return
@@ -606,9 +614,14 @@ func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json
 			} `json:"options"`
 		}
 		_ = json.Unmarshal(params, &p)
+		ids := map[string]int{}
+		for _, o := range p.Options {
+			ids[o.OptionID]++
+		}
 		outcome := map[string]string{"outcome": "cancelled"}
 		for _, o := range p.Options {
-			if o.Kind == "reject_once" && o.OptionID != "" {
+			// An id another option shares could read as that one: cancelled.
+			if o.Kind == "reject_once" && o.OptionID != "" && ids[o.OptionID] == 1 {
 				outcome = map[string]string{"outcome": "selected", "optionId": o.OptionID}
 				break
 			}
@@ -622,29 +635,46 @@ func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json
 	b.humanLocked(why)
 }
 
+// agyMCPKinds are the ACP tool kinds accepted on a call_mcp_tool approval.
+// Unverified on a live agy (no captured request carries one): ACP's
+// generic kinds for a call; a kind naming something else (read, edit,
+// delete, move, search, think, switch_mode) is refused.
+var agyMCPKinds = []string{"", "other", "execute", "fetch"}
+
+// agyOpenStatuses are the tool statuses a permission may still be asked in.
+var agyOpenStatuses = []string{"", "pending", "in_progress"}
+
 // mcpApprovalLocked returns the allow_once option for the one permission
 // Heimdall grants: an employee turn's call_mcp_tool on a server it approved
-// (its own list, never model input), in this conversation. agy 1.5.27 asks
-// for every MCP call under request-review and ignores settings.json
-// permissions.allow over ACP (checked on Contabo 2026-12-09). Anything
-// else returns "" and is rejected as before.
+// (its own list, never model input), in this conversation, while this
+// request's prompt runs (never during session/new, session/resume or
+// before the prompt was written). agy 1.5.27 asks for every MCP call under
+// request-review and ignores settings.json permissions.allow over ACP
+// (checked on Contabo 2026-12-09). The request must be unambiguous: no
+// duplicate keys, args and rawInput both present and naming the same
+// server and tool with no conflicting field, an open status, and exactly
+// one allow_once option whose id no other option shares. Anything else
+// returns "" and is rejected as before.
 func (b *agyBridge) mcpApprovalLocked(params json.RawMessage) string {
-	if len(b.approvedMCP) == 0 {
+	if len(b.approvedMCP) == 0 || !b.active || !b.prompted || jsonDuplicateKeys(params) {
 		return ""
 	}
 	var p struct {
 		Session string `json:"sessionId"`
 		Tool    struct {
-			Name string          `json:"name"`
-			Args json.RawMessage `json:"args"`
-			Raw  json.RawMessage `json:"rawInput"`
+			Name   string          `json:"name"`
+			Kind   string          `json:"kind"`
+			Status string          `json:"status"`
+			Args   json.RawMessage `json:"args"`
+			Raw    json.RawMessage `json:"rawInput"`
 		} `json:"toolCall"`
 		Options []struct {
 			OptionID string `json:"optionId"`
 			Kind     string `json:"kind"`
 		} `json:"options"`
 	}
-	if json.Unmarshal(params, &p) != nil || p.Session == "" || p.Session != b.session || p.Tool.Name != "call_mcp_tool" {
+	if json.Unmarshal(params, &p) != nil || p.Session == "" || p.Session != b.session || p.Tool.Name != "call_mcp_tool" ||
+		!slices.Contains(agyMCPKinds, p.Tool.Kind) || !slices.Contains(agyOpenStatuses, p.Tool.Status) {
 		return ""
 	}
 	server, ok := agyArg(p.Tool.Args, "ServerName")
@@ -652,20 +682,40 @@ func (b *agyBridge) mcpApprovalLocked(params json.RawMessage) string {
 	if !ok || !named || server != "mellanni" || !slices.Contains(b.approvedMCP, server) {
 		return ""
 	}
-	if len(p.Tool.Raw) > 0 {
-		// The raw input names the same call, or nothing is approved.
-		rawServer, _ := agyArg(p.Tool.Raw, "ServerName")
-		rawTool, _ := agyArg(p.Tool.Raw, "ToolName")
-		if rawServer != server || rawTool != tool {
-			return ""
-		}
+	rawServer, _ := agyArg(p.Tool.Raw, "ServerName")
+	rawTool, _ := agyArg(p.Tool.Raw, "ToolName")
+	if rawServer != server || rawTool != tool || !agySameFields(p.Tool.Args, p.Tool.Raw) {
+		return ""
 	}
+	option := ""
+	ids := map[string]int{}
 	for _, o := range p.Options {
-		if o.Kind == "allow_once" && o.OptionID != "" {
-			return o.OptionID
+		ids[o.OptionID]++
+		if o.Kind == "allow_once" {
+			if option != "" || o.OptionID == "" {
+				return "" // more than one, or one without an id
+			}
+			option = o.OptionID
 		}
 	}
-	return ""
+	if option == "" || ids[option] != 1 {
+		return ""
+	}
+	return option
+}
+
+// agySameFields: two JSON objects agree on every field both carry.
+func agySameFields(a, b json.RawMessage) bool {
+	var x, y map[string]any
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil || x == nil || y == nil {
+		return false
+	}
+	for k, v := range x {
+		if w, ok := y[k]; ok && !reflect.DeepEqual(v, w) {
+			return false
+		}
+	}
+	return true
 }
 
 // agyMCPServers is ACP's mcpServers for an employee turn: each approved
@@ -865,7 +915,7 @@ func (b *agyBridge) errorLocked(e *acpError, why string) bool {
 		b.failLocked("Antigravity requires sign-in for this OS user; sign in natively, then retry.")
 		return true
 	}
-	if m := clip([]byte(e.Message)); m != "" {
+	if m := clip([]byte(redactBearers(e.Message, b.secrets))); m != "" {
 		why += ": " + m
 	}
 	b.failLocked(why)
@@ -1001,7 +1051,10 @@ func (l *limitedBuffer) reset() {
 func (b *agyBridge) outcome() outcome {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	o := outcome{failure: b.failure, human: b.human, session: b.session, unsent: !b.promptBegun}
+	o := outcome{failure: b.failure, human: b.human, session: b.session, unsent: !b.promptBegun, approved: b.approved}
+	if b.ephemeral {
+		o.session = "" // its conversation went with the lease
+	}
 	if b.published {
 		o.answer = b.answer
 		if b.late {

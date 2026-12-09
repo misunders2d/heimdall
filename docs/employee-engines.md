@@ -42,50 +42,88 @@ reader can open shared instructions and skills or current-turn text files.
 ## Employee AGY
 
 Employee AGY runs `agy acp` with a per-turn `--gemini-dir` lease,
-`--sandbox`, `--include-default-customizations=false`,
-`--disable-telemetry` and `--add-dir /opt/assistant`. It never gets
-`--dangerously-skip-permissions`. Its workspace is the turn directory and
-the shared root.
+`--agent heimdall-employee`, `--sandbox`,
+`--include-default-customizations=false`, `--disable-telemetry` and
+`--add-dir /opt/assistant`. It never gets `--dangerously-skip-permissions`.
+Its workspace is the turn directory and the shared root.
+
+The primary tool boundary is the lease's restricted agent,
+`config/agents/heimdall-employee/agent.md` (`mainAgent: true`,
+`subagent: false`, `commandExecutionPolicy: off`, `tools: [read_file,
+search_web]`), selected with `--agent`. It plays the role of employee
+Claude's `--tools Skill,Read,WebSearch`. On agy 1.5.27, with no hooks at all,
+this agent's tool registry held only `read_file`, `search_web`,
+`call_mcp_tool`, `list_resources`, `read_resource` and `manage_task`.
+`run_command`, `write_file`, `edit_file` and every subagent, swarm,
+workflow and schedule tool did not exist, so the boundary holds when the
+hook is missing, broken or timed out (fail-closed).
+
+Two layers sit on top as defense in depth. The `PreToolUse` guard
+(`heimdall hook agy-employee-guard`) confines `read_file` to the shared root,
+the turn directory and one approved server's cached tool schema. A schema
+read must be exactly `<lease>/antigravity-cli/mcp/<server>/<name>.json`, a
+regular file reached through no symlink. The guard allows `search_web` and
+`call_mcp_tool` on an approved server. It denies `list_resources`,
+`read_resource`, `manage_task`, input with duplicate keys and everything
+else. The ACP bridge then rejects every `session/request_permission`
+except one unambiguous `call_mcp_tool` on an approved server, asked in this
+turn's conversation while its prompt runs. That request needs matching
+`args` and `rawInput` with no duplicate keys, an open status and exactly
+one `allow_once` option. The turn is marked ready before the `allow_once`
+is sent, so a fallback never re-runs an approved call. The accepted ACP
+`kind` values for that call (`""`, `other`, `execute`, `fetch`) have not
+been checked on a live request.
 
 The lease holds the owner's access token with an empty refresh token.
 agy renews its 1-hour token only after it expires: `agy usage --json` left
 a token with 29 minutes left unchanged. When the owner's token has under 30
 minutes left, Heimdall copies the login into a private scratch `HOME` under
-`/root/.gemini`, moves the copy's expiry into the past and runs
-`agy usage --json` there as root. agy renews the copy, Heimdall keeps the
-access token and deletes the scratch. The owner's file is never written,
-and the refresh token came back unchanged. One renewal serves every turn
-until it is short too. The launch is refused if the token is still short. The lease also holds `settings.json` with
-`toolPermission: "request-review"`, a `PreToolUse` guard (`heimdall hook
-agy-employee-guard`) and a link to the shared skills. The Mellanni server
-and the caller's bearer go in-band in ACP `session/new` or
-`session/resume`, never in argv or a file. The shared `AGENTS.md`, the
-policy and the conversation's instructions go in
-`_meta.antigravity.systemPrompt.append`, as for employee Claude.
+`/root/.gemini` and moves the copy's expiry into the past. It then runs
+`agy usage --json` there as root. That `agy` is resolved on root's system
+PATH (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`),
+never the employee's. It must be root-owned and not group- or
+world-writable, as must every directory above it. The renewal's environment
+is an allowlist: `HOME` (the scratch), that `PATH`, and `USER`, `TERM`,
+`LANG`, `LC_ALL`, `TZ`, `SSL_CERT_FILE` and `SSL_CERT_DIR` when set.
 
-agy writes each session's `mcpServers` headers into
-`conversations/<id>.db`. That store lives in the employee home under
-`.gemini/heimdall-conversations`, outside the lease, so `session/resume`
-works. Every employee reader is confined to the shared root and its turn
-directory (Claude also denies `.gemini` and the lease parents by path), so
-no employee reads the store or an old bearer. Each bearer expires one minute after the turn limit.
+agy renews the copy, and Heimdall keeps its access token and deletes the
+scratch. If the server rotated the refresh token, the renewed login replaces
+the owner's file through a 0600 temp file and a rename. This happens only
+while the owner's file is still the one renewed from; otherwise the launch
+is refused. Root memory caches only the access token, its type and expiry,
+keyed by the refresh token's hash, never the refresh token itself. One
+renewal serves every turn until it is short too. A turn re-reads the
+owner's file and the clock after it waits for the renewal lock. The launch
+is refused if the token is still short.
+
+The lease also holds `settings.json` with
+`toolPermission: "request-review"` and a link to the shared skills. The
+Mellanni server and the caller's bearer go in-band in ACP `session/new`,
+never in argv or a file. The shared `AGENTS.md`, the policy and the
+conversation's instructions go in `_meta.antigravity.systemPrompt.append`,
+as for employee Claude.
+
+agy writes each session's `mcpServers` headers, including the caller's
+bearer, into `conversations/<id>.db`. All employees share one uid, so that
+store stays inside the turn's 0700 lease and is deleted with it when the
+turn ends. Employee AGY turns therefore never resume: each starts a new
+conversation, the result carries no session ID and none is bound. A
+`Bearer` value or the turn's own token is redacted from every failure,
+warning and needs-human text. Each bearer expires one minute after the turn
+limit.
 
 Observed on agy 1.5.27 (Contabo, 2026-12-09, run as root):
 
-- The guard is fail-open. agy runs a tool whose hook exits non-zero or
-  passes its 5-second timeout. With the guard broken, `write_file` in the
-  turn directory, `search_web` and `invoke_subagent` ran without a prompt.
-  The preflight refuses a launch when the employee account cannot run the
-  guard binary.
+- The hook alone is fail-open. agy runs a tool whose hook exits non-zero
+  or passes its 5-second timeout. With the guard broken and no restricted
+  agent, `write_file` in the turn directory, `search_web` and
+  `invoke_subagent` ran without a prompt. The restricted agent removes
+  those tools from the registry. The preflight still refuses a launch when
+  the employee account cannot run the guard binary.
 - `permissions.allow` and `permissions.deny` in `settings.json` had no
   effect over ACP. The lease still writes them; nothing relies on them.
-- These layers fail closed: the employee OS account, request-review with
-  Heimdall's bridge answering every permission request, and agy's built-in
-  protection of its own login file. Commands, reads outside the workspace
-  (including `conversations/*.db`) and every MCP call ask for permission.
-  The bridge allows only a `call_mcp_tool` on an approved server in the
-  turn's own conversation. It rejects everything else, and the turn then
-  needs a human.
+- These layers fail closed: the restricted agent, the employee OS account,
+  request-review with Heimdall's bridge answering every permission request,
+  and agy's built-in protection of its own login file.
 - Behaviour under the employee account's own uid (for example
   `--sandbox`) was not probed separately.
-

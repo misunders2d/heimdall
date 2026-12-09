@@ -177,8 +177,10 @@ for name in claude codex omp agy; do
  [[ -e $root/bin/$name ]] || continue
  runuser -u heimdall-employee -- test -x "$root/bin/$name" || { echo "employee cannot run $root/bin/$name" >&2; exit 1; }
 done
-# Employee AGY runs Heimdall's own binary as its PreToolUse guard, and agy
-# runs a tool whose hook cannot start: the employee must be able to run it.
+# Employee AGY's tool boundary is its lease's restricted agent (--agent
+# heimdall-employee); Heimdall's own binary is its PreToolUse guard on top,
+# and agy runs a tool whose hook cannot start: the employee must be able to
+# run it.
 if [[ -e $root/bin/agy ]]; then
  runuser -u heimdall-employee -- test -x /usr/local/bin/heimdall || { echo "employee cannot run /usr/local/bin/heimdall (employee AGY guard)" >&2; exit 1; }
 fi

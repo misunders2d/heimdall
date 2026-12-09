@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +20,10 @@ import (
 )
 
 const SharedRoot = "/opt/assistant"
+
+// guardSharedRoot is the shared root the AGY guard admits reads in; only
+// tests point it elsewhere (CI hosts have no /opt/assistant).
+var guardSharedRoot = SharedRoot
 
 // EmployeeCapable reports the engines that have an employee launch boundary.
 // Listing one in employee_harnesses stays the owner's per-engine decision,
@@ -32,6 +38,28 @@ var employeeHookBinary = os.Executable
 
 // employeeServer is a business MCP endpoint and the turn's signed bearer.
 type employeeServer struct{ Name, URL, Token string }
+
+func serverTokens(servers []employeeServer) []string {
+	var tokens []string
+	for _, s := range servers {
+		tokens = append(tokens, s.Token)
+	}
+	return tokens
+}
+
+// bearerValue is an Authorization bearer as text (header, JSON or log).
+var bearerValue = regexp.MustCompile(`(?i)\bbearer(\s|%20|\\u0020)+[A-Za-z0-9._~+/=-]+`)
+
+// redactBearers removes each of the turn's own tokens wherever it appears,
+// then any bearer token, from a text bound for a result, a log or the store.
+func redactBearers(text string, secrets []string) string {
+	for _, s := range secrets {
+		if len(s) >= 8 {
+			text = strings.ReplaceAll(text, s, "[redacted]")
+		}
+	}
+	return bearerValue.ReplaceAllString(text, "Bearer [redacted]")
+}
 
 func serverNames(servers []employeeServer) []string {
 	names := make([]string, 0, len(servers))
@@ -52,15 +80,18 @@ func employeeArgs(name string, l Launch, servers []employeeServer, lease string)
 	switch name {
 	case "agy":
 		// The lease holds every control (access-only login, settings, the
-		// PreToolUse guard): without one there is no employee boundary.
-		// Never --dangerously-skip-permissions: request-review asks for
-		// commands, non-workspace reads and MCP calls, and the bridge
-		// grants only the caller's approved MCP (agy.go). The workspace is
-		// the turn directory (cwd) and the shared root.
+		// PreToolUse guard, the restricted agent): without one there is no
+		// employee boundary. --agent selects the lease's agent.md, whose
+		// tools list is agy's own tool registry for the turn (fail-closed:
+		// commands, writes, subagents and workflows do not exist, hook or
+		// no hook). Never --dangerously-skip-permissions: request-review
+		// asks for non-workspace reads and MCP calls, and the bridge grants
+		// only the caller's approved MCP (agy.go). The workspace is the
+		// turn directory (cwd) and the shared root.
 		if lease == "" {
 			return nil, errors.New("employee AGY needs its disposable lease; launch refused")
 		}
-		return []string{"--gemini-dir", lease, "--app-data-dir", agyAppDir, "--sandbox", "--include-default-customizations=false", "--disable-telemetry", "--add-dir", SharedRoot}, nil
+		return []string{"--gemini-dir", lease, "--app-data-dir", agyAppDir, "--agent", agyEmployeeAgent, "--sandbox", "--include-default-customizations=false", "--disable-telemetry", "--add-dir", SharedRoot}, nil
 	case "pi":
 		return []string{"--no-extensions", "--extension", "builtin:mcp", "--no-builtin-tools", "--tools", "read,mcp__mellanni__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource", "--no-prompt-templates", "--no-themes"}, nil
 	case "omp":
@@ -218,13 +249,17 @@ func EmployeeGuard(r io.Reader, w io.Writer) error {
 // agy-employee-guard`, wired by the lease's config/hooks.json). agy 1.5.27
 // sends {"hookEventName":"PreToolUse","toolCall":{"name","args"},...} and
 // takes {"decision":"allow"} or {"decision":"deny","reason":...}; an empty
-// object denies. It runs a hook that fails or times out as allowed (checked
-// on Contabo 2026-12-09), so this guard always answers, and decides on
-// malformed input by denying. Allowed: read_file inside the shared root or
-// the turn directory (symlinks resolved), read_file of an approved server's
-// tool schemas agy caches in the lease, and call_mcp_tool on an approved
-// business server. Everything else (commands, writes, subagents, web,
-// workflows, owner or unknown MCP, unknown tools) is denied.
+// object denies. agy runs a tool whose hook fails or times out (checked on
+// Contabo 2026-12-09), so the primary boundary is the lease's restricted
+// agent (--agent heimdall-employee: only read_file and search_web, plus
+// agy's MCP tools, exist); this guard is defense in depth. It always
+// answers, and denies malformed input (duplicate keys included). Allowed:
+// read_file inside the shared root or the turn directory (symlinks
+// resolved), read_file of one approved server's cached tool schema in this
+// turn's lease, search_web (as employee Claude's WebSearch) and
+// call_mcp_tool on an approved business server. Everything else (commands,
+// writes, subagents, workflows, list_resources, read_resource,
+// manage_task, owner or unknown MCP, unknown tools) is denied.
 func AgyEmployeeGuard(r io.Reader, w io.Writer) error {
 	var in struct {
 		Event string `json:"hookEventName"`
@@ -234,8 +269,12 @@ func AgyEmployeeGuard(r io.Reader, w io.Writer) error {
 		} `json:"toolCall"`
 	}
 	// The input also carries the user's last message: bounded, generously.
-	dec := json.NewDecoder(io.LimitReader(r, 8<<20))
-	valid := dec.Decode(&in) == nil && dec.Decode(new(any)) == io.EOF && in.Event == "PreToolUse" && in.Tool.Name != ""
+	raw, err := io.ReadAll(io.LimitReader(r, 8<<20+1))
+	valid := err == nil && len(raw) <= 8<<20 && !jsonDuplicateKeys(raw)
+	if valid {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		valid = dec.Decode(&in) == nil && dec.Decode(new(any)) == io.EOF && in.Event == "PreToolUse" && in.Tool.Name != ""
+	}
 	out := map[string]string{"decision": "deny", "reason": "Employee tools and file roots are confined"}
 	if valid && agyEmployeeAllowed(in.Tool.Name, in.Tool.Args) {
 		out = map[string]string{"decision": "allow"}
@@ -243,27 +282,22 @@ func AgyEmployeeGuard(r io.Reader, w io.Writer) error {
 	return json.NewEncoder(w).Encode(out)
 }
 
+// agySchemaName is one cached MCP tool schema file name.
+var agySchemaName = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}\.json$`)
+
 func agyEmployeeAllowed(tool string, raw json.RawMessage) bool {
 	switch tool {
+	case "search_web":
+		return true
 	case "read_file":
 		path, ok := agyArg(raw, "Path")
 		if !ok || !filepath.IsAbs(path) {
 			return false
 		}
-		if ReadWithin(path, SharedRoot, os.Getenv("HEIMDALL_TURN_DIR")) {
+		if ReadWithin(path, guardSharedRoot, os.Getenv("HEIMDALL_TURN_DIR")) {
 			return true
 		}
-		// agy reads an MCP tool's input schema from its own cache before
-		// calling it: only the approved server's, inside this turn's lease.
-		lease := os.Getenv("HEIMDALL_AGY_LEASE")
-		if lease == "" || !filepath.IsAbs(lease) {
-			return false
-		}
-		for _, s := range approvedServers() {
-			if ReadWithin(path, filepath.Join(lease, agyAppDir, "mcp", s)) {
-				return true
-			}
-		}
+		return agySchemaRead(path)
 	case "call_mcp_tool":
 		server, ok := agyArg(raw, "ServerName")
 		name, named := agyArg(raw, "ToolName")
@@ -272,10 +306,43 @@ func agyEmployeeAllowed(tool string, raw json.RawMessage) bool {
 	return false
 }
 
-// agyArg reads one string argument by its exact key. A second key that
-// differs only in case is refused: Go matches keys case-insensitively and
-// agy may not, so the two could read different values.
+// agySchemaRead admits agy's read of an MCP tool's input schema from its
+// own cache before it calls the tool: exactly
+// <lease>/antigravity-cli/mcp/<approved server>/<name>.json, a regular file
+// reached through no symlink, in this turn's lease (named by Heimdall in
+// the environment, never by the model). Nothing else under the cache.
+func agySchemaRead(path string) bool {
+	lease := os.Getenv("HEIMDALL_AGY_LEASE")
+	if lease == "" || !filepath.IsAbs(lease) || filepath.Clean(lease) != lease || filepath.Clean(path) != path {
+		return false
+	}
+	if real, err := filepath.EvalSymlinks(lease); err != nil || real != lease {
+		return false
+	}
+	name := filepath.Base(path)
+	if !agySchemaName.MatchString(name) {
+		return false
+	}
+	dir := filepath.Dir(path)
+	if !slices.ContainsFunc(approvedServers(), func(s string) bool { return dir == filepath.Join(lease, agyAppDir, "mcp", s) }) {
+		return false
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil || real != path {
+		return false
+	}
+	st, err := os.Lstat(path)
+	return err == nil && st.Mode().IsRegular()
+}
+
+// agyArg reads one string argument by its exact key. Duplicate keys at any
+// depth, including ones that differ only in case, are refused: Go keeps the
+// last and matches keys case-insensitively, agy may not, so the two could
+// read different values.
 func agyArg(raw json.RawMessage, key string) (string, bool) {
+	if jsonDuplicateKeys(raw) {
+		return "", false
+	}
 	var args map[string]json.RawMessage
 	if json.Unmarshal(raw, &args) != nil {
 		return "", false
@@ -290,6 +357,65 @@ func agyArg(raw json.RawMessage, key string) (string, bool) {
 		return "", false
 	}
 	return v, true
+}
+
+// jsonDuplicateKeys reports a JSON document with a key repeated in one
+// object (compared case-insensitively), at any depth, or one that does not
+// parse.
+func jsonDuplicateKeys(raw []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	type frame struct {
+		object bool
+		keys   map[string]bool
+		expect bool // object: the next token is a key
+	}
+	var stack []*frame
+	value := func() {
+		if n := len(stack); n > 0 && stack[n-1].object {
+			stack[n-1].expect = true
+		}
+	}
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return len(stack) != 0
+		}
+		if err != nil {
+			return true
+		}
+		if n := len(stack); n > 0 && stack[n-1].object && stack[n-1].expect {
+			key, ok := tok.(string)
+			if !ok {
+				if d, ok := tok.(json.Delim); ok && d == '}' {
+					stack = stack[:n-1]
+					value()
+					continue
+				}
+				return true
+			}
+			k := strings.ToLower(key)
+			if stack[n-1].keys[k] {
+				return true
+			}
+			stack[n-1].keys[k] = true
+			stack[n-1].expect = false
+			continue
+		}
+		switch tok {
+		case json.Delim('{'):
+			stack = append(stack, &frame{object: true, keys: map[string]bool{}, expect: true})
+		case json.Delim('['):
+			stack = append(stack, &frame{})
+		case json.Delim('}'), json.Delim(']'):
+			if len(stack) == 0 {
+				return true
+			}
+			stack = stack[:len(stack)-1]
+			value()
+		default:
+			value()
+		}
+	}
 }
 
 // approvedServers are the caller's business MCP servers as Heimdall listed
