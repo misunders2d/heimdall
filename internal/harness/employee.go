@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/misunders2d/heimdall/internal/core"
 )
@@ -261,22 +262,22 @@ func EmployeeGuard(r io.Reader, w io.Writer) error {
 // writes, subagents, workflows, list_resources, read_resource,
 // manage_task, owner or unknown MCP, unknown tools) is denied.
 func AgyEmployeeGuard(r io.Reader, w io.Writer) error {
-	var in struct {
-		Event string `json:"hookEventName"`
-		Tool  struct {
-			Name string          `json:"name"`
-			Args json.RawMessage `json:"args"`
-		} `json:"toolCall"`
-	}
 	// The input also carries the user's last message: bounded, generously.
 	raw, err := io.ReadAll(io.LimitReader(r, 8<<20+1))
 	valid := err == nil && len(raw) <= 8<<20 && !jsonDuplicateKeys(raw)
+	var tool string
+	var args json.RawMessage
 	if valid {
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		valid = dec.Decode(&in) == nil && dec.Decode(new(any)) == io.EOF && in.Event == "PreToolUse" && in.Tool.Name != ""
+		// Exact keys only: encoding/json would bind "TOOLCALL" too.
+		in, ok := jsonFields(raw, "hookEventName", "toolCall")
+		call, called := jsonFields(in["toolCall"], "name", "args")
+		event, evented := jsonField(in, "hookEventName")
+		tool, _ = jsonField(call, "name")
+		args = call["args"]
+		valid = ok && called && evented && event == "PreToolUse" && tool != ""
 	}
 	out := map[string]string{"decision": "deny", "reason": "Employee tools and file roots are confined"}
-	if valid && agyEmployeeAllowed(in.Tool.Name, in.Tool.Args) {
+	if valid && agyEmployeeAllowed(tool, args) {
 		out = map[string]string{"decision": "allow"}
 	}
 	return json.NewEncoder(w).Encode(out)
@@ -359,9 +360,59 @@ func agyArg(raw json.RawMessage, key string) (string, bool) {
 	return v, true
 }
 
+// jsonFields is a JSON object's fields by exact key. An object holding a
+// key that matches one of names only up to case (Unicode folding, as
+// encoding/json binds struct fields) is refused, as is anything not an
+// object. Callers check the document with jsonDuplicateKeys first.
+func jsonFields(raw json.RawMessage, names ...string) (map[string]json.RawMessage, bool) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil || m == nil {
+		return nil, false
+	}
+	for k := range m {
+		for _, n := range names {
+			if k != n && strings.EqualFold(k, n) {
+				return nil, false
+			}
+		}
+	}
+	return m, true
+}
+
+// jsonField is a present string field.
+func jsonField(m map[string]json.RawMessage, key string) (string, bool) {
+	var v string
+	raw, ok := m[key]
+	return v, ok && json.Unmarshal(raw, &v) == nil && !bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+// jsonOptionalString is a string field, "" when absent; any other type is
+// refused.
+func jsonOptionalString(m map[string]json.RawMessage, key string) (string, bool) {
+	if _, ok := m[key]; !ok {
+		return "", true
+	}
+	return jsonField(m, key)
+}
+
+// jsonFoldKey is a key's case-folded form: each rune the smallest of its
+// Unicode simple fold orbit, as encoding/json matches keys (so "ſ", "s"
+// and "S" are one key, and "K" (Kelvin) is "K").
+func jsonFoldKey(key string) string {
+	var b strings.Builder
+	for _, r := range key {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			least = min(least, f)
+		}
+		b.WriteRune(least)
+	}
+	return b.String()
+}
+
 // jsonDuplicateKeys reports a JSON document with a key repeated in one
-// object (compared case-insensitively), at any depth, or one that does not
-// parse.
+// object (compared as encoding/json matches keys: Unicode case folding,
+// jsonFoldKey), at any depth, or one that does not parse.
 func jsonDuplicateKeys(raw []byte) bool {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	type frame struct {
@@ -393,7 +444,7 @@ func jsonDuplicateKeys(raw []byte) bool {
 				}
 				return true
 			}
-			k := strings.ToLower(key)
+			k := jsonFoldKey(key)
 			if stack[n-1].keys[k] {
 				return true
 			}

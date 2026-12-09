@@ -82,6 +82,12 @@ func main() {
 			err = harness.AgyEmployeeGuard(os.Stdin, os.Stdout)
 			break
 		}
+		if len(os.Args) >= 5 && os.Args[2] == "agy-sandbox" && os.Args[3] == "--" {
+			// Employee AGY's launcher (harness.Start): Landlock, then exec
+			// agy. It returns only when agy could not be started confined.
+			err = harness.AgySandbox(os.Args[4:])
+			break
+		}
 		if len(os.Args) == 3 && os.Args[2] == "employee-read" {
 			err = harness.EmployeeReadMCP(os.Stdin, os.Stdout)
 			break

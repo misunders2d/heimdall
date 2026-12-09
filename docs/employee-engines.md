@@ -60,19 +60,64 @@ hook is missing, broken or timed out (fail-closed).
 
 Two layers sit on top as defense in depth. The `PreToolUse` guard
 (`heimdall hook agy-employee-guard`) confines `read_file` to the shared root,
-the turn directory and one approved server's cached tool schema. A schema
-read must be exactly `<lease>/antigravity-cli/mcp/<server>/<name>.json`, a
-regular file reached through no symlink. The guard allows `search_web` and
+the turn directory and one approved server's cached tool schema or server
+instructions. Such a read must be exactly
+`<lease>/antigravity-cli/mcp/<server>/<name>.json` or
+`<lease>/antigravity-cli/mcp/<server>/instructions.md`, a regular file
+reached through no symlink; the login (`antigravity-oauth-token`) and
+`conversations/*.db` are never readable. The guard allows `search_web` and
 `call_mcp_tool` on an approved server. It denies `list_resources`,
 `read_resource`, `manage_task`, input with duplicate keys and everything
-else. The ACP bridge then rejects every `session/request_permission`
-except one unambiguous `call_mcp_tool` on an approved server, asked in this
-turn's conversation while its prompt runs. That request needs matching
-`args` and `rawInput` with no duplicate keys, an open status and exactly
-one `allow_once` option. The turn is marked ready before the `allow_once`
-is sent, so a fallback never re-runs an approved call. The accepted ACP
-`kind` values for that call (`""`, `other`, `execute`, `fetch`) have not
-been checked on a live request.
+else. Keys count as duplicates when `encoding/json` would match them
+(Unicode case folding, so `ſerverName` duplicates `ServerName`), and only
+exact key names are read: a lone `TOOLCALL` is not `toolCall`.
+
+The ACP bridge then rejects every `session/request_permission` except one
+unambiguous `call_mcp_tool` on an approved server, asked in this turn's
+conversation while its prompt runs. Live on agy 1.5.27 (Contabo,
+2026-12-09) that request carries `kind: "execute"`, `status: "pending"`,
+and `args` equal to `rawInput`. Heimdall requires exactly that shape: no
+duplicate keys, exact key names at every level it reads, `args` and
+`rawInput` identical field for field (no field only one carries, numbers
+compared exactly), an open status, an accepted kind (`""`, `other`,
+`execute`, `fetch`) and exactly one `allow_once` option whose id no other
+option shares. The turn is marked ready before the `allow_once` is sent, so
+a fallback never re-runs an approved call. Every other well-formed request
+is answered with its one unique `reject_once` option; a malformed,
+duplicated or ambiguous request is answered `cancelled`. Either way the
+turn needs a human.
+
+Below all of that, the kernel confines employee AGY. Start never runs
+`agy` directly: it runs `heimdall hook agy-sandbox -- <agy> <args>`, which
+applies a Linux Landlock ruleset to itself and then execs agy, so agy, its
+tools and every child (the guard included) are confined, whatever agy's
+own `--sandbox`, permissions or hooks do. The ruleset handles every
+filesystem right of the kernel's Landlock ABI (`REFER` from ABI 2,
+`TRUNCATE` from ABI 3) and is built only from Heimdall's environment
+(`HEIMDALL_AGY_LEASE`, `HEIMDALL_TURN_DIR`) and fixed paths, never model
+input:
+
+- read and execute: `/usr`, `/lib`, `/lib64`, `/bin`, `/sbin`,
+  `/opt/assistant`, the Heimdall binary and agy (and their link targets);
+- read: name service, TLS and time zone files under `/etc`, `/proc/self`
+  (never `/proc`: exec keeps the pid, so other processes' `environ` and
+  `cmdline` stay unreadable), `/proc/cpuinfo`, `/proc/meminfo`,
+  `/proc/stat`, `/proc/sys`, `/sys/fs/cgroup`, `/sys/devices/system/cpu`,
+  the random devices, the turn directory and `<lease>/config`;
+- read and write: `<lease>/antigravity-cli`, `<lease>/tmp` (agy's
+  `TMPDIR`) and `/dev/null`.
+
+No other lease, no home directory and nothing under `/root` is reachable.
+Landlock unavailable, or any required rule that cannot be made, refuses
+the launch: agy never runs unconfined. A fixed system path that does not
+exist is skipped, which only grants less. A subprocess test applies the
+real ruleset and checks that another lease, a symlink out of the turn
+directory, `/proc/1`, `/root` and writes to `config/` are denied while the
+turn, the app data, `tmp` and the guard (run as a child) work. Under it,
+the real agy 1.5.27 starts and answers `initialize` and `session/new` up to
+its sign-in check (checked on Contabo 2026-12-09 as an unprivileged user
+with a scratch lease); a signed-in turn under the ruleset has not been run
+yet.
 
 The lease holds the owner's access token with an empty refresh token.
 agy renews its 1-hour token only after it expires: `agy usage --json` left
@@ -87,17 +132,55 @@ is an allowlist: `HOME` (the scratch), that `PATH`, and `USER`, `TERM`,
 `LANG`, `LC_ALL`, `TZ`, `SSL_CERT_FILE` and `SSL_CERT_DIR` when set.
 
 agy renews the copy, and Heimdall keeps its access token and deletes the
-scratch. If the server rotated the refresh token, the renewed login replaces
-the owner's file through a 0600 temp file and a rename. This happens only
-while the owner's file is still the one renewed from; otherwise the launch
-is refused. Root memory caches only the access token, its type and expiry,
+scratch. Renewals and write-backs run one at a time in each process and,
+across Heimdall processes, under an exclusive `flock` on
+`/root/.gemini/.heimdall-agy-renew.lock` (0600, never removed). If the
+server rotated the refresh token, the renewed login replaces the owner's
+file: Heimdall writes, syncs and closes a 0600 temp file in the same
+directory first, then reads the owner's file again and renames the temp
+file over it only if it is still the one renewed from. If the owner's file
+changed meanwhile (the owner's own agy renewed it), it is never clobbered:
+a login there that outlives the lease is leased instead, and anything else
+refuses the launch. agy itself does not take the lock, so this narrows the
+race with the owner's own agy (to the moment between that compare and the
+rename) but does not close it. Root memory caches only the access token, its type and expiry,
 keyed by the refresh token's hash, never the refresh token itself. One
 renewal serves every turn until it is short too. A turn re-reads the
 owner's file and the clock after it waits for the renewal lock. The launch
 is refused if the token is still short.
 
-The lease also holds `settings.json` with
-`toolPermission: "request-review"` and a link to the shared skills. The
+The lease is made by root inside the employee home, which any process of
+the employee uid can change. Root makes each lease directory root-owned
+0700 with a random name, pins it (`os.Root`), checks that its path still
+names the pinned directory, and writes every file, directory and link
+only through that pin. Only then is the lease handed over, through the
+pin again, and its path is checked once more; a lease moved or swapped
+meanwhile is refused, and removal is confined to the employee home. Pi,
+Claude, Codex and OMP leases become the employee's (0700). OMP's
+`agent.db` schema is made by `omp config list` as the employee in a
+separate employee-owned directory; root copies the database out through a
+pinned handle (a regular file the employee owns, one link), refuses one
+with triggers, inserts the access-only credential in a root-private copy,
+and writes the result into the lease. Root never opens SQLite on a path in
+the employee home.
+
+An AGY lease never becomes the employee's. The lease itself, `config/`,
+`config/agents/` and `config/agents/heimdall-employee/` stay
+`root:<employee group>` 0750; `config/hooks.json`, `agent.md` and
+`antigravity-cli/settings.json` stay `root:<employee group>` 0640, so no
+employee process can change the hook, the agent or the settings. Only
+`antigravity-cli/` (agy's app data: the access-only login, caches,
+`conversations/`) and `tmp/` are `<employee>:<employee group>` 0700.
+agy 1.5.27 reads `settings.json` only from `antigravity-cli/` (strace,
+Contabo 2026-12-09), so that one control sits in an employee-owned
+directory: the employee uid cannot edit it but could replace it; the
+restricted agent has no write tool and Landlock is the backstop. agy's own
+startup writes to `config/` (`config.json`, `mcp_config.json`,
+`.migrated`) fail with `EACCES` and it runs on (checked up to its sign-in
+check).
+
+The lease's `settings.json` has `toolPermission: "request-review"`, and
+`config/skills` links the shared skills. The
 Mellanni server and the caller's bearer go in-band in ACP `session/new`,
 never in argv or a file. The shared `AGENTS.md`, the policy and the
 conversation's instructions go in `_meta.antigravity.systemPrompt.append`,
@@ -126,4 +209,5 @@ Observed on agy 1.5.27 (Contabo, 2026-12-09, run as root):
   request-review with Heimdall's bridge answering every permission request,
   and agy's built-in protection of its own login file.
 - Behaviour under the employee account's own uid (for example
-  `--sandbox`) was not probed separately.
+  `--sandbox`) was not probed separately; agy's own `--sandbox` nests
+  inside Heimdall's Landlock ruleset (rulesets only narrow).

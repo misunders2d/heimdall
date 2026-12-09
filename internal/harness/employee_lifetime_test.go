@@ -205,6 +205,12 @@ func TestEmployeeLeaseRemovedOnFailedStart(t *testing.T) {
 				t.Fatal(err)
 			}
 			l.Path = stub
+			if name == "agy" {
+				// Employee AGY starts as its sandbox launcher (Heimdall).
+				old := employeeHookBinary
+				employeeHookBinary = func() (string, error) { return stub, nil }
+				defer func() { employeeHookBinary = old }()
+			}
 			if _, err := Start(context.Background(), Spec{Harness: name, Caller: employeeCaller, Launch: l, Prompt: "synthetic", Session: Session{ID: NewSessionID(name)}}); err == nil {
 				t.Fatal("non-executable engine started")
 			}

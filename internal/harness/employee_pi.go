@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 )
 
@@ -62,33 +61,33 @@ func prepareEmployeePi(ctx context.Context, spec Spec, env []string, servers []e
 	if err != nil {
 		return nil, nil, err
 	}
-	parent := filepath.Join(l.Home, ".pi", "turn-agents")
-	if err = privateMCPDir(parent, l); err != nil {
-		return nil, nil, errors.New("employee Pi agent root unavailable")
-	}
-	dir, err := os.MkdirTemp(parent, "turn-")
+	// Filled root-owned through its pin, then handed over (employee_leasedir.go).
+	d, err := newLeaseDir(l, employeeLeaseParents[1], "turn-")
 	if err != nil {
 		return nil, nil, err
 	}
-	cleanup := func() { os.RemoveAll(dir) }
+	defer d.close()
+	dir := d.path
+	cleanup := d.remove
 	ok := false
 	defer func() {
 		if !ok {
 			cleanup()
 		}
 	}()
-	if err = chownEmployeeAgent(dir, l); err != nil {
-		return nil, nil, err
-	}
+	uid, gid := int(l.Cred.Uid), int(l.Cred.Gid)
 	for name, value := range map[string]any{"auth.json": map[string]any{"openai-codex": auth}, "settings.json": settings, "mcp.json": employeePiMCP(servers)} {
-		if err = writeEmployeeJSON(dir, name, value, l); err != nil {
+		if err = writeEmployeeJSON(d.root, name, value, l); err != nil {
 			return nil, nil, err
 		}
 	}
 	for _, name := range []string{"AGENTS.md", "skills"} {
-		if err = os.Symlink(filepath.Join(SharedRoot, name), filepath.Join(dir, name)); err != nil {
+		if err = linkEmployee(d.root, filepath.Join(SharedRoot, name), name, uid, gid); err != nil {
 			return nil, nil, err
 		}
+	}
+	if err = d.handOver(uid, gid, 0700); err != nil {
+		return nil, nil, err
 	}
 	env = setEnv(env, "PI_CODING_AGENT_DIR", dir)
 	ok = true
@@ -104,39 +103,4 @@ func employeePiMCP(servers []employeeServer) map[string]any {
 		}
 	}
 	return map[string]any{"mcpServers": catalog, "autoEnableCodemode": false}
-}
-
-// The shared uid can modify its own home. Never follow a planted handoff
-// symlink or chown through a pathname after publishing ownership.
-func chownEmployeeAgent(dir string, l Launch) error {
-	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return errors.New("employee agent directory is unsafe")
-	}
-	f := os.NewFile(uintptr(fd), dir)
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	stat, ok := st.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != 0 || st.Mode().Perm() != 0700 {
-		return errors.New("employee agent directory is unsafe")
-	}
-	return f.Chown(int(l.Cred.Uid), int(l.Cred.Gid))
-}
-func writeEmployeeJSON(dir, name string, value any, l Launch) error {
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err = f.Write(raw); err != nil {
-		return err
-	}
-	return f.Chown(int(l.Cred.Uid), int(l.Cred.Gid))
 }

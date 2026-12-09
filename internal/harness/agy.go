@@ -607,23 +607,17 @@ func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json
 			b.writeLocked(reply, "Antigravity did not accept the tool approval")
 			return
 		}
-		var p struct {
-			Options []struct {
-				OptionID string `json:"optionId"`
-				Kind     string `json:"kind"`
-			} `json:"options"`
-		}
-		_ = json.Unmarshal(params, &p)
-		ids := map[string]int{}
-		for _, o := range p.Options {
-			ids[o.OptionID]++
-		}
+		// reject_once only from a well-formed request naming exactly one,
+		// by an id no other option shares; anything malformed, duplicated
+		// or ambiguous is cancelled.
 		outcome := map[string]string{"outcome": "cancelled"}
-		for _, o := range p.Options {
-			// An id another option shares could read as that one: cancelled.
-			if o.Kind == "reject_once" && o.OptionID != "" && ids[o.OptionID] == 1 {
-				outcome = map[string]string{"outcome": "selected", "optionId": o.OptionID}
-				break
+		if !jsonDuplicateKeys(params) {
+			if p, ok := jsonFields(params, "sessionId", "toolCall", "options"); ok {
+				if options, ok := agyOptions(p["options"]); ok {
+					if id, ok := agyUniqueOption(options, "reject_once"); ok {
+						outcome = map[string]string{"outcome": "selected", "optionId": id}
+					}
+				}
 			}
 		}
 		reply["result"] = map[string]any{"outcome": outcome}
@@ -653,71 +647,103 @@ var agyOpenStatuses = []string{"", "pending", "in_progress"}
 // before the prompt was written). agy 1.5.27 asks for every MCP call under
 // request-review and ignores settings.json permissions.allow over ACP
 // (checked on Contabo 2026-12-09). The request must be unambiguous: no
-// duplicate keys, args and rawInput both present and naming the same
-// server and tool with no conflicting field, an open status, and exactly
-// one allow_once option whose id no other option shares. Anything else
-// returns "" and is rejected as before.
+// duplicate keys (encoding/json's Unicode folding), exact key names at
+// every level read, args and rawInput both present and identical field for
+// field, an open status, and exactly one allow_once option whose id no
+// other option shares. Anything else returns "" and is rejected.
 func (b *agyBridge) mcpApprovalLocked(params json.RawMessage) string {
 	if len(b.approvedMCP) == 0 || !b.active || !b.prompted || jsonDuplicateKeys(params) {
 		return ""
 	}
-	var p struct {
-		Session string `json:"sessionId"`
-		Tool    struct {
-			Name   string          `json:"name"`
-			Kind   string          `json:"kind"`
-			Status string          `json:"status"`
-			Args   json.RawMessage `json:"args"`
-			Raw    json.RawMessage `json:"rawInput"`
-		} `json:"toolCall"`
-		Options []struct {
-			OptionID string `json:"optionId"`
-			Kind     string `json:"kind"`
-		} `json:"options"`
-	}
-	if json.Unmarshal(params, &p) != nil || p.Session == "" || p.Session != b.session || p.Tool.Name != "call_mcp_tool" ||
-		!slices.Contains(agyMCPKinds, p.Tool.Kind) || !slices.Contains(agyOpenStatuses, p.Tool.Status) {
+	// Exact keys at every level read: encoding/json would bind "SESSIONID".
+	p, ok := jsonFields(params, "sessionId", "toolCall", "options")
+	if !ok {
 		return ""
 	}
-	server, ok := agyArg(p.Tool.Args, "ServerName")
-	tool, named := agyArg(p.Tool.Args, "ToolName")
-	if !ok || !named || server != "mellanni" || !slices.Contains(b.approvedMCP, server) {
+	session, sessioned := jsonField(p, "sessionId")
+	call, called := jsonFields(p["toolCall"], "name", "kind", "status", "args", "rawInput")
+	name, named := jsonField(call, "name")
+	kind, kinded := jsonOptionalString(call, "kind")
+	status, statused := jsonOptionalString(call, "status")
+	if !sessioned || !called || !named || !kinded || !statused || session == "" || session != b.session || name != "call_mcp_tool" ||
+		!slices.Contains(agyMCPKinds, kind) || !slices.Contains(agyOpenStatuses, status) {
 		return ""
 	}
-	rawServer, _ := agyArg(p.Tool.Raw, "ServerName")
-	rawTool, _ := agyArg(p.Tool.Raw, "ToolName")
-	if rawServer != server || rawTool != tool || !agySameFields(p.Tool.Args, p.Tool.Raw) {
+	args, raw := call["args"], call["rawInput"]
+	server, ok := agyArg(args, "ServerName")
+	tool, toolNamed := agyArg(args, "ToolName")
+	if !ok || !toolNamed || server != "mellanni" || !slices.Contains(b.approvedMCP, server) {
 		return ""
 	}
-	option := ""
-	ids := map[string]int{}
-	for _, o := range p.Options {
-		ids[o.OptionID]++
-		if o.Kind == "allow_once" {
-			if option != "" || o.OptionID == "" {
-				return "" // more than one, or one without an id
-			}
-			option = o.OptionID
-		}
-	}
-	if option == "" || ids[option] != 1 {
+	rawServer, _ := agyArg(raw, "ServerName")
+	rawTool, _ := agyArg(raw, "ToolName")
+	if rawServer != server || rawTool != tool || !agySameFields(args, raw) {
 		return ""
 	}
+	options, ok := agyOptions(p["options"])
+	if !ok {
+		return ""
+	}
+	option, _ := agyUniqueOption(options, "allow_once")
 	return option
 }
 
-// agySameFields: two JSON objects agree on every field both carry.
-func agySameFields(a, b json.RawMessage) bool {
-	var x, y map[string]any
-	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil || x == nil || y == nil {
-		return false
+// agyOption is one ACP permission option, by its exact keys.
+type agyOption struct{ id, kind string }
+
+// agyOptions are a permission request's options: a non-empty array of
+// objects, each with a string optionId and kind under those exact keys.
+func agyOptions(raw json.RawMessage) ([]agyOption, bool) {
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) != nil || len(items) == 0 {
+		return nil, false
 	}
-	for k, v := range x {
-		if w, ok := y[k]; ok && !reflect.DeepEqual(v, w) {
-			return false
+	out := make([]agyOption, 0, len(items))
+	for _, item := range items {
+		o, ok := jsonFields(item, "optionId", "kind")
+		id, identified := jsonField(o, "optionId")
+		kind, kinded := jsonField(o, "kind")
+		if !ok || !identified || !kinded {
+			return nil, false
+		}
+		out = append(out, agyOption{id, kind})
+	}
+	return out, true
+}
+
+// agyUniqueOption is the id of the one option of kind: exactly one such
+// option, with a non-empty id no other option shares (else it could read
+// as that one).
+func agyUniqueOption(options []agyOption, kind string) (string, bool) {
+	id, found := "", 0
+	ids := map[string]int{}
+	for _, o := range options {
+		ids[o.id]++
+		if o.kind == kind {
+			id, found = o.id, found+1
 		}
 	}
-	return true
+	if found != 1 || id == "" || ids[id] != 1 {
+		return "", false
+	}
+	return id, true
+}
+
+// agySameFields: two JSON objects are equal, field for field (exact
+// numbers), with no field only one carries.
+func agySameFields(a, b json.RawMessage) bool {
+	decode := func(raw json.RawMessage) (map[string]any, bool) {
+		var m map[string]any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if dec.Decode(&m) != nil || m == nil {
+			return nil, false
+		}
+		return m, true
+	}
+	x, ok := decode(a)
+	y, ok2 := decode(b)
+	return ok && ok2 && len(x) == len(y) && reflect.DeepEqual(x, y)
 }
 
 // agyMCPServers is ACP's mcpServers for an employee turn: each approved

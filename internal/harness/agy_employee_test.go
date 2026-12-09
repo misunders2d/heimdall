@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -220,10 +222,14 @@ func agyLoginJSON(access, refresh string, expiry time.Time) []byte {
 func TestAgyLeaseAccessOnly(t *testing.T) {
 	l, dir := leaseLaunch(t)
 	l.Path = "/home/employee/.local/bin/agy" // the employee's PATH: never run as root
+	if os.Getuid() == 0 {
+		// A separate employee uid, so ownership is really checked.
+		l.Cred = &syscall.Credential{Uid: 65534, Gid: 65534, NoSetGroups: true}
+	}
 	now := time.Now()
 	agyOwnerToken(t, "OWNER_ACCESS_1", now.Add(55*time.Minute))
 	calls := stubAgyRenew(t, func() ([]byte, error) { return nil, errors.New("not expected") })
-	env, err := agyLease(context.Background(), dir, l, []string{"HOME=" + l.Home}, engineServers, now)
+	env, err := agyLease(context.Background(), testLeaseDir(t, dir), l, []string{"HOME=" + l.Home}, engineServers, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +246,7 @@ func TestAgyLeaseAccessOnly(t *testing.T) {
 		NonWorkspace   *bool  `json:"allowNonWorkspaceAccess"`
 		Permissions    struct{ Allow, Deny []string }
 	}
-	if err = json.Unmarshal([]byte(readJSONFile(t, filepath.Join(app, "settings.json"))), &settings); err != nil {
+	if err = json.Unmarshal([]byte(readControlFile(t, l, filepath.Join(app, "settings.json"))), &settings); err != nil {
 		t.Fatal(err)
 	}
 	if settings.ToolPermission != "request-review" || settings.NonWorkspace == nil || *settings.NonWorkspace {
@@ -270,7 +276,7 @@ func TestAgyLeaseAccessOnly(t *testing.T) {
 			}
 		}
 	}
-	if err = json.Unmarshal([]byte(readJSONFile(t, filepath.Join(dir, "config", "hooks.json"))), &hooks); err != nil {
+	if err = json.Unmarshal([]byte(readControlFile(t, l, filepath.Join(dir, "config", "hooks.json"))), &hooks); err != nil {
 		t.Fatal(err)
 	}
 	pre := hooks.Hooks.PreToolUse
@@ -286,7 +292,7 @@ func TestAgyLeaseAccessOnly(t *testing.T) {
 		t.Fatal("shared conversation store made", err)
 	}
 	agentMD := filepath.Join(dir, "config", "agents", "heimdall-employee", "agent.md")
-	if got := readJSONFile(t, agentMD); got != agyEmployeeAgentMD {
+	if got := readControlFile(t, l, agentMD); got != agyEmployeeAgentMD {
 		t.Fatalf("agent.md %q", got)
 	}
 	for _, want := range []string{"name: heimdall-employee", "mainAgent: true", "subagent: false", "commandExecutionPolicy: off", "tools:\n  - read_file\n  - search_web\n---"} {
@@ -294,12 +300,31 @@ func TestAgyLeaseAccessOnly(t *testing.T) {
 			t.Errorf("agent.md lacks %q", want)
 		}
 	}
-	for _, d := range []string{app, filepath.Join(app, "conversations"), filepath.Join(dir, "config"), filepath.Join(dir, "config", "agents"), filepath.Dir(agentMD)} {
-		if st, err := os.Lstat(d); err != nil || !st.IsDir() || st.Mode().Perm() != 0700 {
-			t.Fatal(d, st, err)
+	// Only the app data and tmp are the employee's; the controls stay
+	// root's (the broker's), group-readable, immutable to the employee.
+	broker, gid := uint32(os.Geteuid()), l.Cred.Gid
+	for _, c := range []struct {
+		path string
+		uid  uint32
+		perm os.FileMode
+	}{
+		{app, l.Cred.Uid, 0700},
+		{filepath.Join(app, "conversations"), l.Cred.Uid, 0700},
+		{filepath.Join(dir, "tmp"), l.Cred.Uid, 0700},
+		{filepath.Join(app, "antigravity-oauth-token"), l.Cred.Uid, 0600},
+		{filepath.Join(dir, "config"), broker, 0750},
+		{filepath.Join(dir, "config", "agents"), broker, 0750},
+		{filepath.Dir(agentMD), broker, 0750},
+	} {
+		st, err := os.Lstat(c.path)
+		if err != nil || st.Mode().Perm() != c.perm || st.Sys().(*syscall.Stat_t).Uid != c.uid || st.Sys().(*syscall.Stat_t).Gid != gid {
+			t.Fatal(c.path, st, err)
 		}
 	}
-	if envValue(env, "HEIMDALL_AGY_LEASE") != dir {
+	if st, err := os.Lstat(filepath.Join(dir, "config", "skills")); err != nil || st.Sys().(*syscall.Stat_t).Uid != broker {
+		t.Fatal("skills link owner", err)
+	}
+	if envValue(env, "HEIMDALL_AGY_LEASE") != dir || envValue(env, "TMPDIR") != filepath.Join(dir, "tmp") {
 		t.Fatal(env)
 	}
 	// The caller's bearer is never written into the lease (it goes in-band
@@ -322,13 +347,28 @@ func TestAgyLeaseAccessOnly(t *testing.T) {
 	// Without approved servers, MCP stays denied.
 	_, dir2 := leaseLaunch(t)
 	agyOwnerToken(t, "OWNER_ACCESS_1", now.Add(55*time.Minute))
-	if _, err = agyLease(context.Background(), dir2, l, nil, nil, now); err != nil {
+	if _, err = agyLease(context.Background(), testLeaseDir(t, dir2), l, nil, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	raw := readJSONFile(t, filepath.Join(dir2, "antigravity-cli", "settings.json"))
+	raw := readControlFile(t, l, filepath.Join(dir2, "antigravity-cli", "settings.json"))
 	if !strings.Contains(raw, `"mcp(*)"`) || strings.Contains(raw, "mellanni") {
 		t.Fatal(raw)
 	}
+}
+
+// readControlFile reads an employee AGY control file: root's (the
+// broker's), group-readable 0640, not the employee's to change.
+func readControlFile(t *testing.T, l Launch, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, _ := os.Lstat(path)
+	if sys := st.Sys().(*syscall.Stat_t); st.Mode().Perm() != 0640 || int(sys.Uid) != os.Geteuid() || sys.Gid != l.Cred.Gid {
+		t.Fatalf("%s mode %v owner %d:%d", path, st.Mode(), sys.Uid, sys.Gid)
+	}
+	return string(raw)
 }
 
 // A login with less than the lease's life left (30 min) is renewed once; a
@@ -354,7 +394,7 @@ func TestAgyLeaseRenewsOwnerLogin(t *testing.T) {
 			l, dir := leaseLaunch(t)
 			agyOwnerToken(t, "OWNER_ACCESS_OLD", now.Add(29*time.Minute))
 			calls := stubAgyRenew(t, c.renew)
-			_, err := agyLease(context.Background(), dir, l, nil, nil, now)
+			_, err := agyLease(context.Background(), testLeaseDir(t, dir), l, nil, nil, now)
 			if *calls != 1 {
 				t.Fatalf("renewals %d", *calls)
 			}
@@ -383,7 +423,7 @@ func TestAgyLeaseRenewsOwnerLogin(t *testing.T) {
 	// No owner login at all: refused without a renewal.
 	l, dir := leaseLaunch(t)
 	calls := stubAgyRenew(t, func() ([]byte, error) { return nil, errors.New("not expected") })
-	if _, err := agyLease(context.Background(), dir, l, nil, nil, now); err == nil || *calls != 0 {
+	if _, err := agyLease(context.Background(), testLeaseDir(t, dir), l, nil, nil, now); err == nil || *calls != 0 {
 		t.Fatalf("missing login: %v, renewals %d", err, *calls)
 	}
 }
@@ -400,7 +440,7 @@ func TestAgyLeaseRenewsOnce(t *testing.T) {
 	lease := func(i int) error {
 		dir := filepath.Join(l.Home, fmt.Sprintf("lease-%d", i))
 		os.Mkdir(dir, 0700)
-		_, err := agyLease(context.Background(), dir, l, nil, nil, now)
+		_, err := agyLease(context.Background(), testLeaseDir(t, dir), l, nil, nil, now)
 		return err
 	}
 	errs := make(chan error, 4)
@@ -708,7 +748,7 @@ func TestAgyRenewalRotationWrittenBack(t *testing.T) {
 	calls := stubAgyRenew(t, func() ([]byte, error) {
 		return agyLoginJSON("OWNER_ACCESS_NEW", "ROTATED_REFRESH", now.Add(time.Hour)), nil
 	})
-	if _, err := agyLease(context.Background(), dir, l, nil, nil, now); err != nil {
+	if _, err := agyLease(context.Background(), testLeaseDir(t, dir), l, nil, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(agyTokenFile())
@@ -732,7 +772,7 @@ func TestAgyRenewalRotationWrittenBack(t *testing.T) {
 	ownerFile := raw
 	os.MkdirAll(filepath.Dir(agyTokenFile()), 0700)
 	os.WriteFile(agyTokenFile(), ownerFile, 0600)
-	if _, err := agyLease(context.Background(), dir2, l, nil, nil, now); err != nil || *calls != 1 {
+	if _, err := agyLease(context.Background(), testLeaseDir(t, dir2), l, nil, nil, now); err != nil || *calls != 1 {
 		t.Fatalf("after rotation: %v, renewals %d", err, *calls)
 	}
 
@@ -743,7 +783,7 @@ func TestAgyRenewalRotationWrittenBack(t *testing.T) {
 	stubAgyRenew(t, func() ([]byte, error) {
 		return agyLoginJSON("OWNER_ACCESS_SHORT", "ROTATED_SHORT", now.Add(20*time.Minute)), nil
 	})
-	if _, err := agyLease(context.Background(), dir4, l4, nil, nil, now); err == nil {
+	if _, err := agyLease(context.Background(), testLeaseDir(t, dir4), l4, nil, nil, now); err == nil {
 		t.Fatal("short renewed login leased")
 	}
 	if raw, _ := os.ReadFile(agyTokenFile()); !strings.Contains(string(raw), "ROTATED_SHORT") {
@@ -758,11 +798,40 @@ func TestAgyRenewalRotationWrittenBack(t *testing.T) {
 		os.WriteFile(agyTokenFile(), agyLoginJSON("OWNER_OWN", "OWNER_OWN_REFRESH", now.Add(10*time.Minute)), 0600)
 		return agyLoginJSON("OWNER_ACCESS_NEW", "ROTATED_REFRESH", now.Add(time.Hour)), nil
 	})
-	if _, err := agyLease(context.Background(), dir3, l3, nil, nil, now); err == nil {
+	if _, err := agyLease(context.Background(), testLeaseDir(t, dir3), l3, nil, nil, now); err == nil {
 		t.Fatal("rotation over a changed owner login accepted")
 	}
 	if raw, _ := os.ReadFile(agyTokenFile()); !strings.Contains(string(raw), "OWNER_OWN_REFRESH") {
 		t.Fatal("changed owner login overwritten", string(raw))
+	}
+
+	// The owner's own agy renewed meanwhile to a login that outlives a
+	// lease: never clobbered, and that newer login is leased instead.
+	l5, dir5 := leaseLaunch(t)
+	agyOwnerToken(t, "OWNER_ACCESS_OLD", now.Add(10*time.Minute))
+	stubAgyRenew(t, func() ([]byte, error) {
+		os.WriteFile(agyTokenFile(), agyLoginJSON("OWNER_FRESH", "OWNER_FRESH_REFRESH", now.Add(time.Hour)), 0600)
+		return agyLoginJSON("OWNER_ACCESS_NEW", "ROTATED_REFRESH", now.Add(time.Hour)), nil
+	})
+	if _, err := agyLease(context.Background(), testLeaseDir(t, dir5), l5, nil, nil, now); err != nil {
+		t.Fatal("newer owner login not adopted:", err)
+	}
+	if raw, _ := os.ReadFile(agyTokenFile()); !strings.Contains(string(raw), "OWNER_FRESH_REFRESH") || strings.Contains(string(raw), "ROTATED_REFRESH") {
+		t.Fatal("changed owner login overwritten", string(raw))
+	}
+	token := readJSONFile(t, filepath.Join(dir5, "antigravity-cli", "antigravity-oauth-token"))
+	if !strings.Contains(token, "OWNER_FRESH") || strings.Contains(token, "OWNER_ACCESS_NEW") || strings.Contains(token, "REFRESH\"") {
+		t.Fatal("lease login", token)
+	}
+	if agyRenewed != nil {
+		t.Fatal("dropped renewal cached", *agyRenewed)
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(agyTokenFile()), ".heimdall-token-*")); len(left) != 0 {
+		t.Fatal("temp file left", left)
+	}
+	// The cross-process lock file stays (0600), and is never followed.
+	if st, err := os.Lstat(filepath.Join(ownerHome, ".gemini", ".heimdall-agy-renew.lock")); err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 {
+		t.Fatal("renew lock", st, err)
 	}
 }
 
@@ -778,7 +847,7 @@ func TestAgyCachedRenewalRecheckedAfterLock(t *testing.T) {
 	})
 	agyRenewed = &agyRenewal{access: "CACHED_SHORT", tokenType: "Bearer", expiry: real.Add(20 * time.Minute).Format(time.RFC3339Nano), source: sha256.Sum256([]byte("OWNER_REFRESH"))}
 	// Asked 15 minutes ago: the cache would have passed then.
-	if _, err := agyLease(context.Background(), dir, l, nil, nil, real.Add(-15*time.Minute)); err != nil {
+	if _, err := agyLease(context.Background(), testLeaseDir(t, dir), l, nil, nil, real.Add(-15*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	token := readJSONFile(t, filepath.Join(dir, "antigravity-cli", "antigravity-oauth-token"))
@@ -789,7 +858,7 @@ func TestAgyCachedRenewalRecheckedAfterLock(t *testing.T) {
 	_, dir2 := leaseLaunch(t)
 	agyOwnerToken(t, "OWNER_ACCESS_OLD", real.Add(10*time.Minute))
 	agyRenewed = &agyRenewal{access: "CACHED_FRESH", tokenType: "Bearer", expiry: real.Add(50 * time.Minute).Format(time.RFC3339Nano), source: sha256.Sum256([]byte("OWNER_REFRESH"))}
-	if _, err := agyLease(context.Background(), dir2, l, nil, nil, real); err != nil || *calls != 1 {
+	if _, err := agyLease(context.Background(), testLeaseDir(t, dir2), l, nil, nil, real); err != nil || *calls != 1 {
 		t.Fatalf("cache hit: %v, renewals %d", err, *calls)
 	}
 	token = readJSONFile(t, filepath.Join(dir2, "antigravity-cli", "antigravity-oauth-token"))
@@ -832,42 +901,66 @@ func approvalReply(t *testing.T, in *fenceInput) string {
 }
 
 // Malformed or ambiguous MCP approvals are rejected and the turn needs a
-// human; only an unambiguous call on the approved server is allowed.
+// human; only an unambiguous call on the approved server is allowed. A
+// well-formed request is answered reject_once; a malformed, duplicated or
+// ambiguous one is cancelled, never read for a reject option either.
 func TestAgyEmployeeMCPApprovalMalformed(t *testing.T) {
 	tool := func(f func(tc map[string]any)) func(p map[string]any) {
 		return func(p map[string]any) { f(p["toolCall"].(map[string]any)) }
 	}
+	const allow, reject, cancelled = "selected:allow", "selected:deny", "cancelled:"
 	for _, c := range []struct {
-		name  string
-		req   string
-		allow bool
+		name, req, want string
 	}{
-		{"well formed", approvalReq(nil), true},
-		{"kind other", approvalReq(tool(func(tc map[string]any) { tc["kind"] = "other" })), true},
-		{"kind edit", approvalReq(tool(func(tc map[string]any) { tc["kind"] = "edit" })), false},
-		{"completed", approvalReq(tool(func(tc map[string]any) { tc["status"] = "completed" })), false},
+		{"well formed", approvalReq(nil), allow},
+		{"kind other", approvalReq(tool(func(tc map[string]any) { tc["kind"] = "other" })), allow},
+		{"kind execute", approvalReq(tool(func(tc map[string]any) { tc["kind"] = "execute" })), allow},
+		{"kind edit", approvalReq(tool(func(tc map[string]any) { tc["kind"] = "edit" })), reject},
+		{"completed", approvalReq(tool(func(tc map[string]any) { tc["status"] = "completed" })), reject},
 		{"conflicting arguments", approvalReq(tool(func(tc map[string]any) {
 			tc["rawInput"].(map[string]any)["Arguments"] = map[string]any{"q": "y"}
-		})), false},
-		{"conflicting tool", approvalReq(tool(func(tc map[string]any) { tc["rawInput"].(map[string]any)["ToolName"] = "delete" })), false},
-		{"missing rawInput", approvalReq(tool(func(tc map[string]any) { delete(tc, "rawInput") })), false},
-		{"null rawInput", approvalReq(tool(func(tc map[string]any) { tc["rawInput"] = nil })), false},
-		{"list_resources", approvalReq(tool(func(tc map[string]any) { tc["name"] = "list_resources" })), false},
-		{"read_resource", approvalReq(tool(func(tc map[string]any) { tc["name"] = "read_resource" })), false},
+		})), reject},
+		{"conflicting tool", approvalReq(tool(func(tc map[string]any) { tc["rawInput"].(map[string]any)["ToolName"] = "delete" })), reject},
+		{"extra field in rawInput", approvalReq(tool(func(tc map[string]any) { tc["rawInput"].(map[string]any)["Extra"] = "x" })), reject},
+		{"extra field in args", approvalReq(tool(func(tc map[string]any) { tc["args"].(map[string]any)["Extra"] = "x" })), reject},
+		{"inexact number", approvalReq(tool(func(tc map[string]any) {
+			tc["args"].(map[string]any)["Arguments"] = map[string]any{"n": json.Number("9007199254740993")}
+			tc["rawInput"].(map[string]any)["Arguments"] = map[string]any{"n": json.Number("9007199254740992")}
+		})), reject},
+		{"missing rawInput", approvalReq(tool(func(tc map[string]any) { delete(tc, "rawInput") })), reject},
+		{"null rawInput", approvalReq(tool(func(tc map[string]any) { tc["rawInput"] = nil })), reject},
+		{"list_resources", approvalReq(tool(func(tc map[string]any) { tc["name"] = "list_resources" })), reject},
+		{"read_resource", approvalReq(tool(func(tc map[string]any) { tc["name"] = "read_resource" })), reject},
 		{"two allow_once", approvalReq(func(p map[string]any) {
 			p["options"] = append(p["options"].([]any), map[string]any{"optionId": "allow2", "kind": "allow_once"})
-		}), false},
-		{"allow id shared", approvalReq(func(p map[string]any) {
-			p["options"] = []any{map[string]any{"optionId": "x", "kind": "allow_once"}, map[string]any{"optionId": "x", "kind": "reject_once"}}
-		}), false},
+		}), reject},
 		{"no allow_once", approvalReq(func(p map[string]any) {
 			p["options"] = []any{map[string]any{"optionId": "deny", "kind": "reject_once"}}
-		}), false},
-		{"duplicate server key", strings.Replace(approvalReq(nil), `"args":{"Arguments":{"q":"x"},"ServerName":"mellanni"`, `"args":{"Arguments":{"q":"x"},"ServerName":"t3","ServerName":"mellanni"`, 1), false},
-		{"duplicate tool name", strings.Replace(approvalReq(nil), `"name":"call_mcp_tool"`, `"name":"run_command","name":"call_mcp_tool"`, 1), false},
-		{"case-twin nested key", strings.Replace(approvalReq(nil), `"Arguments":{"q":"x"}`, `"Arguments":{"q":"x","Q":"y"}`, 1), false},
+		}), reject},
+		{"allow id shared", approvalReq(func(p map[string]any) {
+			p["options"] = []any{map[string]any{"optionId": "x", "kind": "allow_once"}, map[string]any{"optionId": "x", "kind": "reject_once"}}
+		}), cancelled},
+		{"refused, two reject_once", approvalReq(func(p map[string]any) {
+			p["toolCall"].(map[string]any)["kind"] = "edit"
+			p["options"] = append(p["options"].([]any), map[string]any{"optionId": "deny2", "kind": "reject_once"})
+		}), cancelled},
+		{"options not a list", approvalReq(func(p map[string]any) { p["options"] = map[string]any{"optionId": "deny", "kind": "reject_once"} }), cancelled},
+		{"option id not a string", approvalReq(func(p map[string]any) {
+			p["options"] = []any{map[string]any{"optionId": "allow", "kind": "allow_once"}, map[string]any{"optionId": 7, "kind": "reject_once"}}
+		}), cancelled},
+		{"upper-case option key", strings.Replace(approvalReq(nil), `"kind":"reject_once","name":"Deny","optionId":"deny"`, `"kind":"reject_once","name":"Deny","OPTIONID":"deny"`, 1), cancelled},
+		{"upper-case session key", strings.Replace(approvalReq(nil), `"sessionId"`, `"SESSIONID"`, 1), cancelled},
+		{"duplicate server key", strings.Replace(approvalReq(nil), `"args":{"Arguments":{"q":"x"},"ServerName":"mellanni"`, `"args":{"Arguments":{"q":"x"},"ServerName":"t3","ServerName":"mellanni"`, 1), cancelled},
+		{"duplicate tool name", strings.Replace(approvalReq(nil), `"name":"call_mcp_tool"`, `"name":"run_command","name":"call_mcp_tool"`, 1), cancelled},
+		{"case-twin nested key", strings.Replace(approvalReq(nil), `"Arguments":{"q":"x"}`, `"Arguments":{"q":"x","Q":"y"}`, 1), cancelled},
+		// encoding/json folds ſ (U+017F) to S: one key to Go, two to agy.
+		{"unicode fold-twin server key", strings.Replace(approvalReq(nil), `"args":{"Arguments":{"q":"x"},"ServerName":"mellanni"`, `"args":{"Arguments":{"q":"x"},"ServerName":"mellanni","ſerverName":"t3"`, 1), cancelled},
+		{"kelvin fold-twin key", strings.Replace(approvalReq(nil), `"kind":"reject_once"`, `"kind":"reject_once","Kind":"allow_once"`, 1), cancelled},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			if c.want != allow && c.req == approvalReq(nil) {
+				t.Fatal("fixture mutation did not apply")
+			}
 			in := &fenceInput{}
 			b := attachAgyBridge(context.Background(), in, t.TempDir(), "hi", nil, fenceConv, true, true)
 			b.approvedMCP = []string{"mellanni"}
@@ -876,17 +969,96 @@ func TestAgyEmployeeMCPApprovalMalformed(t *testing.T) {
 			b.Write([]byte(c.req))
 			b.writes.Wait()
 			got, o := approvalReply(t, in), b.outcome()
-			if c.allow {
-				if got != "selected:allow" || o.human != "" || !o.approved {
-					t.Fatalf("reply %s outcome %+v", got, o)
+			if got != c.want {
+				t.Fatalf("reply %s, want %s", got, c.want)
+			}
+			if c.want == allow {
+				if o.human != "" || !o.approved {
+					t.Fatalf("outcome %+v", o)
 				}
 				return
 			}
-			if got == "selected:allow" || got == "selected:allow2" || got == "selected:x" || o.human == "" || o.approved {
-				// An option id shared by allow and reject is never selected.
-				t.Fatalf("reply %s outcome %+v", got, o)
+			if o.human == "" || o.approved {
+				t.Fatalf("outcome %+v", o)
 			}
 		})
+	}
+}
+
+// Keys equal under encoding/json's Unicode folding are duplicates, at any
+// depth, in the guard as in the bridge.
+func TestJSONDuplicateKeysUnicodeFold(t *testing.T) {
+	for raw, dup := range map[string]bool{
+		`{"ServerName":"a","ſerverName":"b"}`: true,
+		`{"a":{"kind":"x","Kind":"y"}}`:       true,
+		`{"a":[{"Ab":1,"aB":2}]}`:             true,
+		`{"ServerName":"a","ToolName":"b"}`:   false,
+		`{"a":{"k":1},"b":{"k":2}}`:           false,
+		`{"a":1`:                              true,
+	} {
+		if jsonDuplicateKeys([]byte(raw)) != dup {
+			t.Errorf("%s: want duplicate %v", raw, dup)
+		}
+	}
+	if jsonFoldKey("ſerverName") != jsonFoldKey("ServerName") || jsonFoldKey("K") != jsonFoldKey("k") || jsonFoldKey("a") == jsonFoldKey("b") {
+		t.Fatal("fold key")
+	}
+	// The guard denies a call whose server key has a fold twin.
+	t.Setenv("HEIMDALL_EMPLOYEE_MCP", `["mellanni"]`)
+	in := `{"hookEventName":"PreToolUse","toolCall":{"name":"call_mcp_tool","args":{"ServerName":"mellanni","ſerverName":"t3","ToolName":"search"}}}`
+	if got := agyGuard(t, in); got != "deny" {
+		t.Fatal("fold-twin server key allowed:", got)
+	}
+	if got := agyGuard(t, strings.Replace(in, `,"ſerverName":"t3"`, "", 1)); got != "allow" {
+		t.Fatal("well-formed call denied:", got)
+	}
+	// Exact keys: a lone upper-case variant is not the field.
+	if got := agyGuard(t, strings.Replace(strings.Replace(in, `,"ſerverName":"t3"`, "", 1), `"toolCall"`, `"TOOLCALL"`, 1)); got != "deny" {
+		t.Fatal("case-variant toolCall key allowed:", got)
+	}
+}
+
+// A secret straddling the 200-byte clip is redacted before the cut: no
+// part of it survives in a failure text.
+func TestStderrTailRedactsBeforeClip(t *testing.T) {
+	secret := "SECRETTOKEN-0123456789abcdefghij"
+	stderr := strings.Repeat("x", 190) + secret + strings.Repeat("y", 100)
+	got := stderrTail(stderr, []string{secret})
+	for n := 4; n <= len(secret); n++ {
+		if strings.Contains(got, secret[:n]) {
+			t.Fatalf("secret prefix %q survived: %q", secret[:n], got)
+		}
+	}
+	if len(got) > 200 || !strings.HasPrefix(got, strings.Repeat("x", 190)) {
+		t.Fatal(got)
+	}
+	if strings.Contains(stderrTail(strings.Repeat("x", 180)+" Bearer "+secret, nil), "SECRETTOKEN") {
+		t.Fatal("bearer survived")
+	}
+}
+
+// Real employee AGY runs through the Landlock launcher; owners, other
+// engines and synthetic test leases do not; no launcher refuses the start.
+func TestNativeCommandSandboxesEmployeeAgy(t *testing.T) {
+	old := employeeHookBinary
+	t.Cleanup(func() { employeeHookBinary = old })
+	employeeHookBinary = func() (string, error) { return "/opt/heimdall/heimdall", nil }
+	spec := Spec{Harness: "agy", Caller: employeeCaller, Launch: Launch{Path: "/usr/local/bin/agy"}}
+	path, args, err := nativeCommand(spec, []string{"acp", "--sandbox"})
+	if err != nil || path != "/opt/heimdall/heimdall" || strings.Join(args, " ") != "hook agy-sandbox -- /usr/local/bin/agy acp --sandbox" {
+		t.Fatal(path, args, err)
+	}
+	for _, other := range []Spec{
+		{Harness: "agy", Caller: Caller{Role: core.RoleOwner}, Launch: spec.Launch},
+		{Harness: "claude", Caller: employeeCaller, Launch: Launch{Path: "/usr/bin/claude"}},
+	} {
+		if path, args, _ := nativeCommand(other, []string{"x"}); path != other.Launch.Path || strings.Join(args, " ") != "x" {
+			t.Fatal(other.Harness, path, args)
+		}
+	}
+	employeeHookBinary = func() (string, error) { return "", errors.New("no executable") }
+	if _, _, err := nativeCommand(spec, nil); err == nil {
+		t.Fatal("employee AGY started without its sandbox")
 	}
 }
 
@@ -981,6 +1153,131 @@ func TestRedactBearers(t *testing.T) {
 	} {
 		if got := redactBearers(in, []string{"SECRETTOKEN123", "short"}); got != want {
 			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+// AgySandboxTestMain runs this test binary's helper modes for
+// TestAgySandboxConfines (called first from TestMain): "wrap" confines
+// itself with AgySandbox and execs this binary again as "probe", which
+// tries reads and writes inside the ruleset and runs the guard ("guard")
+// as its own child.
+func AgySandboxTestMain() {
+	switch os.Getenv("HEIMDALL_TEST_AGY_SANDBOX") {
+	case "wrap":
+		os.Setenv("HEIMDALL_TEST_AGY_SANDBOX", "probe")
+		exe, err := os.Executable()
+		if err == nil {
+			err = AgySandbox([]string{exe})
+		}
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(3)
+	case "probe":
+		agySandboxProbe()
+		os.Exit(0)
+	case "guard":
+		AgyEmployeeGuard(os.Stdin, os.Stdout)
+		os.Exit(0)
+	}
+}
+
+func agySandboxProbe() {
+	lease, turn, sibling := os.Getenv("HEIMDALL_AGY_LEASE"), os.Getenv("HEIMDALL_TURN_DIR"), os.Getenv("HEIMDALL_TEST_SIBLING")
+	result := map[string]string{}
+	try := func(name string, err error) {
+		switch {
+		case err == nil:
+			result[name] = "ok"
+		case errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM):
+			result[name] = "denied"
+		default:
+			result[name] = err.Error()
+		}
+	}
+	read := func(p string) error { _, err := os.ReadFile(p); return err }
+	try("sibling lease", read(sibling))
+	try("symlink escape", read(filepath.Join(turn, "escape")))
+	try("proc 1", read("/proc/1/cmdline"))
+	try("own proc", read("/proc/self/status"))
+	try("owner home", read("/root/.bashrc"))
+	f, err := os.OpenFile(filepath.Join(lease, "config", "settings.json"), os.O_WRONLY, 0)
+	if err == nil {
+		f.Close()
+	}
+	try("config write", err)
+	try("config read", read(filepath.Join(lease, "config", "settings.json")))
+	try("turn read", read(filepath.Join(turn, "file")))
+	try("app write", os.WriteFile(filepath.Join(lease, agyAppDir, "new"), []byte("x"), 0600))
+	try("tmp write", os.WriteFile(filepath.Join(lease, "tmp", "new"), []byte("x"), 0600))
+	exe, _ := os.Executable()
+	for name, path := range map[string]string{"guard turn": filepath.Join(turn, "file"), "guard sibling": sibling} {
+		cmd := exec.Command(exe)
+		cmd.Env = append(os.Environ(), "HEIMDALL_TEST_AGY_SANDBOX=guard")
+		cmd.Stdin = strings.NewReader(agyHook("read_file", map[string]any{"Path": path}))
+		out, err := cmd.Output()
+		var d struct{ Decision string }
+		if err == nil {
+			err = json.Unmarshal(out, &d)
+		}
+		result[name] = d.Decision
+		if err != nil {
+			result[name] = err.Error()
+		}
+	}
+	json.NewEncoder(os.Stdout).Encode(result)
+}
+
+// Employee AGY's Landlock ruleset, applied for real to a subprocess: the
+// kernel denies another lease, a symlink out of the turn, other processes'
+// /proc, the owner's home and writes to the immutable config, and allows
+// the turn, the app data, tmp, and running the guard inside it.
+func TestAgySandboxConfines(t *testing.T) {
+	root := t.TempDir()
+	lease, turn := filepath.Join(root, "lease"), filepath.Join(root, "turn")
+	for _, d := range []string{filepath.Join(lease, "config"), filepath.Join(lease, agyAppDir), filepath.Join(lease, "tmp"), turn, filepath.Join(root, "sibling", agyAppDir)} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sibling := filepath.Join(root, "sibling", agyAppDir, "antigravity-oauth-token")
+	os.WriteFile(sibling, []byte("SIBLING_SECRET"), 0600)
+	os.WriteFile(filepath.Join(lease, "config", "settings.json"), []byte("{}"), 0600)
+	os.WriteFile(filepath.Join(turn, "file"), []byte("TURN"), 0600)
+	os.Symlink(sibling, filepath.Join(turn, "escape"))
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe)
+	cmd.Env = append(os.Environ(), "HEIMDALL_TEST_AGY_SANDBOX=wrap", "HEIMDALL_AGY_LEASE="+lease, "HEIMDALL_TURN_DIR="+turn, "HEIMDALL_TEST_SIBLING="+sibling)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		if strings.Contains(stderr.String(), "Landlock unavailable") || strings.Contains(stderr.String(), "Landlock is required") {
+			t.Skip(stderr.String())
+		}
+		t.Fatalf("%v: %s", err, stderr.String())
+	}
+	var got map[string]string
+	if err = json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("%v: %s %s", err, out, stderr.String())
+	}
+	for check, want := range map[string]string{
+		"sibling lease": "denied", "symlink escape": "denied", "proc 1": "denied", "owner home": "denied", "config write": "denied",
+		"own proc": "ok", "config read": "ok", "turn read": "ok", "app write": "ok", "tmp write": "ok",
+		"guard turn": "allow", "guard sibling": "deny",
+	} {
+		if got[check] != want {
+			t.Errorf("%s: %q, want %q", check, got[check], want)
+		}
+	}
+	// Without its lease, or with a relative one, it never runs agy.
+	for _, env := range [][]string{{"HEIMDALL_AGY_LEASE="}, {"HEIMDALL_AGY_LEASE=lease"}, {"HEIMDALL_TURN_DIR=/"}} {
+		cmd := exec.Command(exe)
+		cmd.Env = append(append(os.Environ(), "HEIMDALL_TEST_AGY_SANDBOX=wrap", "HEIMDALL_AGY_LEASE="+lease, "HEIMDALL_TURN_DIR="+turn), env...)
+		if out, err := cmd.Output(); err == nil || len(out) != 0 {
+			t.Errorf("%v: ran (%v) %s", env, err, out)
 		}
 	}
 }

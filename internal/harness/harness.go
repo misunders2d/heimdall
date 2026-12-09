@@ -342,6 +342,21 @@ func sessionArgs(name string, s Session, home string) ([]string, error) {
 	return nil, nil // agy: the conversation is chosen in the protocol
 }
 
+// nativeCommand is the program and arguments a turn runs: the native
+// engine, except a real employee AGY turn (a lease, a uid switch), which
+// runs it through `heimdall hook agy-sandbox --` (agy_sandbox_linux.go).
+// No Heimdall binary for the sandbox refuses the launch.
+func nativeCommand(spec Spec, args []string) (string, []string, error) {
+	if spec.Caller.Role != core.RoleEmployee || spec.Harness != "agy" || leaseUnswitched {
+		return spec.Launch.Path, args, nil
+	}
+	hook, err := employeeHookBinary()
+	if err != nil || hook == "" {
+		return "", nil, fmt.Errorf("employee AGY sandbox unavailable (%v); launch refused", err)
+	}
+	return hook, append([]string{"hook", "agy-sandbox", "--", spec.Launch.Path}, args...), nil
+}
+
 // Start launches one turn. A returned error means nothing ran.
 func Start(ctx context.Context, spec Spec) (*Run, error) {
 	if spec.StartContext != nil && spec.StartContext.Err() != nil {
@@ -508,16 +523,20 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 	}()
 	extra = contextArgs
 	env = setEnv(env, "HD_CONTEXT_DIR", contextDir)
+	base := slices.Clone(d.args)
+	if spec.Caller.Role == core.RoleEmployee && spec.Harness == "claude" {
+		base = base[:len(base)-2]
+	}
+	path, args, err := nativeCommand(spec, append(base, extra...))
+	if err != nil {
+		return nil, err
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	if !employeeDeadline.IsZero() {
 		cancel()
 		runCtx, cancel = context.WithDeadline(ctx, employeeDeadline)
 	}
-	base := slices.Clone(d.args)
-	if spec.Caller.Role == core.RoleEmployee && spec.Harness == "claude" {
-		base = base[:len(base)-2]
-	}
-	cmd := exec.CommandContext(runCtx, spec.Launch.Path, append(base, extra...)...)
+	cmd := exec.CommandContext(runCtx, path, args...)
 	cmd.Dir, cmd.Env = spec.Launch.Dir, env
 	setProcAttr(cmd, spec.Launch.Cred)
 	cmd.WaitDelay = 5 * time.Second
@@ -673,7 +692,7 @@ func (r *Run) finishExit(runErr error) {
 		if res.Failure != "" {
 			why = res.Failure + " (" + why + ")"
 		}
-		if tail := clip([]byte(core.RedactMCPCallbacks(r.stderr.String()))); tail != "" {
+		if tail := stderrTail(r.stderr.String(), r.secrets); tail != "" {
 			why += "; stderr: " + tail
 		}
 		res.Answer, res.Answers, res.Failure = "", nil, why
@@ -966,6 +985,13 @@ func joinWarnings(a, b string) string {
 		return b
 	}
 	return a + "; " + b
+}
+
+// stderrTail is a failed process's stderr for its failure text: callbacks
+// and bearers redacted from the whole text first, then clipped, so a cut
+// can never leave part of a secret behind.
+func stderrTail(stderr string, secrets []string) string {
+	return clip([]byte(redactBearers(core.RedactMCPCallbacks(stderr), secrets)))
 }
 
 func clip(b []byte) string {

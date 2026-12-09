@@ -113,7 +113,7 @@ func TestEmployeeLiveAndScheduledNativeBearer(t *testing.T) {
 		}
 		switch spec.Harness {
 		case "claude", "omp":
-			if err := writeEmployeeJSON(dir, "mcp.json", mcpCatalog(servers, "http"), spec.Launch); err != nil {
+			if err := writeTestJSON(dir, "mcp.json", mcpCatalog(servers, "http"), spec.Launch); err != nil {
 				clean()
 				t.Fatal(err)
 			}

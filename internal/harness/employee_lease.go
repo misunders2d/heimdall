@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,33 +37,13 @@ var ownerHome = "/root"
 // employeeLeaseLimit is the model lease and employee process limit.
 const employeeLeaseLimit = 25 * time.Minute
 
-// newEmployeeLease makes the disposable directory, root-created then handed
-// to the employee uid without following a planted symlink.
-func newEmployeeLease(l Launch, engine string) (string, func(), error) {
+// newEmployeeLease makes the disposable directory: root-owned 0700 and
+// pinned while root fills it (employee_leasedir.go).
+func newEmployeeLease(l Launch, engine string) (*leaseDir, error) {
 	if os.Getuid() != 0 || l.Cred == nil || l.Cred.Uid == 0 || l.Home == ownerHome || l.Home == "/root" {
-		return "", nil, errors.New("employee " + engine + " requires the root broker and a separate non-root uid")
+		return nil, errors.New("employee " + engine + " requires the root broker and a separate non-root uid")
 	}
-	parent := filepath.Join(l.Home, employeeLeaseParents[0])
-	if err := privateMCPDir(parent, l); err != nil {
-		return "", nil, errors.New("employee agent root unavailable")
-	}
-	dir, err := os.MkdirTemp(parent, engine+"-")
-	if err != nil {
-		return "", nil, err
-	}
-	if err = chownEmployeeAgent(dir, l); err != nil {
-		os.RemoveAll(dir)
-		return "", nil, err
-	}
-	return dir, func() { os.RemoveAll(dir) }, nil
-}
-
-// linkEmployee makes an employee-owned symlink without following one.
-func linkEmployee(target, link string, l Launch) error {
-	if err := os.Symlink(target, link); err != nil {
-		return err
-	}
-	return os.Lchown(link, int(l.Cred.Uid), int(l.Cred.Gid))
+	return newLeaseDir(l, employeeLeaseParents[0], engine+"-")
 }
 
 // prepareEmployeeTurn makes an employee turn's disposable lease: Pi's agent
@@ -111,10 +92,12 @@ func prepareEmployeeLease(ctx context.Context, spec Spec, env []string, servers 
 		return nil, nil, "", nil, err
 	}
 	l := spec.Launch
-	dir, cleanup, err := newEmployeeLease(l, spec.Harness)
+	d, err := newEmployeeLease(l, spec.Harness)
 	if err != nil {
 		return nil, nil, "", nil, err
 	}
+	defer d.close()
+	cleanup := d.remove
 	ok := false
 	defer func() {
 		if !ok {
@@ -122,23 +105,30 @@ func prepareEmployeeLease(ctx context.Context, spec Spec, env []string, servers 
 		}
 	}()
 	var args []string
+	// The lease becomes the employee's once filled; AGY's stays root's
+	// (agyLease): only its app data and tmp are the employee's.
+	uid, perm := int(l.Cred.Uid), os.FileMode(0700)
 	switch spec.Harness {
 	case "claude":
-		env, err = claudeLease(dir, l, spec.Session, env, servers, time.Now())
+		env, err = claudeLease(d, l, spec.Session, env, servers, time.Now())
 	case "codex":
-		env, err = codexLease(dir, l, env, servers, time.Now())
+		env, err = codexLease(d, l, env, servers, time.Now())
 	case "omp":
-		env, args, err = ompLease(ctx, dir, l, env, servers, time.Now())
+		env, args, err = ompLease(ctx, d, l, env, servers, time.Now())
 	case "agy":
-		env, err = agyLease(ctx, dir, l, env, servers, time.Now())
+		env, err = agyLease(ctx, d, l, env, servers, time.Now())
+		uid, perm = -1, 0750
 	default:
 		err = errors.New("employee harness unsupported")
+	}
+	if err == nil {
+		err = d.handOver(uid, int(l.Cred.Gid), perm)
 	}
 	if err != nil {
 		return nil, nil, "", nil, err
 	}
 	ok = true
-	return env, args, dir, cleanup, nil
+	return env, args, d.path, cleanup, nil
 }
 
 func mcpCatalog(servers []employeeServer, typ string) map[string]any {
@@ -156,7 +146,7 @@ func claudeProjectSlug(dir string) string {
 	return regexp.MustCompile(`[^A-Za-z0-9]`).ReplaceAllString(dir, "-")
 }
 
-func claudeLease(dir string, l Launch, sess Session, env []string, servers []employeeServer, now time.Time) ([]string, error) {
+func claudeLease(d *leaseDir, l Launch, sess Session, env []string, servers []employeeServer, now time.Time) ([]string, error) {
 	var owner struct {
 		OAuth struct {
 			Access       string   `json:"accessToken"`
@@ -175,17 +165,18 @@ func claudeLease(dir string, l Launch, sess Session, env []string, servers []emp
 	// Access only: no refresh token. The real expiry stays, so Claude never
 	// tries an early refresh it cannot perform.
 	cred := map[string]any{"claudeAiOauth": map[string]any{"accessToken": owner.OAuth.Access, "refreshToken": "", "expiresAt": owner.OAuth.Expires, "scopes": owner.OAuth.Scopes, "subscriptionType": owner.OAuth.Subscription}}
-	if err = writeEmployeeJSON(dir, ".credentials.json", cred, l); err != nil {
+	uid, gid := int(l.Cred.Uid), int(l.Cred.Gid)
+	if err = writeEmployeeJSON(d.root, ".credentials.json", cred, l); err != nil {
 		return nil, err
 	}
 	if len(servers) > 0 {
-		if err = writeEmployeeJSON(dir, "mcp.json", mcpCatalog(servers, "http"), l); err != nil {
+		if err = writeEmployeeJSON(d.root, "mcp.json", mcpCatalog(servers, "http"), l); err != nil {
 			return nil, err
 		}
 	}
 	// No CLAUDE.md: settings sources are off, and Start always carries the
 	// shared AGENTS.md in the system prompt, once.
-	if err = linkEmployee(SharedRoot+"/skills", filepath.Join(dir, "skills"), l); err != nil {
+	if err = linkEmployee(d.root, SharedRoot+"/skills", "skills", uid, gid); err != nil {
 		return nil, err
 	}
 	// Transcripts outlive the lease: each turn's new cwd points at the
@@ -198,18 +189,14 @@ func claudeLease(dir string, l Launch, sess Session, env []string, servers []emp
 		if err = privateMCPDir(store, l); err != nil {
 			return nil, errors.New("employee Claude session store unavailable")
 		}
-		projects := filepath.Join(dir, "projects")
-		if err = os.Mkdir(projects, 0700); err != nil {
+		if err = employeeSubdir(d.root, "projects", uid, gid, 0700); err != nil {
 			return nil, err
 		}
-		if err = os.Lchown(projects, int(l.Cred.Uid), int(l.Cred.Gid)); err != nil {
-			return nil, err
-		}
-		if err = linkEmployee(store, filepath.Join(projects, claudeProjectSlug(l.Dir)), l); err != nil {
+		if err = linkEmployee(d.root, store, filepath.Join("projects", claudeProjectSlug(l.Dir)), uid, gid); err != nil {
 			return nil, err
 		}
 	}
-	env = setEnv(env, "CLAUDE_CONFIG_DIR", dir)
+	env = setEnv(env, "CLAUDE_CONFIG_DIR", d.path)
 	return setEnv(env, "ENABLE_CLAUDEAI_MCP_SERVERS", "false"), nil
 }
 
@@ -229,7 +216,7 @@ func jwtExpiry(token string) (time.Time, bool) {
 	return time.Unix(claims.Exp, 0), true
 }
 
-func codexLease(dir string, l Launch, env []string, servers []employeeServer, now time.Time) ([]string, error) {
+func codexLease(d *leaseDir, l Launch, env []string, servers []employeeServer, now time.Time) ([]string, error) {
 	var owner struct {
 		Mode   string `json:"auth_mode"`
 		Tokens struct {
@@ -250,10 +237,11 @@ func codexLease(dir string, l Launch, env []string, servers []employeeServer, no
 	if owner.Mode != "" {
 		auth["auth_mode"] = owner.Mode
 	}
-	if err = writeEmployeeJSON(dir, "auth.json", auth, l); err != nil {
+	uid, gid := int(l.Cred.Uid), int(l.Cred.Gid)
+	if err = writeEmployeeJSON(d.root, "auth.json", auth, l); err != nil {
 		return nil, err
 	}
-	if err = linkEmployee(SharedRoot+"/AGENTS.md", filepath.Join(dir, "AGENTS.md"), l); err != nil {
+	if err = linkEmployee(d.root, SharedRoot+"/AGENTS.md", "AGENTS.md", uid, gid); err != nil {
 		return nil, err
 	}
 	// Rollouts outlive the lease so thread/resume finds them.
@@ -261,10 +249,10 @@ func codexLease(dir string, l Launch, env []string, servers []employeeServer, no
 	if err = privateMCPDir(sessions, l); err != nil {
 		return nil, errors.New("employee Codex session store unavailable")
 	}
-	if err = linkEmployee(sessions, filepath.Join(dir, "sessions"), l); err != nil {
+	if err = linkEmployee(d.root, sessions, "sessions", uid, gid); err != nil {
 		return nil, err
 	}
-	env = setEnv(env, "CODEX_HOME", dir)
+	env = setEnv(env, "CODEX_HOME", d.path)
 	for _, s := range servers {
 		env = setEnv(env, codexTokenEnv(s.Name), s.Token)
 	}
@@ -314,53 +302,131 @@ func ompEmployeeSettings(home string) map[string]any {
 	}
 }
 
-func ompLease(ctx context.Context, dir string, l Launch, env []string, servers []employeeServer, now time.Time) ([]string, []string, error) {
+func ompLease(ctx context.Context, d *leaseDir, l Launch, env []string, servers []employeeServer, now time.Time) ([]string, []string, error) {
 	auth, settings, err := employeePiSnapshot(filepath.Join(ownerHome, ".pi", "agent"), now)
 	if err != nil {
 		return nil, nil, errors.New(strings.Replace(err.Error(), "employee Pi", "employee OMP", 1))
 	}
-	env = setEnv(env, "PI_CODING_AGENT_DIR", dir)
 	// MCP comes only from this lease's mcp.json: no project .mcp.json or
 	// .omp/mcp.json and no other tool's config (checked on OMP 19.2.1).
-	if err = writeEmployeeJSON(dir, "config.yml", ompEmployeeSettings(l.Home), l); err != nil {
+	cfg := ompEmployeeSettings(l.Home)
+	if err = writeEmployeeJSON(d.root, "config.yml", cfg, l); err != nil {
 		return nil, nil, err
 	}
-	initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(initCtx, l.Path, "config", "list")
-	cmd.Dir, cmd.Env = l.Dir, env
-	setProcAttr(cmd, l.Cred)
-	if cmd.Run() != nil {
-		return nil, nil, errors.New("employee OMP: agent directory initialisation failed")
-	}
-	db := filepath.Join(dir, "agent.db")
-	if st, err := os.Lstat(db); err != nil || !st.Mode().IsRegular() || !ownedOnce(st, l.Cred.Uid) {
-		return nil, nil, errors.New("employee OMP: agent database is unsafe")
-	}
 	data, _ := json.Marshal(map[string]any{"access": auth.Access, "refresh": "", "expires": auth.Expires, "accountId": auth.AccountID})
-	conn, err := sql.Open("sqlite", "file:"+db+"?_pragma=busy_timeout(5000)")
-	if err == nil {
-		_, err = conn.ExecContext(ctx, "INSERT INTO auth_credentials(provider, credential_type, data) VALUES('openai-codex', 'oauth', ?)", string(data))
-		conn.Close()
-	}
+	db, err := ompSeededDB(ctx, l, env, cfg, string(data))
 	if err != nil {
-		return nil, nil, errors.New("employee OMP: model lease could not be written")
+		return nil, nil, err
+	}
+	uid, gid := int(l.Cred.Uid), int(l.Cred.Gid)
+	if err = writeEmployeeFile(d.root, "agent.db", db, uid, gid, 0600); err != nil {
+		return nil, nil, err
 	}
 	if len(servers) > 0 {
-		if err = writeEmployeeJSON(dir, "mcp.json", mcpCatalog(servers, "http"), l); err != nil {
+		if err = writeEmployeeJSON(d.root, "mcp.json", mcpCatalog(servers, "http"), l); err != nil {
 			return nil, nil, err
 		}
 	}
 	for name, target := range map[string]string{"AGENTS.md": SharedRoot + "/AGENTS.md", "skills": SharedRoot + "/skills"} {
-		if err = linkEmployee(target, filepath.Join(dir, name), l); err != nil {
+		if err = linkEmployee(d.root, target, name, uid, gid); err != nil {
 			return nil, nil, err
 		}
 	}
+	env = setEnv(env, "PI_CODING_AGENT_DIR", d.path)
 	var args []string
 	if m, _ := settings["defaultModel"].(string); m != "" {
 		args = append(args, "--model", "openai-codex/"+m)
 	}
 	return env, args, nil
+}
+
+// ompDBLimit bounds the agent.db an OMP initialisation may hand back.
+const ompDBLimit = 64 << 20
+
+// ompSeededDB is OMP's own agent.db with the access-only lease credential
+// inserted. OMP makes its schema itself (`omp config list`, as the employee
+// uid), in a separate employee-owned directory, so the lease stays root's
+// until it is filled. Root copies the database out through a pinned
+// handle (a regular file the employee uid owns, one link), inserts in a
+// root-private scratch copy (never by a pathname under the employee home,
+// so no planted symlink, journal or WAL there is followed), and returns it.
+func ompSeededDB(ctx context.Context, l Launch, env []string, cfg map[string]any, credential string) ([]byte, error) {
+	failed := errors.New("employee OMP: agent directory initialisation failed")
+	seed, err := newLeaseDir(l, employeeLeaseParents[0], "omp-init-")
+	if err != nil {
+		return nil, failed
+	}
+	defer seed.remove()
+	defer seed.close()
+	if err = writeEmployeeJSON(seed.root, "config.yml", cfg, l); err != nil {
+		return nil, failed
+	}
+	if err = seed.handOver(int(l.Cred.Uid), int(l.Cred.Gid), 0700); err != nil {
+		return nil, failed
+	}
+	initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(initCtx, l.Path, "config", "list")
+	cmd.Dir, cmd.Env = l.Dir, setEnv(slices.Clone(env), "PI_CODING_AGENT_DIR", seed.path)
+	setProcAttr(cmd, l.Cred)
+	if cmd.Run() != nil {
+		return nil, failed
+	}
+	bad := errors.New("employee OMP: agent database is unsafe")
+	db, err := readEmployeeFile(seed.root, "agent.db", l.Cred.Uid, ompDBLimit)
+	if err != nil {
+		return nil, bad
+	}
+	wal, err := readEmployeeFile(seed.root, "agent.db-wal", l.Cred.Uid, ompDBLimit)
+	if errors.Is(err, fs.ErrNotExist) {
+		wal, err = nil, nil
+	}
+	if err != nil {
+		return nil, bad
+	}
+	scratch, err := os.MkdirTemp("", "heimdall-omp-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(scratch)
+	path := filepath.Join(scratch, "agent.db")
+	if err = os.WriteFile(path, db, 0600); err != nil {
+		return nil, err
+	}
+	if wal != nil {
+		if err = os.WriteFile(path+"-wal", wal, 0600); err != nil {
+			return nil, err
+		}
+	}
+	written := errors.New("employee OMP: model lease could not be written")
+	// trusted_schema off and no triggers: a database the employee uid wrote
+	// runs no SQL of its own on root's insert.
+	conn, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)&_pragma=trusted_schema(0)")
+	if err != nil {
+		return nil, written
+	}
+	var triggers int
+	err = conn.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'").Scan(&triggers)
+	if err == nil && triggers != 0 {
+		err = bad
+	}
+	if err == nil {
+		_, err = conn.ExecContext(ctx, "INSERT INTO auth_credentials(provider, credential_type, data) VALUES('openai-codex', 'oauth', ?)", credential)
+	}
+	if err == nil {
+		_, err = conn.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	}
+	if e := conn.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return nil, written
+	}
+	// Everything must be in agent.db itself: the lease gets no WAL.
+	if st, err := os.Stat(path + "-wal"); err == nil && st.Size() > 0 {
+		return nil, written
+	}
+	return os.ReadFile(path)
 }
 
 // agyAppDir is the --app-data-dir an AGY lease runs with: agy acp reads
@@ -382,7 +448,8 @@ type agyRenewal struct {
 	source                    [sha256.Size]byte
 }
 
-// agyRenewMu serializes renewals and owner write-backs across turns.
+// agyRenewMu serializes renewals and owner write-backs across turns (and
+// agyRenewLock across Heimdall processes).
 var (
 	agyRenewMu sync.Mutex
 	agyRenewed *agyRenewal
@@ -480,8 +547,9 @@ var agyRenew = func(ctx context.Context, bin string, owner []byte) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	// Renewals run one at a time (agyRenewMu): any scratch here was left by
-	// a crash and still holds a refresh token copy.
+	// Renewals run one at a time (agyRenewMu, and agyRenewLock across
+	// processes): any scratch here was left by a crash and still holds a
+	// refresh token copy.
 	parent := filepath.Join(ownerHome, ".gemini")
 	if left, _ := filepath.Glob(filepath.Join(parent, "heimdall-renew-*")); len(left) > 0 {
 		for _, d := range left {
@@ -541,6 +609,11 @@ func agyOwnerLogin(ctx context.Context, now time.Time) (map[string]any, error) {
 	}
 	agyRenewMu.Lock()
 	defer agyRenewMu.Unlock()
+	unlock, err := agyRenewLock(ctx)
+	if err != nil {
+		return nil, refused
+	}
+	defer unlock()
 	if n := time.Now(); n.After(now) {
 		now = n
 	}
@@ -572,7 +645,20 @@ func agyOwnerLogin(ctx context.Context, now time.Time) (map[string]any, error) {
 		// dead, so the renewed login replaces the owner's file (even one too
 		// short for a lease), or the owner's own agy is signed out. Never
 		// the copy with the forged expiry: it must hold a live access token.
-		if _, live := readAgyLogin(renewed, time.Now().Add(-employeeLeaseLimit-5*time.Minute)); !live || agyWriteBack(owner, renewed) != nil {
+		if _, live := readAgyLogin(renewed, time.Now().Add(-employeeLeaseLimit-5*time.Minute)); !live {
+			return nil, refused
+		}
+		if err = agyWriteBack(owner, renewed); err != nil {
+			// The owner's own agy signed in or renewed meanwhile: its file
+			// stands. A login there that outlives the lease is used as is
+			// (this renewal is dropped, never cached); else refused.
+			if errors.Is(err, errAgyOwnerChanged) {
+				if current, e := os.ReadFile(agyTokenFile()); e == nil {
+					if login, ok := readAgyLogin(current, now); ok {
+						return login, nil
+					}
+				}
+			}
 			return nil, refused
 		}
 		source = rotated // keyed on the new token
@@ -590,15 +676,43 @@ func agyOwnerLogin(ctx context.Context, now time.Time) (map[string]any, error) {
 	return login, nil
 }
 
+// errAgyOwnerChanged: the owner's login changed while it was renewed.
+var errAgyOwnerChanged = errors.New("owner AGY login changed during the renewal")
+
+// agyRenewLock takes the cross-process renewal lock: an exclusive flock on
+// <owner home>/.gemini/.heimdall-agy-renew.lock (0600, never removed), so
+// two Heimdall processes never renew or write back at once. agy itself does
+// not take it: the owner's own agy can still renew meanwhile, which
+// agyWriteBack's compare narrows (never clobbers) but cannot close.
+func agyRenewLock(ctx context.Context) (func(), error) {
+	path := filepath.Join(ownerHome, ".gemini", ".heimdall-agy-renew.lock")
+	fd, err := syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { syscall.Flock(fd, syscall.LOCK_UN); f.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) || ctx.Err() != nil || time.Now().After(deadline) {
+			f.Close()
+			return nil, errors.New("owner AGY renewal lock unavailable")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // agyWriteBack replaces the owner's login with renewed (validated by the
 // caller: an access token outliving a lease, so never the copy with the
-// forged past expiry) through a 0600 temp file and a rename in the same
-// directory, only while the owner's file is still what was renewed from.
+// forged past expiry): a 0600 temp file in the same directory, written,
+// synced and closed first; then, only if the owner's file is still what was
+// renewed from (read again right before), renamed over it. A changed owner
+// file is never clobbered (errAgyOwnerChanged).
 func agyWriteBack(owner, renewed []byte) error {
 	file := agyTokenFile()
-	if now, err := os.ReadFile(file); err != nil || !bytes.Equal(now, owner) {
-		return errors.New("owner AGY login changed during the renewal")
-	}
 	tmp, err := os.CreateTemp(filepath.Dir(file), ".heimdall-token-")
 	if err != nil {
 		return err
@@ -614,6 +728,9 @@ func agyWriteBack(owner, renewed []byte) error {
 	}
 	if err != nil {
 		return err
+	}
+	if now, err := os.ReadFile(file); err != nil || !bytes.Equal(now, owner) {
+		return errAgyOwnerChanged
 	}
 	return os.Rename(tmp.Name(), file)
 }
@@ -701,14 +818,6 @@ func agyEmployeeSettings(dir string, l Launch, servers []employeeServer) map[str
 	return map[string]any{"toolPermission": "request-review", "allowNonWorkspaceAccess": false, "permissions": map[string]any{"allow": allow, "deny": deny}}
 }
 
-// employeeSubdir makes an employee-owned 0700 directory inside a lease.
-func employeeSubdir(path string, l Launch) error {
-	if err := os.Mkdir(path, 0700); err != nil {
-		return err
-	}
-	return os.Lchown(path, int(l.Cred.Uid), int(l.Cred.Gid))
-}
-
 // agyEmployeeAgent is the restricted agent employee AGY runs as (--agent).
 const agyEmployeeAgent = "heimdall-employee"
 
@@ -731,20 +840,6 @@ tools:
 ---
 `
 
-// writeEmployeeFile writes a new employee-owned 0600 file, never following
-// or replacing one.
-func writeEmployeeFile(dir, name string, data []byte, l Launch) error {
-	f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err = f.Write(data); err != nil {
-		return err
-	}
-	return f.Chown(int(l.Cred.Uid), int(l.Cred.Gid))
-}
-
 // agyLease makes employee AGY's --gemini-dir: the owner's access-only login,
 // settings, the restricted agent, the PreToolUse guard and the shared
 // skills. MCP servers are never written here: they go in-band in
@@ -753,23 +848,48 @@ func writeEmployeeFile(dir, name string, data []byte, l Launch) error {
 // this lease and goes with it when the turn ends: employees share one uid,
 // and no bearer outlives its turn on disk. Employee AGY turns therefore
 // never resume (Start).
-func agyLease(ctx context.Context, dir string, l Launch, env []string, servers []employeeServer, now time.Time) ([]string, error) {
+//
+// The controls are immutable to every employee process: the lease itself,
+// config/ (hooks.json, the agent) and settings.json stay root's,
+// group-readable (root:<employee gid>, 0750 directories, 0640 files).
+// Only the app data (antigravity-cli: login, caches, conversations) and
+// tmp (TMPDIR) are the employee's. agy 1.5.27 reads settings.json only
+// from antigravity-cli (strace, Contabo 2026-12-09), so that file sits in
+// an employee-owned directory: the employee uid cannot change it, but
+// could replace it; the Landlock sandbox (agy_sandbox_linux.go) and the
+// restricted agent (no write tools) stand behind that. agy's own writes to
+// config/ (config.json, mcp_config.json, .migrated) fail and it runs on.
+func agyLease(ctx context.Context, d *leaseDir, l Launch, env []string, servers []employeeServer, now time.Time) ([]string, error) {
 	login, err := agyOwnerLogin(ctx, now)
 	if err != nil {
 		return nil, err
 	}
-	app, config := filepath.Join(dir, agyAppDir), filepath.Join(dir, "config")
-	agents := filepath.Join(config, "agents")
-	agent := filepath.Join(agents, agyEmployeeAgent)
-	for _, d := range []string{app, filepath.Join(app, "conversations"), config, agents, agent} {
-		if err = employeeSubdir(d, l); err != nil {
+	uid, gid := int(l.Cred.Uid), int(l.Cred.Gid)
+	agent := filepath.Join("config", "agents", agyEmployeeAgent)
+	for _, sub := range []struct {
+		name string
+		uid  int
+		perm os.FileMode
+	}{
+		{agyAppDir, uid, 0700},
+		{filepath.Join(agyAppDir, "conversations"), uid, 0700},
+		{"tmp", uid, 0700},
+		{"config", -1, 0750},
+		{filepath.Join("config", "agents"), -1, 0750},
+		{agent, -1, 0750},
+	} {
+		if err = employeeSubdir(d.root, sub.name, sub.uid, gid, sub.perm); err != nil {
 			return nil, err
 		}
 	}
-	if err = writeEmployeeJSON(app, "antigravity-oauth-token", login, l); err != nil {
+	if err = writeEmployeeJSON(d.root, filepath.Join(agyAppDir, "antigravity-oauth-token"), login, l); err != nil {
 		return nil, err
 	}
-	if err = writeEmployeeJSON(app, "settings.json", agyEmployeeSettings(dir, l, servers), l); err != nil {
+	settings, err := json.Marshal(agyEmployeeSettings(d.path, l, servers))
+	if err != nil {
+		return nil, err
+	}
+	if err = writeEmployeeFile(d.root, filepath.Join(agyAppDir, "settings.json"), settings, -1, gid, 0640); err != nil {
 		return nil, err
 	}
 	executable, err := employeeHookBinary()
@@ -777,18 +897,24 @@ func agyLease(ctx context.Context, dir string, l Launch, env []string, servers [
 		return nil, err
 	}
 	command := "'" + strings.ReplaceAll(executable, "'", "'\\''") + "' hook agy-employee-guard"
-	hooks := map[string]any{"hooks": map[string]any{"PreToolUse": []any{map[string]any{"matcher": ".*", "hooks": []any{map[string]any{"type": "command", "command": command, "timeout": 5}}}}}}
-	if err = writeEmployeeJSON(config, "hooks.json", hooks, l); err != nil {
+	hooks, err := json.Marshal(map[string]any{"hooks": map[string]any{"PreToolUse": []any{map[string]any{"matcher": ".*", "hooks": []any{map[string]any{"type": "command", "command": command, "timeout": 5}}}}}})
+	if err != nil {
 		return nil, err
 	}
-	if err = writeEmployeeFile(agent, "agent.md", []byte(agyEmployeeAgentMD), l); err != nil {
+	if err = writeEmployeeFile(d.root, filepath.Join("config", "hooks.json"), hooks, -1, gid, 0640); err != nil {
 		return nil, err
 	}
-	if err = linkEmployee(SharedRoot+"/skills", filepath.Join(config, "skills"), l); err != nil {
+	if err = writeEmployeeFile(d.root, filepath.Join(agent, "agent.md"), []byte(agyEmployeeAgentMD), -1, gid, 0640); err != nil {
 		return nil, err
 	}
-	// Read by the guard: the lease whose cached MCP schemas it may admit.
-	return setEnv(env, "HEIMDALL_AGY_LEASE", dir), nil
+	if err = linkEmployee(d.root, SharedRoot+"/skills", filepath.Join("config", "skills"), -1, gid); err != nil {
+		return nil, err
+	}
+	// Read by the guard (the lease whose cached MCP schemas it may admit)
+	// and the sandbox (agy_sandbox_linux.go). agy's temporary files stay in
+	// the lease.
+	env = setEnv(env, "HEIMDALL_AGY_LEASE", d.path)
+	return setEnv(env, "TMPDIR", filepath.Join(d.path, "tmp")), nil
 }
 
 // employeeRuntimePreflight fails a turn whose engine the employee uid could

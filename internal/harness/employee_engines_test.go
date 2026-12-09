@@ -152,6 +152,28 @@ func leaseLaunch(t *testing.T) (Launch, string) {
 	return l, dir
 }
 
+// testLeaseDir pins a test lease directory, as newLeaseDir does.
+func testLeaseDir(t *testing.T, dir string) *leaseDir {
+	t.Helper()
+	os.Chmod(dir, 0700) // t.TempDir's are 0755
+	d, err := openLeaseDir(filepath.Dir(dir), filepath.Base(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.close)
+	return d
+}
+
+// writeTestJSON writes an employee JSON file into dir through a root.
+func writeTestJSON(dir, name string, value any, l Launch) error {
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	return writeEmployeeJSON(r, name, value, l)
+}
+
 func readJSONFile(t *testing.T, path string) string {
 	t.Helper()
 	raw, err := os.ReadFile(path)
@@ -171,7 +193,7 @@ func TestClaudeLeaseAccessOnly(t *testing.T) {
 	cred, _ := json.Marshal(map[string]any{"claudeAiOauth": map[string]any{"accessToken": "OWNER_ACCESS", "refreshToken": "OWNER_REFRESH", "expiresAt": now.Add(2 * time.Hour).UnixMilli(), "scopes": []string{"user:inference"}}})
 	os.WriteFile(filepath.Join(ownerHome, ".claude", ".credentials.json"), cred, 0600)
 	sess := Session{ID: "0b3c9e1a-1111-2222-3333-444455556666", Resume: true}
-	env, err := claudeLease(dir, l, sess, nil, engineServers, now)
+	env, err := claudeLease(testLeaseDir(t, dir), l, sess, nil, engineServers, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +238,7 @@ func TestClaudeLeaseAccessOnly(t *testing.T) {
 	// An owner token that could expire mid-turn is never leased.
 	cred, _ = json.Marshal(map[string]any{"claudeAiOauth": map[string]any{"accessToken": "OWNER_ACCESS", "expiresAt": now.Add(10 * time.Minute).UnixMilli()}})
 	os.WriteFile(filepath.Join(ownerHome, ".claude", ".credentials.json"), cred, 0600)
-	if _, err = claudeLease(t.TempDir(), l, Session{}, nil, nil, now); err == nil {
+	if _, err = claudeLease(testLeaseDir(t, t.TempDir()), l, Session{}, nil, nil, now); err == nil {
 		t.Fatal("near-expiry owner token leased")
 	}
 }
@@ -232,7 +254,7 @@ func TestCodexLeaseAccessOnly(t *testing.T) {
 	os.MkdirAll(filepath.Join(ownerHome, ".codex"), 0700)
 	auth, _ := json.Marshal(map[string]any{"auth_mode": "chatgpt", "tokens": map[string]any{"id_token": fakeJWT(now.Add(time.Hour)), "access_token": fakeJWT(now.Add(2 * time.Hour)), "refresh_token": "OWNER_REFRESH", "account_id": "acct"}})
 	os.WriteFile(filepath.Join(ownerHome, ".codex", "auth.json"), auth, 0600)
-	env, err := codexLease(dir, l, nil, engineServers[:1], now)
+	env, err := codexLease(testLeaseDir(t, dir), l, nil, engineServers[:1], now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +270,7 @@ func TestCodexLeaseAccessOnly(t *testing.T) {
 	}
 	auth, _ = json.Marshal(map[string]any{"tokens": map[string]any{"id_token": "x", "access_token": fakeJWT(now.Add(5 * time.Minute))}})
 	os.WriteFile(filepath.Join(ownerHome, ".codex", "auth.json"), auth, 0600)
-	if _, err = codexLease(t.TempDir(), l, nil, nil, now); err == nil {
+	if _, err = codexLease(testLeaseDir(t, t.TempDir()), l, nil, nil, now); err == nil {
 		t.Fatal("near-expiry owner token leased")
 	}
 }
@@ -261,8 +283,10 @@ func TestOMPLeaseAccessOnly(t *testing.T) {
 	raw, _ := json.Marshal(map[string]employeeAccess{"openai-codex": {Type: "oauth", Access: "OWNER_ACCESS", Refresh: "OWNER_REFRESH", Expires: now.Add(time.Hour).UnixMilli(), AccountID: "acct"}})
 	os.WriteFile(filepath.Join(agent, "auth.json"), raw, 0600)
 	os.WriteFile(filepath.Join(agent, "settings.json"), []byte(`{"defaultProvider":"openai-codex","defaultModel":"fixture"}`), 0600)
-	// A stand-in for `omp config list`, which creates OMP's own schema.
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "agent.db"))
+	// A stand-in for `omp config list`, which creates OMP's own schema in
+	// the directory it is given (a separate employee-owned one).
+	template := filepath.Join(t.TempDir(), "agent.db")
+	db, err := sql.Open("sqlite", "file:"+template)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,9 +295,13 @@ func TestOMPLeaseAccessOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.Path = filepath.Join(t.TempDir(), "omp")
-	os.WriteFile(l.Path, []byte("#!/bin/sh\n[ \"$1 $2\" = \"config list\" ] && [ -n \"$PI_CODING_AGENT_DIR\" ]\n"), 0700)
-	env, args, err := ompLease(context.Background(), dir, l, nil, engineServers[:1], now)
+	fakeOMP := func(action string) string {
+		path := filepath.Join(t.TempDir(), "omp")
+		os.WriteFile(path, []byte("#!/bin/sh\n[ \"$1 $2\" = \"config list\" ] && [ -n \"$PI_CODING_AGENT_DIR\" ] && [ -f \"$PI_CODING_AGENT_DIR/config.yml\" ] && "+action+"\n"), 0700)
+		return path
+	}
+	l.Path = fakeOMP("cp '" + template + "' \"$PI_CODING_AGENT_DIR/agent.db\"")
+	env, args, err := ompLease(context.Background(), testLeaseDir(t, dir), l, nil, engineServers[:1], now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,12 +360,28 @@ func TestOMPLeaseAccessOnly(t *testing.T) {
 			t.Fatal("OMP MCP discovery provider left on:", p)
 		}
 	}
-	// A planted agent.db symlink is refused.
-	dir2 := filepath.Join(l.Home, "lease2")
-	os.Mkdir(dir2, 0700)
-	os.Symlink(filepath.Join(ownerHome, ".pi", "agent", "auth.json"), filepath.Join(dir2, "agent.db"))
-	if _, _, err = ompLease(context.Background(), dir2, l, nil, nil, now); err == nil {
-		t.Fatal("symlinked agent.db accepted")
+	// The schema was made outside the lease, and that directory is gone.
+	if left, _ := filepath.Glob(filepath.Join(l.Home, employeeLeaseParents[0], "omp-init-*")); len(left) != 0 {
+		t.Fatal("OMP initialisation directory left", left)
+	}
+	// A planted agent.db symlink, or a database with a trigger of its own,
+	// is refused.
+	link := filepath.Join(ownerHome, ".pi", "agent", "auth.json")
+	trig := filepath.Join(t.TempDir(), "agent.db")
+	db, _ = sql.Open("sqlite", "file:"+trig)
+	_, err = db.Exec("CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT, credential_type TEXT, data TEXT); CREATE TABLE leak (data TEXT); CREATE TRIGGER t AFTER INSERT ON auth_credentials BEGIN INSERT INTO leak VALUES (new.data); END")
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"ln -s '" + link + "' \"$PI_CODING_AGENT_DIR/agent.db\"", "cp '" + trig + "' \"$PI_CODING_AGENT_DIR/agent.db\"", "true"} {
+		l.Path = fakeOMP(action)
+		dir2 := filepath.Join(l.Home, "lease2")
+		os.RemoveAll(dir2)
+		os.Mkdir(dir2, 0700)
+		if _, _, err = ompLease(context.Background(), testLeaseDir(t, dir2), l, nil, nil, now); err == nil {
+			t.Fatal("unsafe agent.db accepted:", action)
+		}
 	}
 }
 

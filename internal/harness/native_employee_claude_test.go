@@ -118,7 +118,7 @@ func TestNativeEmployeeClaudeMCP(t *testing.T) {
 	employeeHookBinary = func() (string, error) { return wrapper, nil }
 	t.Cleanup(func() { employeeHookBinary = oldHook })
 	servers := []employeeServer{{Name: "mellanni", URL: mcp.URL, Token: "synthetic"}}
-	if err := writeEmployeeJSON(lease, "mcp.json", mcpCatalog(servers, "http"), l); err != nil {
+	if err := writeTestJSON(lease, "mcp.json", mcpCatalog(servers, "http"), l); err != nil {
 		t.Fatal(err)
 	}
 	policy, err := employeeArgs("claude", l, servers, lease)
