@@ -11,9 +11,9 @@ import (
 )
 
 // Thinking is the thinking level a harness is configured with under the
-// launch's home, or "" when it is not known: no such file or key, an
-// unreadable file, or a harness whose level is not read (agy). Agents
-// change their own level by editing these files; Heimdall only reads them.
+// launch's home, or "" when it is not known: no such file or key, or an
+// unreadable file. Agents change their own level by editing these files;
+// Heimdall only reads them.
 func Thinking(name string, l Launch) string {
 	var level string
 	switch name {
@@ -25,6 +25,8 @@ func Thinking(name string, l Launch) string {
 		level = piThinking(filepath.Join(configDir(l, "PI_CODING_AGENT_DIR", filepath.Join(".pi", "agent")), "settings.json"))
 	case "omp":
 		_, level = ompDefault(l)
+	case "agy":
+		_, level = agyDefault(l)
 	}
 	if len(level) > 32 || strings.TrimLeft(level, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != "" {
 		return "" // shown in chat as is: one plain word only
@@ -36,8 +38,9 @@ func Thinking(name string, l Launch) string {
 // or "" when not set there (the harness then uses its own default): Codex
 // config.toml top-level `model`, Claude settings.json `model`, Pi
 // settings.json "<defaultProvider>/<defaultModel>", OMP config.yml
-// modelRoles.default (without its thinking suffix). Like Thinking, it only
-// reads the files the agents themselves edit.
+// modelRoles.default (without its thinking suffix), AGY
+// ~/.gemini/antigravity-cli/settings.json `model` (without its effort suffix).
+// Like Thinking, it only reads the files the agents themselves edit.
 func Model(name string, l Launch) string {
 	var model string
 	switch name {
@@ -55,11 +58,64 @@ func Model(name string, l Launch) string {
 		}
 	case "omp":
 		model, _ = ompDefault(l)
+	case "agy":
+		model, _ = agyDefault(l)
 	}
-	if len(model) > 64 || strings.TrimLeft(model, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.:/[]") != "" {
-		return "" // shown in chat as is: one plain token only
+	allowed := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.:/[]"
+	if name == "agy" {
+		allowed += " ()"
+		if model != strings.TrimSpace(model) || strings.Contains(model, "  ") {
+			return ""
+		}
+	}
+	if len(model) > 64 || strings.TrimLeft(model, allowed) != "" {
+		return "" // shown in chat as is: one plain token (or AGY display name) only
 	}
 	return model
+}
+
+// agyDefault reads AGY's configured model and effort from
+// <home>/.gemini/antigravity-cli/settings.json. AGY stores display names like
+// "Gemini 4 Neon (High)" or slugs like "gemini-4-neon-high"; a trailing
+// effort token (none|low|medium|high|xhigh|max) is split out as thinking,
+// while non-effort suffixes like "Orchestrator (Neon)" stay part of the name.
+func agyDefault(l Launch) (model, level string) {
+	cfg := readObject(filepath.Join(l.Home, ".gemini", agyAppDir, "settings.json"))
+	if cfg == nil {
+		return "", ""
+	}
+	raw := strings.TrimSpace(jsonString(cfg, "model"))
+	if raw != "" {
+		model = raw
+		switch {
+		case strings.HasSuffix(raw, ")"):
+			if i := strings.LastIndex(raw, " ("); i > 0 {
+				if cand := strings.ToLower(strings.TrimSpace(raw[i+2 : len(raw)-1])); isAgyEffort(cand) {
+					model = strings.TrimSpace(raw[:i])
+					level = cand
+				}
+			}
+		case !strings.Contains(raw, " "):
+			if i := strings.LastIndexByte(raw, '-'); i > 0 {
+				if cand := strings.ToLower(raw[i+1:]); isAgyEffort(cand) {
+					model = raw[:i]
+					level = cand
+				}
+			}
+		}
+	}
+	if explicit := strings.ToLower(strings.TrimSpace(jsonString(cfg, "effort"))); explicit != "" {
+		level = explicit
+	}
+	return model, level
+}
+
+func isAgyEffort(s string) bool {
+	switch s {
+	case "none", "low", "medium", "high", "xhigh", "max":
+		return true
+	}
+	return false
 }
 
 // OMPSessionModel is "<provider>/<model>" of the last assistant message in
