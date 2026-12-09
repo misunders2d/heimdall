@@ -29,7 +29,7 @@ func TestEmployeeLaunchPolicy(t *testing.T) {
 		}
 	}
 	if _, e := employeeArgs("agy", l, nil, ""); e == nil {
-		t.Fatal("employee AGY enabled")
+		t.Fatal("employee AGY launched without its lease")
 	}
 	env := employeeEnv([]string{"MEMENTO_PROCESSING=0"}, Caller{Role: core.RoleEmployee, Capabilities: []string{"scheduler"}}, nil)
 	if envValue(env, "MEMENTO_PROCESSING") != "1" || envValue(env, "PI_RESTRICTED_EXTERNAL_USER") != "1" {

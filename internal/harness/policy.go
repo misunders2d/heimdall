@@ -155,24 +155,25 @@ func (p *Policy) Current() PolicySnapshot {
 	return s
 }
 
-// employeeAgents is the shared AGENTS.md employee Claude carries in its
-// system prompt (its settings sources are off, so it reads no CLAUDE.md).
+// employeeAgents is the shared AGENTS.md employee Claude and AGY carry in
+// their system prompt (neither reads a native instructions file).
 func employeeAgents() (string, error) {
 	text, _, err := readBounded(sharedAgentsPath, maxSharedAgents)
 	if err != nil {
-		return "", errors.New("employee Claude: shared AGENTS.md unavailable: " + err.Error())
+		return "", errors.New("employee: shared AGENTS.md unavailable: " + err.Error())
 	}
 	return text, nil
 }
 
 // sessionRules is the one native session-rules string a launch carries: the
 // owner's policy first (a prefix every conversation shares), then the
-// conversation's Instructions. Employee Claude also carries the shared
-// AGENTS.md ahead of both. AGY takes no policy (its GEMINI.md includes the
-// owner's files); its Instructions go in ACP systemPrompt.append.
+// conversation's Instructions. Employee Claude and AGY also carry the
+// shared AGENTS.md ahead of both. Owner AGY takes no policy (its GEMINI.md
+// includes the owner's files); its Instructions go in ACP
+// systemPrompt.append, as employee AGY's whole rules do.
 func (s Spec) sessionRules() string {
 	var parts []string
-	if s.Harness != "agy" {
+	if s.Harness != "agy" || s.Caller.Role == core.RoleEmployee {
 		parts = append(parts, s.agents, s.Policy.Text)
 	}
 	parts = append(parts, s.Instructions)

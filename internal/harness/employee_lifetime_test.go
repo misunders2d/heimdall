@@ -81,13 +81,18 @@ func gone(t *testing.T, what, dir string) {
 // (preflight, a 25-minute limit, no warm reuse) without root.
 func leaseFixture(t *testing.T) (string, *syntheticLeases, func(name string) Launch) {
 	t.Helper()
-	bin, state := fakeharness.Install(t, "claude", "codex", "omp", "pi")
+	bin, state := fakeharness.Install(t, "claude", "codex", "omp", "pi", "agy")
 	// The employee preflight wants the engine world-readable, as on the hub.
 	for _, d := range []string{filepath.Dir(bin), bin} {
 		if err := os.Chmod(d, 0755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// Employee AGY's preflight wants its guard binary employee-runnable too;
+	// the test binary's build directory is private.
+	oldHook := employeeHookBinary
+	employeeHookBinary = func() (string, error) { return filepath.Join(bin, "agy"), nil }
+	t.Cleanup(func() { employeeHookBinary = oldHook })
 	home := t.TempDir()
 	s := &syntheticLeases{home: home}
 	old := prepareEmployeeTurn
@@ -107,7 +112,7 @@ var employeeCaller = Caller{Role: core.RoleEmployee, Principal: core.Principal{P
 
 func TestEmployeeLeaseRemovedBeforeExited(t *testing.T) {
 	state, leases, launchFor := leaseFixture(t)
-	for _, name := range []string{"claude", "codex", "omp", "pi"} {
+	for _, name := range []string{"claude", "codex", "omp", "pi", "agy"} {
 		t.Run(name, func(t *testing.T) {
 			for _, c := range []struct {
 				what, prompt string
@@ -178,11 +183,11 @@ func waitFile(t *testing.T, path string) {
 // Every error return after the lease exists removes it before Start returns.
 func TestEmployeeLeaseRemovedOnFailedStart(t *testing.T) {
 	_, leases, launchFor := leaseFixture(t)
-	for _, name := range []string{"claude", "codex", "omp", "pi"} {
+	for _, name := range []string{"claude", "codex", "omp", "pi", "agy"} {
 		t.Run(name, func(t *testing.T) {
-			// The session binding fails after the lease (codex binds later,
-			// from its own thread/start answer).
-			if name != "codex" {
+			// The session binding fails after the lease (codex and agy bind
+			// later, from their own thread/start or session/new answer).
+			if name != "codex" && name != "agy" {
 				_, err := Start(context.Background(), Spec{Harness: name, Caller: employeeCaller, Launch: launchFor(name), Prompt: "synthetic", Session: Session{ID: NewSessionID(name)}, SessionOpened: func(string) error { return errors.New("synthetic binding failure") }})
 				if err == nil || !strings.Contains(err.Error(), "synthetic binding failure") {
 					t.Fatalf("binding: %v", err)

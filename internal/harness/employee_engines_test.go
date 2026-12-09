@@ -371,7 +371,7 @@ func TestLeasedEmployeesAreNeverWarm(t *testing.T) {
 		role core.Role
 		cred *syscall.Credential
 		warm bool
-	}{{"omp", core.RoleEmployee, cred, false}, {"claude", core.RoleEmployee, cred, false}, {"codex", core.RoleEmployee, cred, false}, {"pi", core.RoleEmployee, nil, false}, {"claude", core.RoleOwner, cred, true}, {"claude", core.RoleEmployee, nil, true}, {"agy", core.RoleOwner, nil, true}} {
+	}{{"omp", core.RoleEmployee, cred, false}, {"claude", core.RoleEmployee, cred, false}, {"codex", core.RoleEmployee, cred, false}, {"pi", core.RoleEmployee, nil, false}, {"agy", core.RoleEmployee, cred, false}, {"claude", core.RoleOwner, cred, true}, {"claude", core.RoleEmployee, nil, true}, {"agy", core.RoleOwner, nil, true}} {
 		if got := warmable(Spec{Harness: tc.name, Caller: Caller{Role: tc.role}, Launch: Launch{Cred: tc.cred}}); got != tc.warm {
 			t.Errorf("%+v: warm=%t", tc, got)
 		}

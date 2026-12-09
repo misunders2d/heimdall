@@ -75,6 +75,13 @@ func main() {
 	var err error
 	switch os.Args[1] {
 	case "hook":
+		if len(os.Args) == 3 && os.Args[2] == "agy-employee-guard" {
+			// AGY's own hook dialect, named by the lease's hooks.json; never
+			// guessed from stdin. agy runs a failing hook's tool, so the
+			// guard always answers (deny on bad input) and exits 0.
+			err = harness.AgyEmployeeGuard(os.Stdin, os.Stdout)
+			break
+		}
 		if len(os.Args) == 3 && os.Args[2] == "employee-read" {
 			err = harness.EmployeeReadMCP(os.Stdin, os.Stdout)
 			break

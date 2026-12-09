@@ -23,7 +23,7 @@ const SharedRoot = "/opt/assistant"
 // Listing one in employee_harnesses stays the owner's per-engine decision,
 // made after its native employee validation.
 func EmployeeCapable(name string) bool {
-	return slices.Contains([]string{"omp", "codex", "claude", "pi"}, name)
+	return slices.Contains([]string{"omp", "codex", "claude", "pi", "agy"}, name)
 }
 
 // employeeHookBinary resolves the CLI for native employee readers and guards.
@@ -51,7 +51,16 @@ var ownerMCP = []string{"t3", "memento", "slack", "workspace", "workspace-mcp", 
 func employeeArgs(name string, l Launch, servers []employeeServer, lease string) ([]string, error) {
 	switch name {
 	case "agy":
-		return nil, errors.New("employee " + name + " turns are unavailable: native isolation has not been validated")
+		// The lease holds every control (access-only login, settings, the
+		// PreToolUse guard): without one there is no employee boundary.
+		// Never --dangerously-skip-permissions: request-review asks for
+		// commands, non-workspace reads and MCP calls, and the bridge
+		// grants only the caller's approved MCP (agy.go). The workspace is
+		// the turn directory (cwd) and the shared root.
+		if lease == "" {
+			return nil, errors.New("employee AGY needs its disposable lease; launch refused")
+		}
+		return []string{"--gemini-dir", lease, "--app-data-dir", agyAppDir, "--sandbox", "--include-default-customizations=false", "--disable-telemetry", "--add-dir", SharedRoot}, nil
 	case "pi":
 		return []string{"--no-extensions", "--extension", "builtin:mcp", "--no-builtin-tools", "--tools", "read,mcp__mellanni__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource", "--no-prompt-templates", "--no-themes"}, nil
 	case "omp":
@@ -203,6 +212,95 @@ func EmployeeGuard(r io.Reader, w io.Writer) error {
 		decision = "allow"
 	}
 	return json.NewEncoder(w).Encode(map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": "Employee tools and file roots are confined"}})
+}
+
+// AgyEmployeeGuard is employee AGY's PreToolUse hook (`hook
+// agy-employee-guard`, wired by the lease's config/hooks.json). agy 1.5.27
+// sends {"hookEventName":"PreToolUse","toolCall":{"name","args"},...} and
+// takes {"decision":"allow"} or {"decision":"deny","reason":...}; an empty
+// object denies. It runs a hook that fails or times out as allowed (checked
+// on Contabo 2026-12-09), so this guard always answers, and decides on
+// malformed input by denying. Allowed: read_file inside the shared root or
+// the turn directory (symlinks resolved), read_file of an approved server's
+// tool schemas agy caches in the lease, and call_mcp_tool on an approved
+// business server. Everything else (commands, writes, subagents, web,
+// workflows, owner or unknown MCP, unknown tools) is denied.
+func AgyEmployeeGuard(r io.Reader, w io.Writer) error {
+	var in struct {
+		Event string `json:"hookEventName"`
+		Tool  struct {
+			Name string          `json:"name"`
+			Args json.RawMessage `json:"args"`
+		} `json:"toolCall"`
+	}
+	// The input also carries the user's last message: bounded, generously.
+	dec := json.NewDecoder(io.LimitReader(r, 8<<20))
+	valid := dec.Decode(&in) == nil && dec.Decode(new(any)) == io.EOF && in.Event == "PreToolUse" && in.Tool.Name != ""
+	out := map[string]string{"decision": "deny", "reason": "Employee tools and file roots are confined"}
+	if valid && agyEmployeeAllowed(in.Tool.Name, in.Tool.Args) {
+		out = map[string]string{"decision": "allow"}
+	}
+	return json.NewEncoder(w).Encode(out)
+}
+
+func agyEmployeeAllowed(tool string, raw json.RawMessage) bool {
+	switch tool {
+	case "read_file":
+		path, ok := agyArg(raw, "Path")
+		if !ok || !filepath.IsAbs(path) {
+			return false
+		}
+		if ReadWithin(path, SharedRoot, os.Getenv("HEIMDALL_TURN_DIR")) {
+			return true
+		}
+		// agy reads an MCP tool's input schema from its own cache before
+		// calling it: only the approved server's, inside this turn's lease.
+		lease := os.Getenv("HEIMDALL_AGY_LEASE")
+		if lease == "" || !filepath.IsAbs(lease) {
+			return false
+		}
+		for _, s := range approvedServers() {
+			if ReadWithin(path, filepath.Join(lease, agyAppDir, "mcp", s)) {
+				return true
+			}
+		}
+	case "call_mcp_tool":
+		server, ok := agyArg(raw, "ServerName")
+		name, named := agyArg(raw, "ToolName")
+		return ok && named && name != "" && slices.Contains(approvedServers(), server)
+	}
+	return false
+}
+
+// agyArg reads one string argument by its exact key. A second key that
+// differs only in case is refused: Go matches keys case-insensitively and
+// agy may not, so the two could read different values.
+func agyArg(raw json.RawMessage, key string) (string, bool) {
+	var args map[string]json.RawMessage
+	if json.Unmarshal(raw, &args) != nil {
+		return "", false
+	}
+	for k := range args {
+		if k != key && strings.EqualFold(k, key) {
+			return "", false
+		}
+	}
+	var v string
+	if json.Unmarshal(args[key], &v) != nil || v == "" {
+		return "", false
+	}
+	return v, true
+}
+
+// approvedServers are the caller's business MCP servers as Heimdall listed
+// them in the turn environment (never model input); only Mellanni is ever
+// approvable.
+func approvedServers() []string {
+	var approved []string
+	if json.Unmarshal([]byte(os.Getenv("HEIMDALL_EMPLOYEE_MCP")), &approved) != nil {
+		return nil
+	}
+	return slices.DeleteFunc(approved, func(s string) bool { return s != "mellanni" })
 }
 
 // approvedMCPTool admits only tools of the caller's approved business servers,

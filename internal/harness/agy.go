@@ -20,12 +20,15 @@ package harness
 // stdin stays open between turns); images go natively as ACP image blocks;
 // the conversation's session rules go in _meta.antigravity.systemPrompt.append
 // at every cold session/new or session/resume (never the owner's policy: agy loads the owner's files
-// itself); mcpServers is passed through (empty for now); public tool
+// itself; an employee's carry the shared AGENTS.md and policy, as employee
+// Claude's); mcpServers is empty for owners and carries an employee's
+// approved business servers in-band (never argv or a file); public tool
 // progress is reported; ready (the side-effect boundary) is agy's first
 // turn update after the prompt (message, thought or tool; never a
-// session-level usage_update or session_info_update) or its non-error reply. A permission request is rejected once (never
-// allowed) and any other client request is refused (-32601); either ends
-// the turn as needs human. Owner launches add --dangerously-skip-permissions
+// session-level usage_update or session_info_update) or its non-error reply. A permission request is rejected once and
+// any other client request is refused (-32601); either ends the turn as
+// needs human. The one exception: an employee turn's call to an approved
+// business MCP server is allowed once (mcpApprovalLocked). Owner launches add --dangerously-skip-permissions
 // (Heimdall's choice, not AgentNet's: agy acp ignores --mode); employees
 // never get it.
 
@@ -88,7 +91,8 @@ type agyBridge struct {
 	dir, prompt, rules string
 	images             []Image
 	mcpServers         []any
-	session            string // expected (resume, warm) or assigned by session/new
+	approvedMCP        []string // employee: the servers whose MCP calls Heimdall approves
+	session            string   // expected (resume, warm) or assigned by session/new
 	resume, attached   bool
 	imageOK            bool // agy takes image blocks (promptCapabilities.image)
 	next               int64
@@ -590,6 +594,11 @@ func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json
 	reply := map[string]any{"jsonrpc": "2.0", "id": id}
 	why := "Antigravity is waiting for native input; this turn was not retried."
 	if method == "session/request_permission" {
+		if option := b.mcpApprovalLocked(params); option != "" {
+			reply["result"] = map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": option}}
+			b.writeLocked(reply, "Antigravity did not accept the tool approval")
+			return
+		}
 		var p struct {
 			Options []struct {
 				OptionID string `json:"optionId"`
@@ -611,6 +620,62 @@ func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json
 	}
 	b.writeLocked(reply, "")
 	b.humanLocked(why)
+}
+
+// mcpApprovalLocked returns the allow_once option for the one permission
+// Heimdall grants: an employee turn's call_mcp_tool on a server it approved
+// (its own list, never model input), in this conversation. agy 1.5.27 asks
+// for every MCP call under request-review and ignores settings.json
+// permissions.allow over ACP (checked on Contabo 2026-12-09). Anything
+// else returns "" and is rejected as before.
+func (b *agyBridge) mcpApprovalLocked(params json.RawMessage) string {
+	if len(b.approvedMCP) == 0 {
+		return ""
+	}
+	var p struct {
+		Session string `json:"sessionId"`
+		Tool    struct {
+			Name string          `json:"name"`
+			Args json.RawMessage `json:"args"`
+			Raw  json.RawMessage `json:"rawInput"`
+		} `json:"toolCall"`
+		Options []struct {
+			OptionID string `json:"optionId"`
+			Kind     string `json:"kind"`
+		} `json:"options"`
+	}
+	if json.Unmarshal(params, &p) != nil || p.Session == "" || p.Session != b.session || p.Tool.Name != "call_mcp_tool" {
+		return ""
+	}
+	server, ok := agyArg(p.Tool.Args, "ServerName")
+	tool, named := agyArg(p.Tool.Args, "ToolName")
+	if !ok || !named || server != "mellanni" || !slices.Contains(b.approvedMCP, server) {
+		return ""
+	}
+	if len(p.Tool.Raw) > 0 {
+		// The raw input names the same call, or nothing is approved.
+		rawServer, _ := agyArg(p.Tool.Raw, "ServerName")
+		rawTool, _ := agyArg(p.Tool.Raw, "ToolName")
+		if rawServer != server || rawTool != tool {
+			return ""
+		}
+	}
+	for _, o := range p.Options {
+		if o.Kind == "allow_once" && o.OptionID != "" {
+			return o.OptionID
+		}
+	}
+	return ""
+}
+
+// agyMCPServers is ACP's mcpServers for an employee turn: each approved
+// business server over HTTP with the turn's signed caller bearer.
+func agyMCPServers(servers []employeeServer) []any {
+	out := []any{}
+	for _, s := range servers {
+		out = append(out, map[string]any{"type": "http", "name": s.Name, "url": s.URL, "headers": []any{map[string]string{"name": "Authorization", "value": "Bearer " + s.Token}}})
+	}
+	return out
 }
 
 func (b *agyBridge) updateLocked(raw json.RawMessage) {

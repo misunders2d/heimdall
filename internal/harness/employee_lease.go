@@ -2,17 +2,20 @@ package harness
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -100,6 +103,8 @@ func prepareEmployeeLease(ctx context.Context, spec Spec, env []string, servers 
 		env, err = codexLease(dir, l, env, servers, time.Now())
 	case "omp":
 		env, args, err = ompLease(ctx, dir, l, env, servers, time.Now())
+	case "agy":
+		env, err = agyLease(ctx, dir, l, env, servers, time.Now())
 	default:
 		err = errors.New("employee harness unsupported")
 	}
@@ -256,7 +261,10 @@ var employeeHomeDenied = []string{".pi", ".codex", ".claude", ".gemini", ".omp",
 // employeeLeaseSecrets are the files a lease holds at its top level
 // (access-only logins, MCP tokens, native config) and its transcript links,
 // as Claude Read globs relative to one lease directory.
-var employeeLeaseSecrets = []string{"*.json", "*.db*", "*.yml", "*.toml", "projects/**", "sessions/**"}
+// antigravity-cli/** is an AGY lease's app data: its access-only login
+// (antigravity-oauth-token), jetbox_summaries_proto.pb and conversations/*.db,
+// which keep each session's mcpServers headers (the caller's bearer).
+var employeeLeaseSecrets = []string{"*.json", "*.db*", "*.yml", "*.toml", "projects/**", "sessions/**", "antigravity-cli/**"}
 
 // ompEmployeeSettings is the lease's OMP config.yml (JSON is valid YAML).
 // OMP 19.2.1 runs on when an --extension fails to load, so the guard alone
@@ -329,6 +337,224 @@ func ompLease(ctx context.Context, dir string, l Launch, env []string, servers [
 	return env, args, nil
 }
 
+// agyAppDir is the --app-data-dir an AGY lease runs with: agy acp reads
+// <gemini-dir>/<agyAppDir>/settings.json and its login there, and
+// <gemini-dir>/config/hooks.json (checked with strace on 1.5.27).
+const agyAppDir = "antigravity-cli"
+
+// agyTokenFile is the owner's AGY login (1 h access token, token.expiry
+// RFC3339Nano). Heimdall only reads it: agy renews it itself.
+func agyTokenFile() string {
+	return filepath.Join(ownerHome, ".gemini", agyAppDir, "antigravity-oauth-token")
+}
+
+// agyRenewMu serializes renewals across turns; agyRenewed caches the last
+// renewed access-only login for the owner refresh token it came from, so
+// turns in the same hour share one renewal.
+var (
+	agyRenewMu       sync.Mutex
+	agyRenewed       []byte
+	agyRenewedSource [sha256.Size]byte
+)
+
+// agyRenew returns a renewed copy of the owner's login without touching the
+// owner's file. agy renews only a login that has expired: `agy usage
+// --json` left one with 29 minutes left unchanged (1.5.27, Contabo,
+// 2026-12-09). So the copy's expiry is moved into the past in a private
+// scratch HOME under the owner's home, the owner's own CLI renews it there
+// (as root, root's environment with that HOME, 20 s), and the scratch is
+// removed. The refresh token came back unchanged. A variable for tests.
+var agyRenew = func(ctx context.Context, bin string, owner []byte) ([]byte, error) {
+	var login map[string]any
+	if json.Unmarshal(owner, &login) != nil {
+		return nil, errors.New("owner AGY login unreadable")
+	}
+	token, _ := login["token"].(map[string]any)
+	if token == nil {
+		return nil, errors.New("owner AGY login unreadable")
+	}
+	token["expiry"] = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	raw, err := json.Marshal(login)
+	if err != nil {
+		return nil, err
+	}
+	scratch, err := os.MkdirTemp(filepath.Join(ownerHome, ".gemini"), "heimdall-renew-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(scratch)
+	dir := filepath.Join(scratch, ".gemini", agyAppDir)
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	file := filepath.Join(dir, "antigravity-oauth-token")
+	if err = os.WriteFile(file, raw, 0600); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "usage", "--json")
+	cmd.Dir = scratch
+	cmd.Env = setEnv(os.Environ(), "HOME", scratch)
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	cmd.WaitDelay = 2 * time.Second
+	if err = cmd.Run(); err != nil {
+		return nil, errors.New("agy usage did not renew the login")
+	}
+	return os.ReadFile(file)
+}
+
+// agyOwnerLogin is the owner's AGY login, access only, with at least the
+// lease's life left: the owner's file when it has, else one renewal
+// (shared across turns). Still short after that refuses the launch, as
+// Codex's.
+func agyOwnerLogin(ctx context.Context, bin string, now time.Time) (map[string]any, error) {
+	refused := errors.New("employee AGY: owner access token needs renewal by the owner AGY runtime")
+	owner, err := os.ReadFile(agyTokenFile())
+	if err != nil {
+		return nil, refused
+	}
+	if login, ok := readAgyLogin(owner, now); ok {
+		return login, nil
+	}
+	source, ok := agyRefreshSource(owner)
+	if !ok {
+		return nil, refused
+	}
+	agyRenewMu.Lock()
+	defer agyRenewMu.Unlock()
+	if source == agyRenewedSource {
+		if login, ok := readAgyLogin(agyRenewed, now); ok {
+			return login, nil // another turn renewed it
+		}
+	}
+	renewed, err := agyRenew(ctx, bin, owner)
+	if err != nil {
+		return nil, refused
+	}
+	login, ok := readAgyLogin(renewed, now)
+	if !ok {
+		return nil, refused
+	}
+	agyRenewed, agyRenewedSource = renewed, source
+	return login, nil
+}
+
+// agyRefreshSource identifies the owner login a renewal came from, so a new
+// owner sign-in never reuses another account's renewed token.
+func agyRefreshSource(owner []byte) ([sha256.Size]byte, bool) {
+	var login struct {
+		Token struct {
+			Refresh string `json:"refresh_token"`
+		} `json:"token"`
+	}
+	if json.Unmarshal(owner, &login) != nil || login.Token.Refresh == "" {
+		return [sha256.Size]byte{}, false
+	}
+	return sha256.Sum256([]byte(login.Token.Refresh)), true
+}
+
+// readAgyLogin returns a login with its refresh token removed, if its
+// access token outlives the lease.
+func readAgyLogin(raw []byte, now time.Time) (map[string]any, bool) {
+	var login map[string]any
+	if json.Unmarshal(raw, &login) != nil {
+		return nil, false
+	}
+	token, _ := login["token"].(map[string]any)
+	access, _ := token["access_token"].(string)
+	expiry, _ := token["expiry"].(string)
+	exp, err := time.Parse(time.RFC3339Nano, expiry)
+	if access == "" || err != nil || exp.Before(now.Add(employeeLeaseLimit+5*time.Minute)) {
+		return nil, false
+	}
+	// Access only: agy cannot renew it, and runs on until the real expiry.
+	token["refresh_token"] = ""
+	return login, true
+}
+
+// agyEmployeeSettings is the lease's settings.json. agy 1.5.27 honors
+// toolPermission (request-review: commands, non-workspace reads and MCP
+// calls ask the client, and Heimdall's bridge answers) but was not seen to
+// enforce permissions.allow/deny over ACP; the rules are written for a
+// version that does, never relied on.
+func agyEmployeeSettings(dir string, l Launch, servers []employeeServer) map[string]any {
+	app := filepath.Join(dir, agyAppDir)
+	deny := []string{"command(*)", "write_file(*)", "read_file(/root)"}
+	if ownerHome != "/root" {
+		deny = append(deny, "read_file("+ownerHome+")")
+	}
+	deny = append(deny, "read_file("+filepath.Join(app, "antigravity-oauth-token")+")", "read_file("+filepath.Join(app, "conversations")+")")
+	for _, d := range employeeHomeDenied {
+		deny = append(deny, "read_file("+filepath.Join(l.Home, d)+")")
+	}
+	allow := []string{"read_file(" + SharedRoot + ")"}
+	if l.Dir != "" {
+		allow = append(allow, "read_file("+l.Dir+")")
+	}
+	if len(servers) > 0 {
+		// Only approved servers are passed in session/new (agy.go).
+		allow = append(allow, "mcp(mellanni/*)")
+	} else {
+		deny = append(deny, "mcp(*)")
+	}
+	return map[string]any{"toolPermission": "request-review", "allowNonWorkspaceAccess": false, "permissions": map[string]any{"allow": allow, "deny": deny}}
+}
+
+// employeeSubdir makes an employee-owned 0700 directory inside a lease.
+func employeeSubdir(path string, l Launch) error {
+	if err := os.Mkdir(path, 0700); err != nil {
+		return err
+	}
+	return os.Lchown(path, int(l.Cred.Uid), int(l.Cred.Gid))
+}
+
+// agyLease makes employee AGY's --gemini-dir: the owner's access-only login,
+// settings, the PreToolUse guard and the shared skills. MCP servers are
+// never written here: they go in-band in session/new (agy.go). agy keeps
+// each session's mcpServers headers in conversations/<id>.db, so that store
+// lives in the employee home under .gemini (denied to every employee
+// reader), outside the lease so session/resume finds it next turn.
+func agyLease(ctx context.Context, dir string, l Launch, env []string, servers []employeeServer, now time.Time) ([]string, error) {
+	login, err := agyOwnerLogin(ctx, l.Path, now)
+	if err != nil {
+		return nil, err
+	}
+	app, config := filepath.Join(dir, agyAppDir), filepath.Join(dir, "config")
+	for _, d := range []string{app, config} {
+		if err = employeeSubdir(d, l); err != nil {
+			return nil, err
+		}
+	}
+	if err = writeEmployeeJSON(app, "antigravity-oauth-token", login, l); err != nil {
+		return nil, err
+	}
+	if err = writeEmployeeJSON(app, "settings.json", agyEmployeeSettings(dir, l, servers), l); err != nil {
+		return nil, err
+	}
+	executable, err := employeeHookBinary()
+	if err != nil {
+		return nil, err
+	}
+	command := "'" + strings.ReplaceAll(executable, "'", "'\\''") + "' hook agy-employee-guard"
+	hooks := map[string]any{"hooks": map[string]any{"PreToolUse": []any{map[string]any{"matcher": ".*", "hooks": []any{map[string]any{"type": "command", "command": command, "timeout": 5}}}}}}
+	if err = writeEmployeeJSON(config, "hooks.json", hooks, l); err != nil {
+		return nil, err
+	}
+	if err = linkEmployee(SharedRoot+"/skills", filepath.Join(config, "skills"), l); err != nil {
+		return nil, err
+	}
+	store := filepath.Join(l.Home, ".gemini", "heimdall-conversations")
+	if err = privateMCPDir(store, l); err != nil {
+		return nil, errors.New("employee AGY conversation store unavailable")
+	}
+	if err = linkEmployee(store, filepath.Join(app, "conversations"), l); err != nil {
+		return nil, err
+	}
+	// Read by the guard: the lease whose cached MCP schemas it may admit.
+	return setEnv(env, "HEIMDALL_AGY_LEASE", dir), nil
+}
+
 // employeeRuntimePreflight fails a turn whose engine the employee uid could
 // not load, naming the path and the fix, instead of a native crash such as
 // "Cannot find module 'jiti'". It never changes permissions itself.
@@ -336,6 +562,15 @@ func employeeRuntimePreflight(engine, path string) error {
 	paths := []string{path}
 	if engine == "pi" {
 		paths = append(paths, SharedRoot+"/runtime/node", SharedRoot+"/runtime/pi", SharedRoot+"/runtime/pi/dist", SharedRoot+"/runtime/pi/node_modules")
+	}
+	if engine == "agy" {
+		// agy runs a PreToolUse hook it cannot start as allowed: the guard
+		// binary must be runnable by the employee account.
+		guard, err := employeeHookBinary()
+		if err != nil {
+			return err
+		}
+		paths = append(paths, guard)
 	}
 	for _, p := range paths {
 		if err := worldReadable(p); err != nil {

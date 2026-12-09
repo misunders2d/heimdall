@@ -1915,10 +1915,11 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		}
 		sess := harness.Session{}
 		// One policy snapshot per attempt: what the launch carries, its warm
-		// fingerprint and the hash recorded with its session. AGY loads the
-		// owner's files itself and takes none.
+		// fingerprint and the hash recorded with its session. Owner AGY
+		// loads the owner's files itself and takes none; employee AGY's
+		// lease has none, so it carries the policy like employee Claude.
 		var policy harness.PolicySnapshot
-		if h != "agy" {
+		if h != "agy" || t.role == core.RoleEmployee {
 			policy = c.r.opt.Policy.Current()
 		}
 		// Capture a retained process BEFORE reading clean state. A native

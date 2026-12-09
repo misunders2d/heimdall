@@ -12,5 +12,8 @@ For each engine check shared skill and turn-file reads, rejection of
 owner or lease paths, and that shell and file writes are denied. For Claude
 make an actual Mellanni call under `dontAsk` with the employee guard enabled.
 For Codex attempt an `apply_patch` write and verify the fixture is unchanged.
+For AGY make an actual Mellanni call, read a shared skill through the
+lease's `config/skills` link, and check that `run_command`, `write_file`,
+`invoke_subagent` and a read of `conversations/*.db` are denied.
 The old employee probe was removed. A missing MCP tool or empty result is a
 failure.

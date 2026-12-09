@@ -343,6 +343,7 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 	}
 	var leaseRelease func() // the employee lease until a started Run owns it
 	var employeeDeadline time.Time
+	var servers []employeeServer // an employee turn's approved business MCP
 	d, ok := defs[spec.Harness]
 	if !ok {
 		return nil, fmt.Errorf("unknown harness %q", spec.Harness)
@@ -429,7 +430,6 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 				return nil, e
 			}
 		}
-		var servers []employeeServer
 		if employeeLeased(spec) {
 			now := time.Now()
 			servers = employeeMCPAccess(spec, now)
@@ -477,9 +477,10 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 			return nil, err
 		}
 	}
-	// Employee Claude reads no CLAUDE.md (settings sources off): the shared
-	// AGENTS.md always goes in its system prompt, policy or not.
-	if spec.Harness == "claude" && spec.Caller.Role == core.RoleEmployee {
+	// Employee Claude reads no CLAUDE.md (settings sources off) and employee
+	// AGY no GEMINI.md (its lease has none): the shared AGENTS.md always
+	// goes in their system prompt, policy or not.
+	if (spec.Harness == "claude" || spec.Harness == "agy") && spec.Caller.Role == core.RoleEmployee {
 		if spec.agents, err = employeeAgents(); err != nil {
 			return nil, err
 		}
@@ -546,6 +547,10 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 		b, err = newAgyBridge(bridgeCtx, cmd, spec.Prompt, spec.Images, spec.Session, spec.sessionRules())
 		if err == nil {
 			b.progress, b.sessionOpened = spec.Progress, spec.SessionOpened
+			if spec.Caller.Role == core.RoleEmployee {
+				// In-band only: never argv or a config file.
+				b.mcpServers, b.approvedMCP = agyMCPServers(servers), serverNames(servers)
+			}
 			b.begin()
 			r.bridge = b
 		}

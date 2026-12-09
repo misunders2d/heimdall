@@ -16,8 +16,10 @@ func TestAgyLaunchIsACP(t *testing.T) {
 	if a, err := sessionArgs("agy", Session{ID: "c0ffee00-0000-4000-8000-000000000000", Resume: true}, t.TempDir()); err != nil || len(a) != 0 {
 		t.Fatalf("agy session args %q %v", a, err)
 	}
-	if EmployeeCapable("agy") {
-		t.Fatal("employee agy enabled before its isolation (PR2)")
+	// Employee AGY (PR2) adds its controls in employeeArgs and its lease,
+	// never in the shared launch.
+	if !EmployeeCapable("agy") {
+		t.Fatal("employee agy not capable")
 	}
 }
 
