@@ -541,26 +541,11 @@ func (p *Pool) watch(r *Run, key warmKey, fp [32]byte, born time.Time, epoch uin
 		}
 		p.entries[key] = e
 		r.retained.Store(true)
+		p.mu.Unlock()
 		if limit := p.cfg.harnessCap(key.Harness); limit >= 0 {
-			for {
-				var oldest *warmEntry
-				n := 0
-				for _, v := range p.entries {
-					if v.key.Harness == key.Harness {
-						n++
-						if oldest == nil || v.idle.Before(oldest.idle) {
-							oldest = v
-						}
-					}
-				}
-				if n <= limit {
-					break
-				}
-				delete(p.entries, oldest.key)
-				close(oldest.retired)
-				p.retire(oldest, "warm per-harness LRU eviction")
-			}
+			p.evictOver(key.Harness, limit)
 		}
+		p.mu.Lock()
 		for len(p.entries) > p.cfg.MaxWarm {
 			var oldest *warmEntry
 			for _, v := range p.entries {
@@ -623,6 +608,48 @@ func (p *Pool) watch(r *Run, key warmKey, fp [32]byte, born time.Time, epoch uin
 			return
 		}
 	}()
+}
+
+// evictOver retires the oldest idle workers of one harness past its cap.
+// As at idle expiry, pending native work (background turns, tasks,
+// continuations, frames) is never idle: such a worker is not evicted, even
+// if that leaves the harness over its cap until it settles.
+func (p *Pool) evictOver(harness string, limit int) {
+	busy := map[*warmEntry]bool{}
+	for {
+		p.mu.Lock()
+		var oldest *warmEntry
+		n := 0
+		for _, v := range p.entries {
+			if v.key.Harness != harness {
+				continue
+			}
+			n++
+			if !busy[v] && (oldest == nil || v.idle.Before(oldest.idle)) {
+				oldest = v
+			}
+		}
+		p.mu.Unlock()
+		if n <= limit || oldest == nil {
+			return
+		}
+		// Lock order as idle expiry: the worker, then the pool.
+		w := oldest.run.worker
+		w.mu.Lock()
+		p.mu.Lock()
+		if p.entries[oldest.key] == oldest {
+			if w.hasPendingLocked() {
+				busy[oldest] = true
+			} else {
+				w.retiring = true
+				delete(p.entries, oldest.key)
+				close(oldest.retired)
+				p.retire(oldest, "warm per-harness LRU eviction")
+			}
+		}
+		p.mu.Unlock()
+		w.mu.Unlock()
+	}
 }
 
 // Invalidate discards idle processes at an explicit authority/session change.
@@ -872,4 +899,28 @@ func warmable(s Spec) bool {
 
 func employeeLeased(s Spec) bool {
 	return s.Caller.Role == core.RoleEmployee && (s.Harness == "pi" || s.Launch.Cred != nil)
+}
+
+var errControlClosed = errors.New("input not open for control: the request never reached native input")
+
+// controlInput is where a control message (a native cancel) for a running
+// request goes: past a warm input's start fence, which a stop closes
+// before it interrupts; never through a retired input or before its turn
+// was handed the process.
+func controlInput(w io.WriteCloser) (io.Writer, error) {
+	p, ok := w.(*warmInput)
+	if !ok {
+		return w, nil
+	}
+	if p.retired.Load() {
+		return nil, errControlClosed
+	}
+	if p.gate != nil {
+		select {
+		case <-p.gate:
+		default:
+			return nil, errControlClosed
+		}
+	}
+	return p.WriteCloser, nil
 }

@@ -830,7 +830,10 @@ func (r *Run) cancelFor(cause EndCause) bool {
 	if already {
 		return true
 	}
-	if r.worker != nil {
+	// A warm worker, and AGY on any process (one-shot or capped at zero),
+	// gets the native interrupt first: agy acp keeps running the prompt
+	// until session/cancel.
+	if r.worker != nil || r.harness == "agy" {
 		go func() {
 			go r.interrupt()
 			select {

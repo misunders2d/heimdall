@@ -22,7 +22,8 @@ package harness
 // at every cold session/new or session/resume (never the owner's policy: agy loads the owner's files
 // itself); mcpServers is passed through (empty for now); public tool
 // progress is reported; ready (the side-effect boundary) is agy's first
-// update after the prompt. A permission request is rejected once (never
+// turn update after the prompt (message, thought or tool; never a
+// session-level usage_update or session_info_update) or its non-error reply. A permission request is rejected once (never
 // allowed) and any other client request is refused (-32601); either ends
 // the turn as needs human. Owner launches add --dangerously-skip-permissions
 // (Heimdall's choice, not AgentNet's: agy acp ignores --mode); employees
@@ -51,7 +52,6 @@ var errAgySkipped = errors.New("not written: the request already ended")
 
 type agySteer struct {
 	id, text string
-	images   []Image
 	result   chan SteerOutcome
 	said     int  // the request's said when this steer was made
 	writing  bool // its write has begun
@@ -90,11 +90,13 @@ type agyBridge struct {
 	imageOK            bool // agy takes image blocks (promptCapabilities.image)
 	next               int64
 	initID, sessionID  int64
+	startMethod        string              // session/new, session/resume or session/load
 	prompts            []int64             // unanswered session/prompt ids, oldest first
 	steers             map[int64]*agySteer // steers not yet taken, by prompt id
 	seen               map[string]string   // steers agy took: id → text
 
 	active, done, published, failed bool
+	prompted                        bool // this request's session/prompt was written
 	run                             limitedBuffer
 	answer                          string
 	said                            int // answer text bytes read this request
@@ -131,7 +133,10 @@ func attachAgyBridge(ctx context.Context, input io.WriteCloser, dir, prompt stri
 // begin sends the first message; called once the bridge's callbacks are set.
 func (b *agyBridge) begin() {
 	b.mu.Lock()
-	if b.attached {
+	if (b.resume || b.attached) && !validAgyConversation(b.session) {
+		// Never sent: agy would be asked for a conversation that is not one.
+		b.failLocked(agyDamaged)
+	} else if b.attached {
 		b.promptLocked()
 	} else {
 		b.initID = b.idLocked()
@@ -139,7 +144,7 @@ func (b *agyBridge) begin() {
 			"protocolVersion":    1,
 			"clientCapabilities": map[string]any{"fs": map[string]bool{"readTextFile": false, "writeTextFile": false}, "terminal": false},
 			"clientInfo":         map[string]string{"name": "heimdall", "version": "1"},
-		}), "Antigravity did not accept the protocol start", nil)
+		}), "Antigravity did not accept the protocol start")
 	}
 	b.mu.Unlock()
 	go func() {
@@ -158,9 +163,8 @@ func acpCall(id int64, method string, params any) map[string]any {
 func (b *agyBridge) idLocked() int64 { b.next++; return b.next }
 
 // writeLocked sends v in order without holding the bridge: agy may answer
-// before the write returns. A failed write with a reason ends the request;
-// sent, if set, runs after a successful write.
-func (b *agyBridge) writeLocked(v any, why string, sent func()) {
+// before the write returns. A failed write with a reason ends the request.
+func (b *agyBridge) writeLocked(v any, why string) {
 	if b.done {
 		return
 	}
@@ -169,11 +173,7 @@ func (b *agyBridge) writeLocked(v any, why string, sent func()) {
 	b.writes.Add(1)
 	go func() {
 		defer b.writes.Done()
-		err := b.send(turn, v, nil)
-		switch {
-		case err == nil && sent != nil:
-			sent()
-		case err != nil && why != "":
+		if err := b.send(turn, v, nil); err != nil && why != "" {
 			b.fail(why)
 		}
 	}()
@@ -182,6 +182,13 @@ func (b *agyBridge) writeLocked(v any, why string, sent func()) {
 // send writes v in its turn; keep, when set, decides then whether it is
 // still to be written. v nil closes the input in its turn instead.
 func (b *agyBridge) send(turn uint64, v any, keep func() bool) error {
+	return b.sendTo(turn, v, keep, false)
+}
+
+// sendTo is send; control (session/cancel) is written past a warm input's
+// start fence: a stop cancels the request's start context before it asks
+// agy to cancel the prompt already written.
+func (b *agyBridge) sendTo(turn uint64, v any, keep func() bool, control bool) error {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
 	for b.sentWrites != turn {
@@ -200,7 +207,15 @@ func (b *agyBridge) send(turn uint64, v any, keep func() bool) error {
 	if b.ctx.Err() != nil {
 		return b.ctx.Err()
 	}
-	return json.NewEncoder(b.input).Encode(v)
+	var out io.Writer = b.input
+	if control {
+		w, err := controlInput(b.input)
+		if err != nil {
+			return err
+		}
+		out = w
+	}
+	return json.NewEncoder(out).Encode(v)
 }
 
 // closeAfterWritesLocked closes the input after the writes already made, so
@@ -230,13 +245,25 @@ func (b *agyBridge) promptLocked() {
 	id := b.idLocked()
 	b.prompts = append(b.prompts, id)
 	b.active = true
-	b.writeLocked(acpCall(id, "session/prompt", map[string]any{"sessionId": b.session, "prompt": b.content(b.prompt, b.images)}),
-		"Antigravity did not accept the request input", nil)
+	turn := b.madeWrites
+	b.madeWrites++
+	b.writes.Add(1)
+	call := acpCall(id, "session/prompt", map[string]any{"sessionId": b.session, "prompt": b.content(b.prompt, b.images)})
+	go func() {
+		defer b.writes.Done()
+		if err := b.send(turn, call, nil); err != nil {
+			b.fail("Antigravity did not accept the request input")
+			return
+		}
+		b.mu.Lock()
+		b.prompted = true
+		b.mu.Unlock()
+	}()
 }
 
-// readyLocked: agy took the prompt (its first update for this conversation
-// after the prompt, or the prompt's reply), as Pi's agent_start. Before it,
-// a failed start may fall back to another engine.
+// readyLocked: agy took the prompt (a turn update for this conversation
+// after the prompt, or the prompt's non-error reply), as Pi's agent_start.
+// Before it, a failed start may fall back to another engine.
 func (b *agyBridge) readyLocked() { b.readyOnce.Do(func() { close(b.ready) }) }
 
 func (b *agyBridge) readyCh() <-chan struct{}    { return b.ready }
@@ -263,7 +290,7 @@ func (b *agyBridge) steer(ctx context.Context, id, text string, images []Image) 
 			return SteerUnknown
 		}
 	}
-	s := &agySteer{id: id, text: text, images: images, result: make(chan SteerOutcome, 1), said: b.said}
+	s := &agySteer{id: id, text: text, result: make(chan SteerOutcome, 1), said: b.said}
 	rpc := b.idLocked()
 	b.steers[rpc] = s
 	b.prompts = append(b.prompts, rpc) // before the write: the handover can come first
@@ -343,11 +370,13 @@ func (b *agyBridge) dropPromptLocked(id int64) {
 	b.prompts = slices.DeleteFunc(b.prompts, func(p int64) bool { return p == id })
 }
 
-// sendCancel asks agy to cancel the session's running prompt (a stop).
+// sendCancel asks agy to cancel this request's running prompt (a stop).
+// Only a prompt this bridge wrote is cancelled, never an earlier turn's
+// or other native work on a shared process.
 func (b *agyBridge) sendCancel() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.session == "" {
+	if b.session == "" || b.done || !b.prompted {
 		return
 	}
 	turn := b.madeWrites
@@ -355,7 +384,7 @@ func (b *agyBridge) sendCancel() {
 	b.writes.Add(1)
 	go func() {
 		defer b.writes.Done()
-		_ = b.send(turn, map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": b.session}}, nil)
+		_ = b.sendTo(turn, map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": b.session}}, nil, true)
 	}()
 }
 
@@ -512,7 +541,7 @@ func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json
 	} else {
 		reply["error"] = acpError{Code: -32601, Message: "Heimdall does not answer this; it needs a person in the native setup"}
 	}
-	b.writeLocked(reply, "", nil)
+	b.writeLocked(reply, "")
 	b.humanLocked(why)
 }
 
@@ -535,8 +564,11 @@ func (b *agyBridge) updateLocked(raw json.RawMessage) {
 	}
 	u := p.Update
 	switch u.Kind {
-	case "available_commands_update", "current_mode_update", "config_option_update":
-		return // session setup, not the prompt's
+	case "user_message_chunk", "agent_thought_chunk", "agent_message_chunk", "tool_call", "tool_call_update":
+	default:
+		// Session-level (usage_update, session_info_update, setup): it can
+		// be the previous turn's and is no evidence this prompt was taken.
+		return
 	}
 	b.readyLocked()
 	if !b.running {
@@ -550,8 +582,10 @@ func (b *agyBridge) updateLocked(raw json.RawMessage) {
 			b.run.Write([]byte(u.Content.Text))
 		}
 	case "tool_call":
-		// Text before a tool call is commentary; the answer is the last text.
-		b.keepRunLocked()
+		// Text before a tool call is commentary, never the answer: only text
+		// after the last tool call answers (said stays: the steer fence).
+		b.run.reset()
+		b.answer = ""
 		b.emit(Progress{Phase: "tools", Tool: agyToolName(u.Name, u.Tool)})
 	case "tool_call_update":
 		if u.Status == "completed" || u.Status == "failed" {
@@ -631,7 +665,8 @@ func (b *agyBridge) responseLocked(id int64, result json.RawMessage, e *acpError
 			}
 			params["_meta"] = map[string]any{"antigravity": map[string]any{"systemPrompt": map[string]any{"append": b.rules}}}
 		}
-		b.writeLocked(acpCall(b.sessionID, method, params), "Antigravity did not accept the conversation start", nil)
+		b.startMethod = method
+		b.writeLocked(acpCall(b.sessionID, method, params), "Antigravity did not accept the conversation start")
 	case id == b.sessionID && b.sessionID != 0:
 		b.sessionID = 0
 		why := "Antigravity could not start a conversation"
@@ -644,7 +679,12 @@ func (b *agyBridge) responseLocked(id int64, result json.RawMessage, e *acpError
 		var r struct {
 			Session string `json:"sessionId"`
 		}
-		_ = json.Unmarshal(result, &r)
+		// A result is an object ({} allowed); session/load's may be null
+		// (ACP). Anything else, or undecodable, is not a verified start.
+		if !acpObject(result) && !(b.startMethod == "session/load" && bytes.Equal(bytes.TrimSpace(result), []byte("null"))) || json.Unmarshal(result, &r) != nil {
+			b.failLocked(agyDamaged)
+			return
+		}
 		switch {
 		case b.resume && r.Session != "" && r.Session != b.session:
 			b.failLocked(agyDamaged)
@@ -662,7 +702,9 @@ func (b *agyBridge) responseLocked(id int64, result json.RawMessage, e *acpError
 		}
 		b.promptLocked()
 	case slices.Contains(b.prompts, id):
-		b.readyLocked()
+		if e == nil {
+			b.readyLocked() // a refused prompt was not taken: fallback stays open
+		}
 		b.promptResponseLocked(id, result, e)
 	}
 }
@@ -724,10 +766,11 @@ func (b *agyBridge) promptResponseLocked(id int64, result json.RawMessage, e *ac
 	if len(b.prompts) > 0 {
 		if i := slices.IndexFunc(b.prompts, func(p int64) bool { return p > id }); i >= 0 {
 			next := b.steers[b.prompts[i]]
-			if len(r.Usage) > 0 && string(r.Usage) != "null" || next == nil || !next.writing || b.said != next.said {
-				// agy finished this prompt with its own answer before it
-				// read the steer (or before it was written): the request is
-				// answered; the steer is the caller's next turn.
+			if r.Stop != "end_turn" || len(r.Usage) > 0 && string(r.Usage) != "null" || next == nil || !next.writing || b.said != next.said {
+				// agy finished this prompt itself before it read the steer
+				// (or before it was written), or ended it otherwise
+				// (cancelled, refusal, max_tokens: never a handover): the
+				// request ends with it; a steer whose write began is unknown.
 				b.completeLocked(r.Stop)
 				return
 			}
@@ -754,7 +797,8 @@ func (b *agyBridge) promptResponseLocked(id int64, result json.RawMessage, e *ac
 // completeLocked ends the request with its own result. A steer still open
 // was not taken: one never written returns queued (the linked follow-up);
 // one whose write began may have run, so its outcome is unknown (never
-// repeated), agy is asked to cancel it and the session is not resumed.
+// repeated), agy is asked to cancel it (unacknowledged: the request is
+// over) and the session is not resumed.
 func (b *agyBridge) completeLocked(stop string) {
 	b.keepRunLocked()
 	b.stop = stop
@@ -823,8 +867,14 @@ func (b *agyBridge) outcome() outcome {
 		o.answer = b.answer
 		if b.late {
 			o.unclean = true
-			o.warning = "A message reached Antigravity after its answer; it was cancelled, not re-run, and the session will start fresh."
+			o.warning = "A message reached Antigravity after its answer; Heimdall asked Antigravity to cancel it (not confirmed) and did not re-run it. The session will start fresh."
 		}
 	}
 	return o
+}
+
+// acpObject reports a JSON object result (an empty {} included).
+func acpObject(raw json.RawMessage) bool {
+	var m map[string]json.RawMessage
+	return json.Unmarshal(raw, &m) == nil && m != nil
 }

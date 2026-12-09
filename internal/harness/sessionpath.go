@@ -6,6 +6,17 @@ import (
 	"strings"
 )
 
+// HasRunRecord reports an engine whose native session record ReadRunRecord
+// can read (completed and in-doubt tool calls) for a durable run's next
+// attempt. AGY keeps none Heimdall can read.
+func HasRunRecord(name string) bool {
+	switch name {
+	case "claude", "codex", "pi", "omp":
+		return true
+	}
+	return false
+}
+
 // SessionPath locates native transcripts without reading or copying them.
 // Pi/OMP use sessionArgs' directory; Claude matches ClaudeSessionModel;
 // Codex app-server threads use rollout files under CODEX_HOME/sessions.

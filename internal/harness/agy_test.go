@@ -93,7 +93,7 @@ func TestAgySteerAnsweredFirst(t *testing.T) {
 		t.Fatalf("steer: %s", got)
 	}
 	res := agyResult(t, r)
-	if !strings.HasPrefix(res.Answer, "early answer:") || !res.Unclean || res.Warning == "" {
+	if !strings.HasPrefix(res.Answer, "early answer:") || !res.Unclean || !strings.Contains(res.Warning, "not confirmed") {
 		t.Fatalf("result %+v", res)
 	}
 	eventually(t, "session/cancel sent", func() bool { _, err := os.Stat(filepath.Join(state, "agy-cancel")); return err == nil })
@@ -336,5 +336,150 @@ func eventually(t *testing.T, what string, ok func() bool) {
 			t.Fatal(what + ": timed out")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A tool-only ending (commentary, tool, completed, end_turn with no text
+// after it) has no answer: the pre-tool commentary is never published.
+func TestAgyToolOnlyEndingHasNoAnswer(t *testing.T) {
+	s, _ := agySpec(t)
+	s.Prompt = "x TOOL TOOLONLY"
+	res := agyResult(t, agyStart(t, s))
+	if res.Answer != "" || strings.Contains(res.Answer, "Let me check") || !strings.Contains(res.Failure, "without an answer") {
+		t.Fatalf("result %+v", res)
+	}
+}
+
+// Only a bare end_turn hands the turn over to a steer: a bare cancelled,
+// refusal or max_tokens ends the request, and a steer whose write began is
+// unknown (never accepted, never replayed).
+func TestAgyBareStopIsNoHandover(t *testing.T) {
+	for _, why := range []string{"cancelled", "refusal", "max_tokens"} {
+		t.Run(why, func(t *testing.T) {
+			s, _ := agySpec(t)
+			s.Prompt = "start WAIT_STEER BARESTOP=" + why
+			r := agyStart(t, s)
+			waitReady(t, r)
+			if got := r.Steer(context.Background(), "s1", "more", nil); got != harness.SteerUnknown {
+				t.Fatalf("steer: %s", got)
+			}
+			if res := agyResult(t, r); res.Failure == "" || res.Answer != "" {
+				t.Fatalf("result %+v", res)
+			}
+		})
+	}
+}
+
+// A stale session-level update (the previous turn's usage_update or
+// session_info_update) is no evidence the prompt was taken, and a prompt
+// refused with an RPC error never was: Ready stays open for fallback.
+func TestAgyStaleUpdateThenPromptErrorIsNotReady(t *testing.T) {
+	s, _ := agySpec(t)
+	s.Prompt = "x STALEREJECT"
+	r := agyStart(t, s)
+	res := agyResult(t, r)
+	if res.Ready || !strings.Contains(res.Failure, "refused the request") {
+		t.Fatalf("result %+v", res)
+	}
+	select {
+	case <-r.Ready():
+		t.Fatal("Ready closed for a refused prompt")
+	default:
+	}
+}
+
+// A resume result must be a JSON object ({} allowed); session/load's may
+// also be null. A malformed one is not a verified continuation; an invalid
+// conversation id is never sent.
+func TestAgyResumeResultValidated(t *testing.T) {
+	s, state := agySpec(t)
+	first := agyResult(t, agyStart(t, s))
+	if first.Failure != "" {
+		t.Fatalf("first %+v", first)
+	}
+	resume := s
+	resume.Session = harness.Session{ID: first.SessionID, Resume: true}
+	for _, c := range []struct {
+		raw  string
+		load bool
+		ok   bool
+	}{{`{}`, false, true}, {`null`, true, true}, {`null`, false, false}, {`"x"`, false, false}, {`[1]`, true, false}, {`{"sessionId":7}`, false, false}} {
+		r := resume
+		r.Launch.Env = append(slicesClone(r.Launch.Env), "FAKE_AGY_RESUME_RESULT="+c.raw)
+		if c.load {
+			r.Launch.Env = append(r.Launch.Env, "FAKE_AGY_LOAD=1")
+		}
+		res := agyResult(t, agyStart(t, r))
+		if c.ok != (res.Failure == "" && res.Answer != "") || !c.ok && res.Ready {
+			t.Fatalf("%s load=%v: result %+v", c.raw, c.load, res)
+		}
+	}
+	before := len(fakeharness.Inputs(state))
+	bad := s
+	bad.Session = harness.Session{ID: "not-a-conversation", Resume: true}
+	res := agyResult(t, agyStart(t, bad))
+	if res.Failure == "" || res.Ready || len(fakeharness.Inputs(state)) != before {
+		t.Fatalf("invalid id: result %+v", res)
+	}
+}
+
+func slicesClone(s []string) []string { return append([]string(nil), s...) }
+
+// A chat stop cancels the request's start context, then the run: on a
+// warm worker the session/cancel still reaches agy past the start fence.
+func TestAgyWarmChatStopSendsCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, state := agySpec(t)
+	s.Prompt = "start WAIT_STEER"
+	start, stop := context.WithCancel(ctx)
+	s.StartContext = start
+	r, err := harness.NewPool(harness.WarmConfig{}).Start(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitReady(t, r)
+	stop()
+	r.Cancel()
+	if res := agyResult(t, r); !res.Cancelled {
+		t.Fatalf("result %+v", res)
+	}
+	<-r.Exited()
+	if _, err := os.Stat(filepath.Join(state, "agy-cancel")); err != nil {
+		t.Fatal("no session/cancel after the start fence closed")
+	}
+}
+
+// One-shot and cap-zero agy runs get the native interrupt too.
+func TestAgyOneShotStopSendsCancel(t *testing.T) {
+	for _, name := range []string{"one-shot", "cap-zero"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s, state := agySpec(t)
+			s.Prompt = "start WAIT_STEER"
+			var r *harness.Run
+			var err error
+			if name == "one-shot" {
+				r, err = harness.Start(ctx, s)
+			} else {
+				r, err = harness.NewPool(harness.WarmConfig{MaxWarmPerHarness: map[string]int{"agy": 0}}).Start(ctx, s)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Warm() {
+				t.Fatal("retained")
+			}
+			waitReady(t, r)
+			r.Cancel()
+			if res := agyResult(t, r); !res.Cancelled {
+				t.Fatalf("result %+v", res)
+			}
+			<-r.Exited()
+			if _, err := os.Stat(filepath.Join(state, "agy-cancel")); err != nil {
+				t.Fatal("no session/cancel")
+			}
+		})
 	}
 }

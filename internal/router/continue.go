@@ -112,6 +112,13 @@ func (c *conv) next(t *turn, d *doneEvent) (why string, s step) {
 	default:
 		return "", s
 	}
+	if d.harness != "" && !harness.HasRunRecord(d.harness) {
+		// The engine took the request and Heimdall cannot read what it did
+		// (AGY): another attempt could repeat completed or in-doubt tool
+		// calls blindly, so the run stops here for the person to review.
+		d.res.Warning = joinNote(d.res.Warning, noRecordNote(d.harness))
+		return "", s
+	}
 	s = step{refused: slices.Clone(t.refused), failed: slices.Clone(t.failed)}
 	for _, h := range d.startFailed {
 		s.failed = with(s.failed, h)
@@ -134,6 +141,19 @@ func (c *conv) next(t *turn, d *doneEvent) (why string, s step) {
 		return "", s
 	}
 	return why, s
+}
+
+// noRecordNote: a durable run not continued because its engine keeps no
+// native record Heimdall can read.
+func noRecordNote(h string) string {
+	return "not continued: " + h + " keeps no record Heimdall can read, so its tool calls could repeat; check what it already did before resending"
+}
+
+func joinNote(a, b string) string {
+	if a == "" {
+		return b
+	}
+	return a + "; " + b
 }
 
 func with(list []string, h string) []string {
@@ -276,6 +296,12 @@ func (c *conv) prepare(ctx context.Context, t *turn, attempt int, cont *continua
 			}
 			cont.record = harness.ReadRunRecord(cont.prev, launch, cont.session, t.started, since)
 		}
+	}
+	if cont.why == "restart" && cont.prev != "" && !harness.HasRunRecord(cont.prev) {
+		// A restart cut an attempt on an engine whose record Heimdall cannot
+		// read: as in next, the run stops for review, never re-run blind.
+		end(doneEvent{harness: cont.prev, res: harness.Result{Failure: "interrupted by a restart", Warning: noRecordNote(cont.prev), SessionID: cont.session}})
+		return
 	}
 	inDoubt := slices.Clone(cont.record.InDoubt)
 	for _, r := range cont.record.Requests {

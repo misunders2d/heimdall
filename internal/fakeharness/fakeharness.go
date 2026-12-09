@@ -1003,7 +1003,14 @@ func (f *fake) codex() {
 // session/request_permission and records the reply in STATE/agy-permission;
 // ASK_INPUT sends another client request. REFUSESTEER refuses the next
 // prompt (a steer) with an error, then answers. TOOL reports one tool call after
-// commentary text. FAKE_AGY_AUTH=1 refuses session/new as unauthenticated.
+// commentary text; TOOLONLY ends after the tool with no text after it;
+// TOOLEXIT exits after the tool completed, before any reply. BARESTOP=WHY
+// (with WAIT_STEER) ends the earlier prompt with a bare WHY stop reason
+// when a steer arrives. STALEREJECT sends session-level updates, then
+// refuses the prompt with an error. A prompt is taken with a thought
+// chunk (usage_update alone is session-level). FAKE_AGY_AUTH=1 refuses
+// session/new as unauthenticated; FAKE_AGY_RESUME_RESULT=RAW answers
+// session/resume and session/load with that raw JSON result.
 func (f *fake) agy() {
 	if file, err := os.OpenFile(filepath.Join(f.state, "pids"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); err == nil {
 		fmt.Fprintln(file, os.Getpid())
@@ -1071,6 +1078,10 @@ func (f *fake) agy() {
 			if method == "session/load" {
 				chunk("REPLAYED old answer")
 			}
+			if raw := os.Getenv("FAKE_AGY_RESUME_RESULT"); raw != "" {
+				result(id, json.RawMessage(raw))
+				continue
+			}
 			result(id, map[string]any{"sessionId": conv})
 		case "session/prompt":
 			if !f.agyTurn(id, params, conv, path, update, chunk, result, usage) {
@@ -1086,10 +1097,17 @@ func (f *fake) agyTurn(id any, params map[string]any, conv, path string, update 
 	f.prompt, _ = acpContent(params["prompt"])
 	_, images := acpContent(params["prompt"])
 	f.record("prompt", f.prompt, images)
+	if f.has("STALEREJECT") {
+		update(map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 1000})
+		update(map[string]any{"sessionUpdate": "session_info_update", "title": "old"})
+		f.emit(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32603, "message": "prompt rejected"}})
+		return true
+	}
 	f.failPre()
 	f.turn++
 	_ = os.WriteFile(path, []byte(strconv.Itoa(f.turn)), 0o600)
 	update(map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 1000})
+	update(map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "thinking"}})
 	f.failPost()
 	if f.has("SLOW") {
 		time.Sleep(2 * time.Second)
@@ -1114,6 +1132,14 @@ func (f *fake) agyTurn(id any, params map[string]any, conv, path string, update 
 		chunk("Let me check. ")
 		update(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "c1", "name": "run_command", "kind": "execute", "status": "in_progress", "title": "echo private-args"})
 		update(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "c1", "name": "run_command", "kind": "execute", "status": "completed", "title": "echo private-args"})
+		if f.has("TOOLEXIT") {
+			fmt.Fprintln(os.Stderr, "fake: exited after a tool")
+			os.Exit(4)
+		}
+		if f.has("TOOLONLY") {
+			result(id, map[string]any{"stopReason": "end_turn", "usage": usage})
+			return true
+		}
 	}
 	current := id
 	if f.has("REFUSESTEER") {
@@ -1155,6 +1181,15 @@ func (f *fake) agyTurn(id any, params map[string]any, conv, path string, update 
 							_ = os.WriteFile(filepath.Join(f.state, "agy-cancel"), nil, 0o600)
 							result(m["id"], map[string]any{"stopReason": "cancelled"})
 							return true
+						}
+					}
+				}
+				if _, why, ok := strings.Cut(f.prompt, "BARESTOP="); ok {
+					// A bare stop that is no handover: the steer is not taken.
+					result(current, map[string]any{"stopReason": strings.Fields(why + " ")[0]})
+					for {
+						if _, ok := f.read(); !ok {
+							return false
 						}
 					}
 				}

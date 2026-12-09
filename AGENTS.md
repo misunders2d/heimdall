@@ -270,10 +270,12 @@ the `heimdall-live` unit.
   `harness.idle_timeout_seconds` defaults to 900, `max_lifetime_seconds`
   to 14400, `max_warm` to 8 (idle LRU), `run_timeout_seconds` to 1200;
   `max_warm_per_harness` caps one harness's idle workers inside that
-  (default `{"agy": 2}`, merged with config; 0 keeps none).
+  (default `{"agy": 2}`, merged with config; 0 keeps none); like idle
+  expiry, it never evicts a worker with pending native background work.
   Idle workers hold no `max_parallel` slot; native results release slots.
   Stop sends native interrupt (Pi/OMP abort, Claude control request, Codex
-  turn/interrupt), then discards the unclean process/session with bounded
+  turn/interrupt, AGY `session/cancel` past the start fence, one-shot and
+  cap-zero runs too), then discards the unclean process/session with bounded
   SIGTERM/SIGKILL fallback. Exactly one stop command reply; no duplicate
   cancelled-turn final. All workers are terminated and waited for at shutdown.
   Per-turn hooks remain native; session-end hooks move to worker exit.
@@ -308,7 +310,10 @@ the `heimdall-live` unit.
   owner's scheduled agent run (not watch checks, reviews or MCP controls)
   continue as the same turn when an attempt is cut off: a restart or crash,
   its time limit, an engine failure or a step its safety check refused, a
-  recovered panic. The next attempt runs on the same engine (the first, a
+  recovered panic. An engine whose native record Heimdall cannot read (AGY)
+  is never continued once it took the request (or after a restart cut it):
+  the run ends as that attempt did, noting it was not continued, for the
+  person to check what it did. The next attempt runs on the same engine (the first, a
   pin included, is stored with the turn) and reopens its session when the
   native record holds this run's input (a user message since the run
   began; a reused session's older history does not count). A refused
@@ -476,9 +481,11 @@ thinking stream and live-session reply registration.
 - Steering: Pi/OMP RPC `steer`, Claude stream-json user input confirmed by
   its replay, Codex `turn/steer`, AGY a second `session/prompt`: agy ends
   the earlier prompt with a bare `end_turn` (the handover, accepted) and
-  the turn with the steered answer; a prompt agy answered with usage before
-  reading the steer leaves it unknown, `session/cancel` is sent and the
-  session is not resumed. OMP answers
+  the turn with the steered answer (only a bare `end_turn`: a bare
+  `cancelled`, `refusal` or `max_tokens` ends the request); a prompt agy
+  answered with usage before reading the steer leaves it unknown,
+  `session/cancel` is requested (unconfirmed) and the session is not
+  resumed. Text before an AGY tool call is never the answer. OMP answers
   the prompt and each steer with separate final texts; all are kept. A
   Claude steer written while Claude produced its result runs as Claude's
   next turn in the stream: no more input is sent and that turn is waited
