@@ -732,6 +732,20 @@ func TestAgyRenewalRotationWrittenBack(t *testing.T) {
 		t.Fatalf("after rotation: %v, renewals %d", err, *calls)
 	}
 
+	// A rotated login too short for a lease is still written back: the
+	// owner's old refresh token may be dead. The launch is refused.
+	l4, dir4 := leaseLaunch(t)
+	agyOwnerToken(t, "OWNER_ACCESS_OLD", now.Add(10*time.Minute))
+	stubAgyRenew(t, func() ([]byte, error) {
+		return agyLoginJSON("OWNER_ACCESS_SHORT", "ROTATED_SHORT", now.Add(20*time.Minute)), nil
+	})
+	if _, err := agyLease(context.Background(), dir4, l4, nil, nil, now); err == nil {
+		t.Fatal("short renewed login leased")
+	}
+	if raw, _ := os.ReadFile(agyTokenFile()); !strings.Contains(string(raw), "ROTATED_SHORT") {
+		t.Fatal("rotated refresh token dropped", string(raw))
+	}
+
 	// The owner's file changed while the renewal ran (the owner's own agy
 	// renewed it): it is never overwritten, and the launch is refused.
 	l3, dir3 := leaseLaunch(t)

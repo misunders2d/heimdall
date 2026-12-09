@@ -567,18 +567,19 @@ func agyOwnerLogin(ctx context.Context, now time.Time) (map[string]any, error) {
 	if err != nil {
 		return nil, refused
 	}
+	if rotated, ok := agyRefreshSource(renewed); ok && rotated != source {
+		// The server rotated the refresh token: the owner's old one may be
+		// dead, so the renewed login replaces the owner's file (even one too
+		// short for a lease), or the owner's own agy is signed out. Never
+		// the copy with the forged expiry: it must hold a live access token.
+		if _, live := readAgyLogin(renewed, time.Now().Add(-employeeLeaseLimit-5*time.Minute)); !live || agyWriteBack(owner, renewed) != nil {
+			return nil, refused
+		}
+		source = rotated // keyed on the new token
+	}
 	login, ok := readAgyLogin(renewed, now)
 	if !ok {
 		return nil, refused
-	}
-	if rotated, ok := agyRefreshSource(renewed); ok && rotated != source {
-		// The server rotated the refresh token: the owner's old one may be
-		// dead, so the renewed login replaces the owner's file, or the
-		// owner's own agy is signed out. Keyed on the new token.
-		if agyWriteBack(owner, renewed) != nil {
-			return nil, refused
-		}
-		source = rotated
 	}
 	token := login["token"].(map[string]any)
 	c := &agyRenewal{source: source}
