@@ -145,6 +145,17 @@ link_engine() {
  ln -sfn "../runtime/$name/$name" "$root/bin/$name"
 }
 link_engine omp
+# AGY is one root 0755 ELF in /usr/local/bin (no helpers beside it; its
+# --process-per-session worker is the same binary): linked, never copied.
+link_system_engine() {
+ local name=$1 src
+ src=$(readlink -f "$2") || return 0
+ [[ -f $src ]] || { echo "skip $name: $2 not installed"; return 0; }
+ head -c4 "$src" | cmp -s - <(printf '\177ELF') || { echo "refuse $name: $src is not an ELF executable" >&2; exit 1; }
+ [[ $(stat -c '%u %a' "$src") == "0 755" ]] || { echo "refuse $name: $src is not root 0755" >&2; exit 1; }
+ ln -sfn "$src" "$root/bin/$name"
+}
+link_system_engine agy /usr/local/bin/agy
 # Existing account was provisioned with nobody ownership; account stays uid 997.
 chown heimdall-employee:heimdall-employee "$emp_home"
 chmod 0700 "$emp_home"
@@ -162,10 +173,17 @@ for path in .agents/skills .claude/skills .gemini/config/skills; do link_new "$r
 for path in runtime/node runtime/pi/package.json runtime/pi/dist/main.js runtime/pi/node_modules/jiti/package.json bin/pi; do
  runuser -u heimdall-employee -- test -r "$root/$path" || { echo "employee cannot read $root/$path" >&2; exit 1; }
 done
-for name in claude codex omp; do
+for name in claude codex omp agy; do
  [[ -e $root/bin/$name ]] || continue
  runuser -u heimdall-employee -- test -x "$root/bin/$name" || { echo "employee cannot run $root/bin/$name" >&2; exit 1; }
 done
+# Employee AGY's tool boundary is its lease's restricted agent (--agent
+# heimdall-employee); Heimdall's own binary is its PreToolUse guard on top,
+# and agy runs a tool whose hook cannot start: the employee must be able to
+# run it.
+if [[ -e $root/bin/agy ]]; then
+ runuser -u heimdall-employee -- test -x /usr/local/bin/heimdall || { echo "employee cannot run /usr/local/bin/heimdall (employee AGY guard)" >&2; exit 1; }
+fi
 for path in "$root"/runtime/claude/claude-* "$root"/runtime/codex/codex-*; do
  [[ -f $path && -x $path ]] || continue
  runuser -u heimdall-employee -- test -x "$path" || { echo "employee cannot run $path" >&2; exit 1; }

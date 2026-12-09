@@ -1915,10 +1915,11 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		}
 		sess := harness.Session{}
 		// One policy snapshot per attempt: what the launch carries, its warm
-		// fingerprint and the hash recorded with its session. AGY loads the
-		// owner's files itself and takes none.
+		// fingerprint and the hash recorded with its session. Owner AGY
+		// loads the owner's files itself and takes none; employee AGY's
+		// lease has none, so it carries the policy like employee Claude.
 		var policy harness.PolicySnapshot
-		if h != "agy" {
+		if h != "agy" || t.role == core.RoleEmployee {
 			policy = c.r.opt.Policy.Current()
 		}
 		// Capture a retained process BEFORE reading clean state. A native
@@ -2606,7 +2607,12 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		text = "⚠ " + refusalNote(t, d.harness, res) + "."
 	case res.NeedsHuman != "":
 		e.State, e.ItemState, e.Detail = store.TurnNeedsHuman, store.InNeedsHuman, res.NeedsHuman
-		text = "⚠ " + d.harness + " needs a native approval or input that this turn cannot collect. Nothing was approved.\n" + res.NeedsHuman
+		approved := "Nothing was approved."
+		if res.Approved {
+			// An earlier allowed call (employee AGY's business MCP) ran.
+			approved = "Earlier allowed tool calls may have run; this step was not approved."
+		}
+		text = "⚠ " + d.harness + " needs a native approval or input that this turn cannot collect. " + approved + "\n" + res.NeedsHuman
 	case res.Cancelled:
 		e.State, e.ItemState, e.Detail = store.TurnCancelled, store.InCancelled, "cancelled"
 		text = "⏹ The turn was cancelled."

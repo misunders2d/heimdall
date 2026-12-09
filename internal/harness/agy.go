@@ -20,12 +20,15 @@ package harness
 // stdin stays open between turns); images go natively as ACP image blocks;
 // the conversation's session rules go in _meta.antigravity.systemPrompt.append
 // at every cold session/new or session/resume (never the owner's policy: agy loads the owner's files
-// itself); mcpServers is passed through (empty for now); public tool
+// itself; an employee's carry the shared AGENTS.md and policy, as employee
+// Claude's); mcpServers is empty for owners and carries an employee's
+// approved business servers in-band (never argv or a file); public tool
 // progress is reported; ready (the side-effect boundary) is agy's first
 // turn update after the prompt (message, thought or tool; never a
-// session-level usage_update or session_info_update) or its non-error reply. A permission request is rejected once (never
-// allowed) and any other client request is refused (-32601); either ends
-// the turn as needs human. Owner launches add --dangerously-skip-permissions
+// session-level usage_update or session_info_update) or its non-error reply. A permission request is rejected once and
+// any other client request is refused (-32601); either ends the turn as
+// needs human. The one exception: an employee turn's call to an approved
+// business MCP server is allowed once (mcpApprovalLocked). Owner launches add --dangerously-skip-permissions
 // (Heimdall's choice, not AgentNet's: agy acp ignores --mode); employees
 // never get it.
 
@@ -39,6 +42,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -88,7 +92,10 @@ type agyBridge struct {
 	dir, prompt, rules string
 	images             []Image
 	mcpServers         []any
-	session            string // expected (resume, warm) or assigned by session/new
+	approvedMCP        []string // employee: the servers whose MCP calls Heimdall approves
+	secrets            []string // employee: the turn's bearers, never in a failure text
+	ephemeral          bool     // employee: its conversation dies with the lease; never resumed
+	session            string   // expected (resume, warm) or assigned by session/new
 	resume, attached   bool
 	imageOK            bool // agy takes image blocks (promptCapabilities.image)
 	next               int64
@@ -99,6 +106,7 @@ type agyBridge struct {
 	seen               map[string]string   // steers agy took: id → text
 
 	active, done, published, failed bool
+	approved                        bool // Heimdall allowed a tool call this request
 	// A stop and the prompt's write are fenced: a stop before the write
 	// began (cancelled, set without the bridge lock; read under mu) means
 	// the prompt is never written; once it began (promptBegun, under mu)
@@ -569,7 +577,19 @@ func (b *agyBridge) event(raw []byte) {
 	hasID := len(m.ID) > 0 && !bytes.Equal(m.ID, []byte("null"))
 	switch {
 	case m.Method != "" && hasID:
-		b.requestLocked(m.ID, m.Method, m.Params)
+		strictEnv := false
+		if !jsonDuplicateKeys(raw) {
+			if env, ok := jsonFields(raw, "jsonrpc", "id", "method", "params", "result", "error"); ok {
+				if method, ok := jsonField(env, "method"); ok && method == m.Method {
+					if idRaw, ok := env["id"]; ok && len(idRaw) > 0 && !bytes.Equal(bytes.TrimSpace(idRaw), []byte("null")) {
+						if ver, ok := jsonOptionalString(env, "jsonrpc"); ok && (ver == "" || ver == "2.0") {
+							strictEnv = true
+						}
+					}
+				}
+			}
+		}
+		b.requestLocked(m.ID, m.Method, m.Params, strictEnv)
 	case m.Method == "session/update":
 		b.updateLocked(m.Params)
 	case m.Method != "":
@@ -586,22 +606,35 @@ func (b *agyBridge) event(raw []byte) {
 // requestLocked answers what agy asks of its client. Nothing is allowed on
 // the caller's behalf: a permission is rejected once (never "always") and
 // any other request is refused; either way the turn needs a human.
-func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json.RawMessage) {
+func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json.RawMessage, strictEnv bool) {
 	reply := map[string]any{"jsonrpc": "2.0", "id": id}
 	why := "Antigravity is waiting for native input; this turn was not retried."
 	if method == "session/request_permission" {
-		var p struct {
-			Options []struct {
-				OptionID string `json:"optionId"`
-				Kind     string `json:"kind"`
-			} `json:"options"`
+		if strictEnv {
+			if option := b.mcpApprovalLocked(params); option != "" {
+				// The side-effect boundary comes first: once allowed, the call
+				// may run, so no fallback may re-run this turn elsewhere.
+				b.readyLocked()
+				b.approved = true
+				reply["result"] = map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": option}}
+				b.writeLocked(reply, "Antigravity did not accept the tool approval")
+				return
+			}
 		}
-		_ = json.Unmarshal(params, &p)
+		// reject_once only from a well-formed envelope and request naming
+		// this session, a toolCall object, and exactly one reject_once
+		// option by an id no other option shares; anything malformed,
+		// duplicated or ambiguous is cancelled.
 		outcome := map[string]string{"outcome": "cancelled"}
-		for _, o := range p.Options {
-			if o.Kind == "reject_once" && o.OptionID != "" {
-				outcome = map[string]string{"outcome": "selected", "optionId": o.OptionID}
-				break
+		if strictEnv && !jsonDuplicateKeys(params) {
+			if p, ok := jsonFields(params, "sessionId", "toolCall", "options"); ok {
+				if session, ok := jsonField(p, "sessionId"); ok && session != "" && session == b.session && acpObject(p["toolCall"]) {
+					if options, ok := agyOptions(p["options"]); ok {
+						if id, ok := agyUniqueOption(options, "reject_once"); ok {
+							outcome = map[string]string{"outcome": "selected", "optionId": id}
+						}
+					}
+				}
 			}
 		}
 		reply["result"] = map[string]any{"outcome": outcome}
@@ -611,6 +644,133 @@ func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json
 	}
 	b.writeLocked(reply, "")
 	b.humanLocked(why)
+}
+
+// agyMCPKinds are the ACP tool kinds accepted on a call_mcp_tool approval.
+// Checked live on agy 1.5.27 (Contabo 2026-12-09): call_mcp_tool sends
+// kind "execute", status "pending", and matching args + rawInput. Other
+// generic call kinds ("", "other", "fetch") stay admitted; a kind naming
+// another operation (read, edit, delete, move, search, think, switch_mode)
+// is refused.
+var agyMCPKinds = []string{"", "other", "execute", "fetch"}
+
+// agyOpenStatuses are the tool statuses a permission may still be asked in.
+var agyOpenStatuses = []string{"", "pending", "in_progress"}
+
+// mcpApprovalLocked returns the allow_once option for the one permission
+// Heimdall grants: an employee turn's call_mcp_tool on a server it approved
+// (its own list, never model input), in this conversation, while this
+// request's prompt runs (never during session/new, session/resume or
+// before the prompt was written). agy 1.5.27 asks for every MCP call under
+// request-review and ignores settings.json permissions.allow over ACP
+// (checked on Contabo 2026-12-09). The request must be unambiguous: no
+// duplicate keys (encoding/json's Unicode folding), exact key names at
+// every level read, args and rawInput both present and identical field for
+// field, an open status, and exactly one allow_once option whose id no
+// other option shares. Anything else returns "" and is rejected.
+func (b *agyBridge) mcpApprovalLocked(params json.RawMessage) string {
+	if len(b.approvedMCP) == 0 || !b.active || !b.prompted || jsonDuplicateKeys(params) {
+		return ""
+	}
+	// Exact keys at every level read: encoding/json would bind "SESSIONID".
+	p, ok := jsonFields(params, "sessionId", "toolCall", "options")
+	if !ok {
+		return ""
+	}
+	session, sessioned := jsonField(p, "sessionId")
+	call, called := jsonFields(p["toolCall"], "name", "kind", "status", "args", "rawInput")
+	name, named := jsonField(call, "name")
+	kind, kinded := jsonOptionalString(call, "kind")
+	status, statused := jsonOptionalString(call, "status")
+	if !sessioned || !called || !named || !kinded || !statused || session == "" || session != b.session || name != "call_mcp_tool" ||
+		!slices.Contains(agyMCPKinds, kind) || !slices.Contains(agyOpenStatuses, status) {
+		return ""
+	}
+	args, raw := call["args"], call["rawInput"]
+	server, ok := agyArg(args, "ServerName")
+	tool, toolNamed := agyArg(args, "ToolName")
+	if !ok || !toolNamed || server != "mellanni" || !slices.Contains(b.approvedMCP, server) {
+		return ""
+	}
+	rawServer, _ := agyArg(raw, "ServerName")
+	rawTool, _ := agyArg(raw, "ToolName")
+	if rawServer != server || rawTool != tool || !agySameFields(args, raw) {
+		return ""
+	}
+	options, ok := agyOptions(p["options"])
+	if !ok {
+		return ""
+	}
+	option, _ := agyUniqueOption(options, "allow_once")
+	return option
+}
+
+// agyOption is one ACP permission option, by its exact keys.
+type agyOption struct{ id, kind string }
+
+// agyOptions are a permission request's options: a non-empty array of
+// objects, each with a string optionId and kind under those exact keys.
+func agyOptions(raw json.RawMessage) ([]agyOption, bool) {
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) != nil || len(items) == 0 {
+		return nil, false
+	}
+	out := make([]agyOption, 0, len(items))
+	for _, item := range items {
+		o, ok := jsonFields(item, "optionId", "kind")
+		id, identified := jsonField(o, "optionId")
+		kind, kinded := jsonField(o, "kind")
+		if !ok || !identified || !kinded {
+			return nil, false
+		}
+		out = append(out, agyOption{id, kind})
+	}
+	return out, true
+}
+
+// agyUniqueOption is the id of the one option of kind: exactly one such
+// option, with a non-empty id no other option shares (else it could read
+// as that one).
+func agyUniqueOption(options []agyOption, kind string) (string, bool) {
+	id, found := "", 0
+	ids := map[string]int{}
+	for _, o := range options {
+		ids[o.id]++
+		if o.kind == kind {
+			id, found = o.id, found+1
+		}
+	}
+	if found != 1 || id == "" || ids[id] != 1 {
+		return "", false
+	}
+	return id, true
+}
+
+// agySameFields: two JSON objects are equal, field for field (exact
+// numbers), with no field only one carries.
+func agySameFields(a, b json.RawMessage) bool {
+	decode := func(raw json.RawMessage) (map[string]any, bool) {
+		var m map[string]any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if dec.Decode(&m) != nil || m == nil {
+			return nil, false
+		}
+		return m, true
+	}
+	x, ok := decode(a)
+	y, ok2 := decode(b)
+	return ok && ok2 && len(x) == len(y) && reflect.DeepEqual(x, y)
+}
+
+// agyMCPServers is ACP's mcpServers for an employee turn: each approved
+// business server over HTTP with the turn's signed caller bearer.
+func agyMCPServers(servers []employeeServer) []any {
+	out := []any{}
+	for _, s := range servers {
+		out = append(out, map[string]any{"type": "http", "name": s.Name, "url": s.URL, "headers": []any{map[string]string{"name": "Authorization", "value": "Bearer " + s.Token}}})
+	}
+	return out
 }
 
 func (b *agyBridge) updateLocked(raw json.RawMessage) {
@@ -800,7 +960,7 @@ func (b *agyBridge) errorLocked(e *acpError, why string) bool {
 		b.failLocked("Antigravity requires sign-in for this OS user; sign in natively, then retry.")
 		return true
 	}
-	if m := clip([]byte(e.Message)); m != "" {
+	if m := clip([]byte(redactBearers(e.Message, b.secrets))); m != "" {
 		why += ": " + m
 	}
 	b.failLocked(why)
@@ -936,7 +1096,10 @@ func (l *limitedBuffer) reset() {
 func (b *agyBridge) outcome() outcome {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	o := outcome{failure: b.failure, human: b.human, session: b.session, unsent: !b.promptBegun}
+	o := outcome{failure: b.failure, human: b.human, session: b.session, unsent: !b.promptBegun, approved: b.approved}
+	if b.ephemeral {
+		o.session = "" // its conversation went with the lease
+	}
 	if b.published {
 		o.answer = b.answer
 		if b.late {

@@ -239,12 +239,17 @@ type Result struct {
 	// prompt was never written, e.g. a limit or stop during initialize or
 	// session/new), so it cannot have acted. False when unknown.
 	NotSent bool
+	// Approved: Heimdall allowed a native tool call in this turn (employee
+	// AGY's approved business MCP), so a later NeedsHuman must not claim
+	// nothing was approved.
+	Approved bool
 }
 
 // Run is one started native turn.
 type Run struct {
 	policy           PolicySnapshot // the owner's policy this process was launched with
 	contextTaken     func()
+	secrets          []string // the turn's bearers, redacted from every result text
 	contextOnce      sync.Once
 	schedulerControl bool
 	scheduledJob     string // trusted scheduled origin; see Spec.ScheduledJob
@@ -293,6 +298,7 @@ type outcome struct {
 	refusal                         string   // Claude's native safety check refused a step (Result.Refusal)
 	atExit                          bool     // the answer was published when the process exited, so its exit status counts
 	unsent                          bool     // the request provably never reached native input (AGY: its prompt's write never began)
+	approved                        bool     // Heimdall allowed a native tool call this request (Result.Approved)
 }
 
 // bridge is one native protocol adapter: it reads the harness's stdout and
@@ -336,6 +342,21 @@ func sessionArgs(name string, s Session, home string) ([]string, error) {
 	return nil, nil // agy: the conversation is chosen in the protocol
 }
 
+// nativeCommand is the program and arguments a turn runs: the native
+// engine, except a real employee AGY turn (a lease, a uid switch), which
+// runs it through `heimdall hook agy-sandbox --` (agy_sandbox_linux.go).
+// No Heimdall binary for the sandbox refuses the launch.
+func nativeCommand(spec Spec, args []string) (string, []string, error) {
+	if spec.Caller.Role != core.RoleEmployee || spec.Harness != "agy" || leaseUnswitched {
+		return spec.Launch.Path, args, nil
+	}
+	hook, err := employeeHookBinary()
+	if err != nil || hook == "" {
+		return "", nil, fmt.Errorf("employee AGY sandbox unavailable (%v); launch refused", err)
+	}
+	return hook, append([]string{"hook", "agy-sandbox", "--", spec.Launch.Path}, args...), nil
+}
+
 // Start launches one turn. A returned error means nothing ran.
 func Start(ctx context.Context, spec Spec) (*Run, error) {
 	if spec.StartContext != nil && spec.StartContext.Err() != nil {
@@ -343,6 +364,7 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 	}
 	var leaseRelease func() // the employee lease until a started Run owns it
 	var employeeDeadline time.Time
+	var servers []employeeServer // an employee turn's approved business MCP
 	d, ok := defs[spec.Harness]
 	if !ok {
 		return nil, fmt.Errorf("unknown harness %q", spec.Harness)
@@ -429,7 +451,6 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 				return nil, e
 			}
 		}
-		var servers []employeeServer
 		if employeeLeased(spec) {
 			now := time.Now()
 			servers = employeeMCPAccess(spec, now)
@@ -440,7 +461,7 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 		env = employeeEnv(env, spec.Caller, servers)
 		env = setEnv(env, "HEIMDALL_TURN_DIR", spec.Launch.Dir)
 		lease := ""
-		if spec.Harness == "pi" || switched {
+		if spec.Harness == "pi" || switched || leaseUnswitched {
 			var leaseArgs []string
 			env, leaseArgs, lease, leaseRelease, err = prepareEmployeeTurn(ctx, spec, env, servers)
 			extra = append(extra, leaseArgs...)
@@ -477,9 +498,10 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 			return nil, err
 		}
 	}
-	// Employee Claude reads no CLAUDE.md (settings sources off): the shared
-	// AGENTS.md always goes in its system prompt, policy or not.
-	if spec.Harness == "claude" && spec.Caller.Role == core.RoleEmployee {
+	// Employee Claude reads no CLAUDE.md (settings sources off) and employee
+	// AGY no GEMINI.md (its lease has none): the shared AGENTS.md always
+	// goes in their system prompt, policy or not.
+	if (spec.Harness == "claude" || spec.Harness == "agy") && spec.Caller.Role == core.RoleEmployee {
 		if spec.agents, err = employeeAgents(); err != nil {
 			return nil, err
 		}
@@ -501,20 +523,24 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 	}()
 	extra = contextArgs
 	env = setEnv(env, "HD_CONTEXT_DIR", contextDir)
+	base := slices.Clone(d.args)
+	if spec.Caller.Role == core.RoleEmployee && spec.Harness == "claude" {
+		base = base[:len(base)-2]
+	}
+	path, args, err := nativeCommand(spec, append(base, extra...))
+	if err != nil {
+		return nil, err
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	if !employeeDeadline.IsZero() {
 		cancel()
 		runCtx, cancel = context.WithDeadline(ctx, employeeDeadline)
 	}
-	base := slices.Clone(d.args)
-	if spec.Caller.Role == core.RoleEmployee && spec.Harness == "claude" {
-		base = base[:len(base)-2]
-	}
-	cmd := exec.CommandContext(runCtx, spec.Launch.Path, append(base, extra...)...)
+	cmd := exec.CommandContext(runCtx, path, args...)
 	cmd.Dir, cmd.Env = spec.Launch.Dir, env
 	setProcAttr(cmd, spec.Launch.Cred)
 	cmd.WaitDelay = 5 * time.Second
-	r := &Run{policy: spec.Policy, schedulerControl: spec.SchedulerControl, scheduledJob: spec.ScheduledJob, scheduledRun: spec.ScheduledRun, contextDir: contextDir, caller: spec.Caller, harness: spec.Harness, cmd: cmd, ctx: runCtx, cancel: cancel, done: make(chan struct{}), exited: make(chan struct{}), grace: ExitGrace, term: TermGrace, log: spec.Log}
+	r := &Run{secrets: serverTokens(servers), policy: spec.Policy, schedulerControl: spec.SchedulerControl, scheduledJob: spec.ScheduledJob, scheduledRun: spec.ScheduledRun, contextDir: contextDir, caller: spec.Caller, harness: spec.Harness, cmd: cmd, ctx: runCtx, cancel: cancel, done: make(chan struct{}), exited: make(chan struct{}), grace: ExitGrace, term: TermGrace, log: spec.Log}
 	r.stderr.max = 4 << 10
 	cmd.Stderr = &r.stderr
 	var nativeStdin io.Reader
@@ -543,9 +569,23 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 		}
 	case sessionConversation:
 		var b *agyBridge
-		b, err = newAgyBridge(bridgeCtx, cmd, spec.Prompt, spec.Images, spec.Session, spec.sessionRules())
+		employee := spec.Caller.Role == core.RoleEmployee
+		session := spec.Session
+		if employee {
+			// Its conversation (and the caller's bearer agy keeps there)
+			// lives only in the turn's lease: always a new one, never bound.
+			session = Session{}
+		}
+		b, err = newAgyBridge(bridgeCtx, cmd, spec.Prompt, spec.Images, session, spec.sessionRules())
 		if err == nil {
-			b.progress, b.sessionOpened = spec.Progress, spec.SessionOpened
+			b.progress = spec.Progress
+			if employee {
+				// In-band only: never argv or a config file.
+				b.mcpServers, b.approvedMCP = agyMCPServers(servers), serverNames(servers)
+				b.ephemeral, b.secrets = true, serverTokens(servers)
+			} else {
+				b.sessionOpened = spec.SessionOpened
+			}
 			b.begin()
 			r.bridge = b
 		}
@@ -625,7 +665,7 @@ func (r *Run) finishExit(runErr error) {
 	if r.cause == "" && r.ctx != nil && errors.Is(r.ctx.Err(), context.DeadlineExceeded) {
 		r.cause = CauseTimeout
 	}
-	res := Result{Answer: o.answer, Answers: o.answers, Failure: o.failure, NeedsHuman: o.human, SessionID: o.session, Warning: o.warning, Unclean: o.unclean, Refusal: o.refusal}
+	res := Result{Answer: o.answer, Answers: o.answers, Failure: o.failure, NeedsHuman: o.human, SessionID: o.session, Warning: o.warning, Unclean: o.unclean, Refusal: o.refusal, Approved: o.approved}
 	select {
 	case <-r.bridge.readyCh():
 		res.Ready = true
@@ -641,7 +681,7 @@ func (r *Run) finishExit(runErr error) {
 			// The bridge's missing-result fallback is not a native failure.
 			res.Failure = ""
 		}
-		res = Result{Cancelled: true, Cause: r.cause, Failure: res.Failure, NeedsHuman: res.NeedsHuman, Ready: res.Ready, SessionID: res.SessionID}
+		res = Result{Cancelled: true, Cause: r.cause, Failure: res.Failure, NeedsHuman: res.NeedsHuman, Ready: res.Ready, SessionID: res.SessionID, Approved: res.Approved}
 	case settled && res.Failure == "" && o.atExit && runErr != nil:
 		// The answers stand; the work after them ended in a failed exit.
 		res.Unclean = true
@@ -652,7 +692,7 @@ func (r *Run) finishExit(runErr error) {
 		if res.Failure != "" {
 			why = res.Failure + " (" + why + ")"
 		}
-		if tail := clip([]byte(core.RedactMCPCallbacks(r.stderr.String()))); tail != "" {
+		if tail := stderrTail(r.stderr.String(), r.secrets); tail != "" {
 			why += "; stderr: " + tail
 		}
 		res.Answer, res.Answers, res.Failure = "", nil, why
@@ -756,6 +796,9 @@ func (r *Run) finalize(res Result) {
 		res.Answers = clipAnswers(res.Answers, maxAnswer)
 		res.Answer = joinAnswers(res.Answers)
 		res.NotSent = res.Answer == "" && res.NeedsHuman == "" && r.PromptUnsent()
+		res.Failure = redactBearers(res.Failure, r.secrets)
+		res.Warning = redactBearers(res.Warning, r.secrets)
+		res.NeedsHuman = redactBearers(res.NeedsHuman, r.secrets)
 		r.result = res
 		close(r.done)
 	})
@@ -942,6 +985,13 @@ func joinWarnings(a, b string) string {
 		return b
 	}
 	return a + "; " + b
+}
+
+// stderrTail is a failed process's stderr for its failure text: callbacks
+// and bearers redacted from the whole text first, then clipped, so a cut
+// can never leave part of a secret behind.
+func stderrTail(stderr string, secrets []string) string {
+	return clip([]byte(redactBearers(core.RedactMCPCallbacks(stderr), secrets)))
 }
 
 func clip(b []byte) string {

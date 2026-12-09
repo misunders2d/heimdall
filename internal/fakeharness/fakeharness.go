@@ -1061,6 +1061,10 @@ func (f *fake) agy() {
 			f.instructions, _ = sp["append"].(string)
 			_ = os.WriteFile(path+".rules", []byte(f.instructions), 0o600)
 			_ = os.WriteFile(path, []byte("0"), 0o600)
+			// The session's mcpServers as sent (STATE/agy-mcp-servers).
+			if servers, err := json.Marshal(params["mcpServers"]); err == nil {
+				_ = os.WriteFile(filepath.Join(f.state, "agy-mcp-servers"), servers, 0o600)
+			}
 			f.turn, f.resumed = 0, false
 			if raw := os.Getenv("FAKE_AGY_NEW_RESULT"); raw != "" {
 				result(id, json.RawMessage(raw))
@@ -1125,7 +1129,8 @@ func (f *fake) agyTurn(id any, params map[string]any, conv, path string, update 
 	}
 	if f.has("ASK_HUMAN") || f.has("ASK_INPUT") {
 		req := map[string]any{"jsonrpc": "2.0", "id": "ask-1", "method": "session/request_permission", "params": map[string]any{"sessionId": conv,
-			"options": []any{map[string]any{"optionId": "allow", "kind": "allow_once"}, map[string]any{"optionId": "deny", "kind": "reject_once"}}}}
+			"toolCall": map[string]any{"name": "run_command", "kind": "execute", "status": "pending"},
+			"options":  []any{map[string]any{"optionId": "allow", "kind": "allow_once"}, map[string]any{"optionId": "deny", "kind": "reject_once"}}}}
 		if f.has("ASK_INPUT") {
 			req["method"] = "session/elicit"
 		}

@@ -113,8 +113,8 @@ the `heimdall-live` unit.
   - *Employee (non-root)*: Slack only, admitted by Pi's existing user OR chat whitelist
     after blacklist denial. Unknown callers are ignored, metadata logged only.
     Employees run under a separate UID with confined skill readers, no owner
-    MCP, no Memento and no server administration. Any of OMP, Codex, Claude
-    and Pi may be listed in `employee_harnesses`, each only after
+    MCP, no Memento and no server administration. Any of OMP, Codex, Claude,
+    Pi and AGY may be listed in `employee_harnesses`, each only after
     [native validation](docs/employee-native-validation.md) passes.
   - The employee OS account is checked by uid: never root's or the
     owner's, at startup and on every turn.
@@ -472,12 +472,23 @@ thinking stream and live-session reply registration.
   `thread/resume`; AGY ACP `session/new` / `session/resume` (`session/load`
   fallback, its replay not read). AGY's session rules go in
   `_meta.antigravity.systemPrompt.append` at every cold `session/new` or
-  `session/resume` (a resume's append replaces the old, checked on 1.5.27),
-  never the owner's policy (its `GEMINI.md`
-  includes it). Owner AGY launches add `--dangerously-skip-permissions`
-  (`agy acp` ignores `--mode`); employee AGY stays refused. An ACP
-  permission request is answered `reject_once` (else `cancelled`), any other
-  client request `-32601`; both end the turn *needs human*.
+  `session/resume` (a resume's append replaces the old, checked on 1.5.27).
+  Owner AGY loads policy itself from its `GEMINI.md`, so an owner append
+  carries only the conversation's instructions, never the policy. Employee
+  AGY has no `GEMINI.md`: its append carries the shared `AGENTS.md`, the
+  policy and the conversation's instructions. Owner AGY launches add
+  `--dangerously-skip-permissions` (`agy acp` ignores `--mode`); employee
+  AGY never gets it, runs inside a disposable access-only lease
+  (`--gemini-dir`, `--agent heimdall-employee`, `--sandbox`, `PreToolUse`
+  guard; its controls root-owned and immutable to the employee) under a
+  Linux Landlock ruleset (`heimdall hook agy-sandbox`, fail-closed) with
+  approved business MCP servers in-band and never resumes
+  (`conversations/` dies with the lease). An ACP permission request is
+  answered with its one unique `reject_once` (a malformed, duplicated or
+  ambiguous request `cancelled`) — except an employee turn's unambiguous
+  `call_mcp_tool` on an approved business server, which is allowed once —
+  and any other client request `-32601`; rejections end the turn *needs
+  human*.
 - Steering: Pi/OMP RPC `steer`, Claude stream-json user input confirmed by
   its replay, Codex `turn/steer`, AGY a second `session/prompt`: agy ends
   the earlier prompt with a bare `end_turn` (the handover, accepted) and

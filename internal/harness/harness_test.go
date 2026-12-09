@@ -22,6 +22,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	harness.AgySandboxTestMain()
 	if len(os.Args) == 3 && os.Args[1] == "hook" && os.Args[2] == "employee-read" {
 		if harness.EmployeeReadMCP(os.Stdin, os.Stdout) != nil {
 			os.Exit(1)

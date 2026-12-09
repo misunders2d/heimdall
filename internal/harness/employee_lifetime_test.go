@@ -1,7 +1,9 @@
 package harness
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -81,13 +83,18 @@ func gone(t *testing.T, what, dir string) {
 // (preflight, a 25-minute limit, no warm reuse) without root.
 func leaseFixture(t *testing.T) (string, *syntheticLeases, func(name string) Launch) {
 	t.Helper()
-	bin, state := fakeharness.Install(t, "claude", "codex", "omp", "pi")
+	bin, state := fakeharness.Install(t, "claude", "codex", "omp", "pi", "agy")
 	// The employee preflight wants the engine world-readable, as on the hub.
 	for _, d := range []string{filepath.Dir(bin), bin} {
 		if err := os.Chmod(d, 0755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// Employee AGY's preflight wants its guard binary employee-runnable too;
+	// the test binary's build directory is private.
+	oldHook := employeeHookBinary
+	employeeHookBinary = func() (string, error) { return filepath.Join(bin, "agy"), nil }
+	t.Cleanup(func() { employeeHookBinary = oldHook })
 	home := t.TempDir()
 	s := &syntheticLeases{home: home}
 	old := prepareEmployeeTurn
@@ -107,7 +114,7 @@ var employeeCaller = Caller{Role: core.RoleEmployee, Principal: core.Principal{P
 
 func TestEmployeeLeaseRemovedBeforeExited(t *testing.T) {
 	state, leases, launchFor := leaseFixture(t)
-	for _, name := range []string{"claude", "codex", "omp", "pi"} {
+	for _, name := range []string{"claude", "codex", "omp", "pi", "agy"} {
 		t.Run(name, func(t *testing.T) {
 			for _, c := range []struct {
 				what, prompt string
@@ -178,11 +185,11 @@ func waitFile(t *testing.T, path string) {
 // Every error return after the lease exists removes it before Start returns.
 func TestEmployeeLeaseRemovedOnFailedStart(t *testing.T) {
 	_, leases, launchFor := leaseFixture(t)
-	for _, name := range []string{"claude", "codex", "omp", "pi"} {
+	for _, name := range []string{"claude", "codex", "omp", "pi", "agy"} {
 		t.Run(name, func(t *testing.T) {
-			// The session binding fails after the lease (codex binds later,
-			// from its own thread/start answer).
-			if name != "codex" {
+			// The session binding fails after the lease (codex and agy bind
+			// later, from their own thread/start or session/new answer).
+			if name != "codex" && name != "agy" {
 				_, err := Start(context.Background(), Spec{Harness: name, Caller: employeeCaller, Launch: launchFor(name), Prompt: "synthetic", Session: Session{ID: NewSessionID(name)}, SessionOpened: func(string) error { return errors.New("synthetic binding failure") }})
 				if err == nil || !strings.Contains(err.Error(), "synthetic binding failure") {
 					t.Fatalf("binding: %v", err)
@@ -198,6 +205,12 @@ func TestEmployeeLeaseRemovedOnFailedStart(t *testing.T) {
 				t.Fatal(err)
 			}
 			l.Path = stub
+			if name == "agy" {
+				// Employee AGY starts as its sandbox launcher (Heimdall).
+				old := employeeHookBinary
+				employeeHookBinary = func() (string, error) { return stub, nil }
+				defer func() { employeeHookBinary = old }()
+			}
 			if _, err := Start(context.Background(), Spec{Harness: name, Caller: employeeCaller, Launch: l, Prompt: "synthetic", Session: Session{ID: NewSessionID(name)}}); err == nil {
 				t.Fatal("non-executable engine started")
 			}
@@ -258,4 +271,52 @@ func TestEmployeeLeasesIsolatedAcrossConcurrentTurns(t *testing.T) {
 	hung.Cancel()
 	<-hung.Exited()
 	gone(t, "stopped turn", hungLease)
+}
+
+// Employee AGY through Start: the caller's Mellanni server and signed bearer
+// reach agy in-band in session/new (never argv), and the session rules are
+// the shared AGENTS.md, the policy and the conversation's instructions.
+func TestEmployeeAgyStartCarriesMCPAndRules(t *testing.T) {
+	state, leases, launchFor := leaseFixture(t)
+	useAgents(t, "SHARED-AGENTS")
+	t.Setenv(callerTokenKeyEnv, strings.Repeat("k", 32))
+	capture := filepath.Join(t.TempDir(), "capture.json")
+	l := launchFor("agy")
+	l.Env = append(l.Env, "FAKE_CAPTURE_LAUNCH="+capture)
+	c := Caller{Role: core.RoleEmployee, Principal: core.Principal{Platform: core.PlatformSlack, Team: "T1", ID: "worker@example.com", Email: "worker@example.com", SlackUserID: "U123ABC"}, Conv: core.ConvKey{Interface: "slack", Chat: "D1"}, Private: true}
+	// A stored session (an older Heimdall's) is never resumed or bound: the
+	// conversation and the bearer agy keeps in it live only in the lease.
+	bound := false
+	r, err := Start(context.Background(), Spec{Harness: "agy", Caller: c, Launch: l, Prompt: "synthetic", Instructions: "CONV-RULES", Policy: PolicySnapshot{Text: "OWNER-POLICY", Hash: "h"},
+		Session:       Session{ID: "0a0b0c0d-0000-4000-8000-000000000000", Resume: true},
+		SessionOpened: func(string) error { bound = true; return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := r.Result()
+	<-r.Exited()
+	if res.Failure != "" || res.Answer == "" {
+		t.Fatalf("%+v", res)
+	}
+	if res.SessionID != "" || bound {
+		t.Fatalf("employee AGY session kept: %q, bound %v", res.SessionID, bound)
+	}
+	gone(t, "agy", leases.last(t))
+	ins := fakeharness.Inputs(state)
+	if len(ins) != 1 || ins[0].Instructions != "SHARED-AGENTS\n\nOWNER-POLICY\n\nCONV-RULES" {
+		t.Fatalf("inputs %+v", ins)
+	}
+	raw, _ := os.ReadFile(filepath.Join(state, "agy-mcp-servers"))
+	var servers []struct {
+		Type, Name, URL string
+		Headers         []struct{ Name, Value string }
+	}
+	if json.Unmarshal(raw, &servers) != nil || len(servers) != 1 || servers[0].Type != "http" || servers[0].Name != "mellanni" || servers[0].URL != mellanniMCPURL ||
+		len(servers[0].Headers) != 1 || servers[0].Headers[0].Name != "Authorization" || !strings.HasPrefix(servers[0].Headers[0].Value, "Bearer hw1.") {
+		t.Fatalf("mcpServers %s", raw)
+	}
+	launched, _ := os.ReadFile(capture)
+	if bytes.Contains(launched, []byte("hw1.")) || bytes.Contains(launched, []byte("dangerously")) || !bytes.Contains(launched, []byte("--sandbox")) || !bytes.Contains(launched, []byte(`"--agent","heimdall-employee"`)) {
+		t.Fatalf("launch %s", launched)
+	}
 }

@@ -75,6 +75,19 @@ func main() {
 	var err error
 	switch os.Args[1] {
 	case "hook":
+		if len(os.Args) == 3 && os.Args[2] == "agy-employee-guard" {
+			// AGY's own hook dialect, named by the lease's hooks.json; never
+			// guessed from stdin. agy runs a failing hook's tool, so the
+			// guard always answers (deny on bad input) and exits 0.
+			err = harness.AgyEmployeeGuard(os.Stdin, os.Stdout)
+			break
+		}
+		if len(os.Args) >= 5 && os.Args[2] == "agy-sandbox" && os.Args[3] == "--" {
+			// Employee AGY's launcher (harness.Start): Landlock, then exec
+			// agy. It returns only when agy could not be started confined.
+			err = harness.AgySandbox(os.Args[4:])
+			break
+		}
 		if len(os.Args) == 3 && os.Args[2] == "employee-read" {
 			err = harness.EmployeeReadMCP(os.Stdin, os.Stdout)
 			break

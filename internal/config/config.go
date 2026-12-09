@@ -290,7 +290,7 @@ func (c *Config) fill(staged bool) error {
 	// enabled is the owner's per-engine decision after the hub probe.
 	for _, h := range c.EmployeeHarnesses {
 		if !harness.EmployeeCapable(h) {
-			return fmt.Errorf("employee_harnesses: %q has no validated employee launch (omp, codex, claude, pi)", h)
+			return fmt.Errorf("employee_harnesses: %q has no validated employee launch (omp, codex, claude, pi, agy)", h)
 		}
 	}
 	if c.OwnerSlack != nil {
