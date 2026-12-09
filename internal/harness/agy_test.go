@@ -403,7 +403,8 @@ func TestAgyResumeResultValidated(t *testing.T) {
 		raw  string
 		load bool
 		ok   bool
-	}{{`{}`, false, true}, {`null`, true, true}, {`null`, false, false}, {`"x"`, false, false}, {`[1]`, true, false}, {`{"sessionId":7}`, false, false}} {
+	}{{`{}`, false, true}, {`null`, true, true}, {`null`, false, false}, {`"x"`, false, false}, {`[1]`, true, false}, {`{"sessionId":7}`, false, false},
+		{`{"sessionId":null}`, false, false}, {`{"sessionId":null}`, true, false}, {`{"sessionId":""}`, false, false}, {`{"sessionId":"` + first.SessionID + `"}`, false, true}} {
 		r := resume
 		r.Launch.Env = append(slicesClone(r.Launch.Env), "FAKE_AGY_RESUME_RESULT="+c.raw)
 		if c.load {
@@ -481,5 +482,48 @@ func TestAgyOneShotStopSendsCancel(t *testing.T) {
 				t.Fatal("no session/cancel")
 			}
 		})
+	}
+}
+
+// A session/new result must name the conversation: null, "" or none is
+// not a verified start.
+func TestAgyNewSessionIDValidated(t *testing.T) {
+	for _, raw := range []string{`{"sessionId":null}`, `{"sessionId":""}`, `{}`} {
+		s, _ := agySpec(t)
+		s.Launch.Env = append(slicesClone(s.Launch.Env), "FAKE_AGY_NEW_RESULT="+raw)
+		if res := agyResult(t, agyStart(t, s)); res.Failure == "" || res.Ready || res.Answer != "" {
+			t.Fatalf("%s: result %+v", raw, res)
+		}
+	}
+}
+
+// A limit during the protocol start (agy never answered initialize) ends
+// the request provably unsent; one after the prompt went out does not.
+func TestAgyLimitBeforePromptIsNotSent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, state := agySpec(t)
+	if err := os.WriteFile(filepath.Join(state, "agy-hang-init"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.OneShot, s.Timeout = true, 500*time.Millisecond
+	r, err := harness.NewPool(harness.WarmConfig{}).Start(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := agyResult(t, r)
+	if !res.Cancelled || res.Cause != harness.CauseTimeout || !res.NotSent || res.Ready {
+		t.Fatalf("result %+v", res)
+	}
+	if n := len(fakeharness.Inputs(state)); n != 0 {
+		t.Fatalf("%d prompts reached agy", n)
+	}
+	s.Prompt = "start WAIT_STEER"
+	r, err = harness.NewPool(harness.WarmConfig{}).Start(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := agyResult(t, r); !res.Cancelled || res.NotSent {
+		t.Fatalf("after the prompt: result %+v", res)
 	}
 }

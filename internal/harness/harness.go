@@ -235,6 +235,10 @@ type Result struct {
 	// bounded tool name, or "a step" when it is unknown. Never inputs or
 	// reasons. The router may hand the turn to another engine.
 	Refusal string
+	// NotSent: the request provably never reached the engine (AGY: its
+	// prompt was never written, e.g. a limit or stop during initialize or
+	// session/new), so it cannot have acted. False when unknown.
+	NotSent bool
 }
 
 // Run is one started native turn.
@@ -288,6 +292,7 @@ type outcome struct {
 	unclean                         bool     // with an answer: do not resume the session
 	refusal                         string   // Claude's native safety check refused a step (Result.Refusal)
 	atExit                          bool     // the answer was published when the process exited, so its exit status counts
+	unsent                          bool     // the request provably never reached native input (AGY: its prompt's write never began)
 }
 
 // bridge is one native protocol adapter: it reads the harness's stdout and
@@ -750,6 +755,7 @@ func (r *Run) finalize(res Result) {
 		}
 		res.Answers = clipAnswers(res.Answers, maxAnswer)
 		res.Answer = joinAnswers(res.Answers)
+		res.NotSent = res.Answer == "" && res.NeedsHuman == "" && r.PromptUnsent()
 		r.result = res
 		close(r.done)
 	})
@@ -797,6 +803,13 @@ func (r *Run) Exited() <-chan struct{} { return r.exited }
 // Result is the final outcome; call after Done.
 func (r *Run) Result() Result { <-r.done; return r.result }
 
+// PromptUnsent reports, without waiting, that the request provably never
+// reached the engine (Result.NotSent). After Cancel it is final for AGY:
+// a stop fences the prompt out before Cancel returns.
+func (r *Run) PromptUnsent() bool {
+	return r.bridge != nil && r.bridge.outcome().unsent
+}
+
 // SessionID is the native session as currently known.
 func (r *Run) SessionID() string { return r.bridge.outcome().session }
 
@@ -834,8 +847,14 @@ func (r *Run) cancelFor(cause EndCause) bool {
 	// gets the native interrupt first: agy acp keeps running the prompt
 	// until session/cancel.
 	if r.worker != nil || r.harness == "agy" {
-		go func() {
+		if b, ok := r.bridge.(*agyBridge); ok {
+			// Synchronous: the prompt is fenced before Cancel returns (only
+			// the bridge lock; the cancel's write is queued).
+			b.sendCancel()
+		} else {
 			go r.interrupt()
+		}
+		go func() {
 			select {
 			case <-r.done:
 			case <-time.After(r.term):

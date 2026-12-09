@@ -112,10 +112,12 @@ func (c *conv) next(t *turn, d *doneEvent) (why string, s step) {
 	default:
 		return "", s
 	}
-	if d.harness != "" && !harness.HasRunRecord(d.harness) {
-		// The engine took the request and Heimdall cannot read what it did
-		// (AGY): another attempt could repeat completed or in-doubt tool
-		// calls blindly, so the run stops here for the person to review.
+	if d.harness != "" && !harness.HasRunRecord(d.harness) && !d.res.NotSent {
+		// The engine may have taken the request and Heimdall cannot read
+		// what it did (AGY): another attempt could repeat completed or
+		// in-doubt tool calls blindly, so the run stops here for the person
+		// to review. Only a request that provably never reached the engine
+		// (a limit or stop during its protocol start) continues.
 		d.res.Warning = joinNote(d.res.Warning, noRecordNote(d.harness))
 		return "", s
 	}

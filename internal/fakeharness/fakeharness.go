@@ -1010,7 +1010,9 @@ func (f *fake) codex() {
 // refuses the prompt with an error. A prompt is taken with a thought
 // chunk (usage_update alone is session-level). FAKE_AGY_AUTH=1 refuses
 // session/new as unauthenticated; FAKE_AGY_RESUME_RESULT=RAW answers
-// session/resume and session/load with that raw JSON result.
+// session/resume and session/load with that raw JSON result. A file
+// STATE/agy-hang-init makes the next process hang in initialize (removed).
+// FAKE_AGY_NEW_RESULT=RAW answers session/new with that raw JSON result.
 func (f *fake) agy() {
 	if file, err := os.OpenFile(filepath.Join(f.state, "pids"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); err == nil {
 		fmt.Fprintln(file, os.Getpid())
@@ -1034,6 +1036,11 @@ func (f *fake) agy() {
 		id, method, params := m["id"], m["method"], open(m)
 		switch method {
 		case "initialize":
+			if os.Remove(filepath.Join(f.state, "agy-hang-init")) == nil {
+				// Once: this process never answers its protocol start.
+				time.Sleep(30 * time.Second)
+				return
+			}
 			caps := map[string]any{"loadSession": true, "promptCapabilities": map[string]any{"image": true},
 				"sessionCapabilities": map[string]any{"resume": map[string]any{}},
 				"_meta":               map[string]any{"antigravity": map[string]any{"systemPrompt": map[string]any{"append": true}}}}
@@ -1055,6 +1062,10 @@ func (f *fake) agy() {
 			_ = os.WriteFile(path+".rules", []byte(f.instructions), 0o600)
 			_ = os.WriteFile(path, []byte("0"), 0o600)
 			f.turn, f.resumed = 0, false
+			if raw := os.Getenv("FAKE_AGY_NEW_RESULT"); raw != "" {
+				result(id, json.RawMessage(raw))
+				continue
+			}
 			result(id, map[string]any{"sessionId": conv})
 		case "session/resume", "session/load":
 			conv, _ = params["sessionId"].(string)

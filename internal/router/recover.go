@@ -132,12 +132,20 @@ func (c *conv) recoverTurn(ctx context.Context, t *turn, attempt int) {
 	}
 	c.r.log.Printf("recovered panic (%T) in turn %d runner", p, t.id)
 	t.mu.Lock()
-	run := t.run
+	run, runAttempt := t.run, t.runAttempt
 	t.mu.Unlock()
+	d := doneEvent{t: t, attempt: attempt, res: harness.Result{Failure: "internal error"}, panicked: true}
 	if run != nil {
 		run.Cancel()
+		// After Cancel an AGY prompt is fenced: unsent stays unsent. An
+		// engine of this attempt that may have taken the request is the
+		// attempt's engine, so its guards apply (a run continues only on a
+		// native record Heimdall can read).
+		if runAttempt == attempt && !run.PromptUnsent() {
+			d.harness, d.res.SessionID = run.Harness(), run.SessionID()
+		}
 	}
-	c.sendDone(ctx, doneEvent{t: t, attempt: attempt, res: harness.Result{Failure: "internal error"}, panicked: true})
+	c.sendDone(ctx, d)
 }
 
 // sendSafely is i.Send with a panic reported as a transient failure: the

@@ -542,6 +542,10 @@ func (p *Pool) watch(r *Run, key warmKey, fp [32]byte, born time.Time, epoch uin
 		p.entries[key] = e
 		r.retained.Store(true)
 		p.mu.Unlock()
+		// The turn is pooled before eviction: evictOver waits for another
+		// worker's lock, whose holder may wait on this turn's router (a
+		// background-work start) while the router waits in Warm.
+		close(pooled)
 		if limit := p.cfg.harnessCap(key.Harness); limit >= 0 {
 			p.evictOver(key.Harness, limit)
 		}
@@ -558,7 +562,6 @@ func (p *Pool) watch(r *Run, key warmKey, fp [32]byte, born time.Time, epoch uin
 			p.retire(oldest, "warm LRU eviction")
 		}
 		p.mu.Unlock()
-		close(pooled)
 		idle := time.NewTimer(time.Duration(p.cfg.IdleTimeoutSeconds) * time.Second)
 		defer idle.Stop()
 
@@ -637,6 +640,18 @@ func (p *Pool) evictOver(harness string, limit int) {
 		w := oldest.run.worker
 		w.mu.Lock()
 		p.mu.Lock()
+		n = 0
+		for _, v := range p.entries {
+			if v.key.Harness == harness {
+				n++
+			}
+		}
+		if n <= limit {
+			// Entries claimed or retired meanwhile: the cap holds already.
+			p.mu.Unlock()
+			w.mu.Unlock()
+			return
+		}
 		if p.entries[oldest.key] == oldest {
 			if w.hasPendingLocked() {
 				busy[oldest] = true

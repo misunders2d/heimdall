@@ -732,6 +732,7 @@ type turn struct {
 	stopped      atomic.Bool
 	mu           sync.Mutex
 	run          *harness.Run
+	runAttempt   int               // the attempt run was started for (t.mu)
 	typing       chan struct{}     // closed when the turn ends: stops the typing indicator
 	reset        bool              // the caller reset their sessions: keep none from this turn
 	launch       harness.Launch    // how the harness was launched (t.mu)
@@ -2184,7 +2185,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 				break
 			}
 		}
-		run, err := c.startCandidate(ctx, t, spec)
+		run, err := c.startCandidate(ctx, t, spec, attempt)
 		if err != nil {
 			c.unbind(t, attempt, h, prev, clean, prevPolicy, bound)
 			if t.stopped.Load() || t.startCtx != nil && t.startCtx.Err() != nil {
@@ -2570,7 +2571,8 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		}
 		footer = "(" + strings.Join(clipAll(notes, 160), "; ") + ")"
 	}
-	if d.harness == "" {
+	if d.harness == "" || d.panicked {
+		// Heimdall's own notice: signed, also when the engine had started.
 		footer = strings.TrimSpace("— heimdall " + footer)
 	}
 	if footer != "" {
@@ -2911,14 +2913,14 @@ func stripHarnessTag(text, tag string) string {
 
 // An idle process may die between pool lookup and its next write. Retry only
 // a reused transport which failed before the native side-effect boundary.
-func (c *conv) startCandidate(ctx context.Context, t *turn, spec harness.Spec) (*harness.Run, error) {
+func (c *conv) startCandidate(ctx context.Context, t *turn, spec harness.Spec, runAttempt int) (*harness.Run, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		run, err := c.r.startRun(spec)
 		if err != nil {
 			return nil, err
 		}
 		t.mu.Lock()
-		t.run = run
+		t.run, t.runAttempt = run, runAttempt
 		t.mu.Unlock()
 		if t.stopped.Load() {
 			run.Cancel()

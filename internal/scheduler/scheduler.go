@@ -921,6 +921,20 @@ func (s *Scheduler) End(o Outcome) store.TurnEnd {
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, cause
 		run = s.failed(j, r, cause)
 	}
+	// warned adds the result's delivery note (e.g. a run not continued
+	// because its engine keeps no readable record) to a failure's detail:
+	// after the fixed cause, so category, sign-in hints and shared chats
+	// see the cause only (endNotices).
+	warned := func(cause string) string {
+		w := core.SanitizeNativeError(res.Warning, t.Def.Prompt)
+		switch {
+		case w == "":
+			return cause
+		case strings.Contains(cause, " — "):
+			return cause + "; " + w
+		}
+		return cause + " — " + w
+	}
 	text := strings.TrimSpace(res.Answer)
 	done := !t.Def.Checkpoint && doneLine.MatchString(text)
 	if !t.Def.Checkpoint {
@@ -959,7 +973,7 @@ func (s *Scheduler) End(o Outcome) store.TurnEnd {
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, "creator refused"
 		run, e.Notices = s.refusal(j, t.Def, r, "admission or role changed")
 	case res.Cancelled && res.Cause.Limited():
-		fail(string(res.Cause))
+		fail(warned(string(res.Cause)))
 	case o.Harness == "":
 		e.State, e.ItemState, e.Detail = store.TurnFailed, store.InFailed, "no harness could start"
 		cause := "harness did not start"
@@ -970,9 +984,9 @@ func (s *Scheduler) End(o Outcome) store.TurnEnd {
 	case res.NeedsHuman != "":
 		fail(NeedsHumanCause)
 	case res.Cancelled:
-		fail("cancelled")
+		fail(warned("cancelled"))
 	case res.Failure != "":
-		fail(failureCause(res.Failure, t.Def.Prompt))
+		fail(warned(failureCause(res.Failure, t.Def.Prompt)))
 	case len(o.SignIn) > 0:
 		// The model may explain it in a normal answer: the run still failed.
 		fail(signInCause + strings.Join(o.SignIn, ", "))
