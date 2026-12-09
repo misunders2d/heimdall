@@ -179,9 +179,18 @@ func (b *agyBridge) writeLocked(v any, why string) {
 	turn := b.madeWrites
 	b.madeWrites++
 	b.writes.Add(1)
+	var keep func() bool
+	if why != "" {
+		// Handshake writes (initialize, session/new|resume|load) honor the
+		// stop fence when they take their turn.
+		keep = func() bool { return !b.cancelled.Load() }
+	}
 	go func() {
 		defer b.writes.Done()
-		if err := b.send(turn, v, nil); err != nil && why != "" {
+		err := b.send(turn, v, keep)
+		if errors.Is(err, errAgySkipped) {
+			b.fail(agyStopped)
+		} else if err != nil && why != "" {
 			b.fail(why)
 		}
 	}()
@@ -190,19 +199,23 @@ func (b *agyBridge) writeLocked(v any, why string) {
 // send writes v in its turn; keep, when set, decides then whether it is
 // still to be written. v nil closes the input in its turn instead.
 func (b *agyBridge) send(turn uint64, v any, keep func() bool) error {
-	return b.sendTo(turn, v, keep, false)
+	return b.sendTo(turn, v, keep, nil, false)
 }
 
-// sendTo is send; control (session/cancel) is written past a warm input's
+// sendTo is send; after, when set, runs under writeMu before the next queued
+// write is released. control (session/cancel) is written past a warm input's
 // start fence: a stop cancels the request's start context before it asks
 // agy to cancel the prompt already written.
-func (b *agyBridge) sendTo(turn uint64, v any, keep func() bool, control bool) error {
+func (b *agyBridge) sendTo(turn uint64, v any, keep func() bool, after func(error), control bool) (err error) {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
 	for b.sentWrites != turn {
 		b.writeTurn.Wait()
 	}
 	defer func() {
+		if after != nil {
+			after(err)
+		}
 		b.sentWrites++
 		b.writeTurn.Broadcast()
 	}()
@@ -274,9 +287,9 @@ func (b *agyBridge) promptLocked() {
 		b.promptBegun = true
 		return true
 	}
-	go func() {
-		defer b.writes.Done()
-		err := b.send(turn, call, keep)
+	after := func(err error) {
+		// Publish prompted / promptBegun before advancing sentWrites so a
+		// queued session/cancel sees the completed prompt write outcome.
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		switch {
@@ -292,6 +305,10 @@ func (b *agyBridge) promptLocked() {
 		default:
 			b.failLocked("Antigravity did not accept the request input")
 		}
+	}
+	go func() {
+		defer b.writes.Done()
+		_ = b.sendTo(turn, call, keep, after, false)
 	}()
 }
 
@@ -435,7 +452,7 @@ func (b *agyBridge) sendCancel() {
 	}
 	go func() {
 		defer b.writes.Done()
-		_ = b.sendTo(turn, map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": b.session}}, keep, true)
+		_ = b.sendTo(turn, map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": b.session}}, keep, nil, true)
 	}()
 }
 

@@ -110,3 +110,27 @@ func TestAgyStopBeforePromptWriteFencesIt(t *testing.T) {
 		t.Fatal("not reported unsent")
 	}
 }
+
+// A queued handshake write (session/new queued behind initialize) honors the
+// stop fence when its write turn arrives and never reaches agy.
+func TestAgyStopFencesQueuedHandshakeWrite(t *testing.T) {
+	in := &fenceInput{block: `"initialize"`, entered: make(chan struct{}), release: make(chan struct{})}
+	b := attachAgyBridge(context.Background(), in, t.TempDir(), "hi", nil, "", false, false)
+	b.begin()
+	<-in.entered
+	b.mu.Lock()
+	initID := b.initID
+	b.mu.Unlock()
+	// Queue session/new behind the still-in-flight initialize write, then stop
+	// before initialize returns.
+	_, _ = b.Write([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":1,"agentCapabilities":{}}}`+"\n", initID)))
+	b.sendCancel()
+	close(in.release)
+	b.writes.Wait()
+	if got := strings.Join(in.methods(), ","); got != "initialize" {
+		t.Fatalf("queued handshake write escaped stop fence: %s", got)
+	}
+	if o := b.outcome(); !o.unsent || o.failure != agyStopped {
+		t.Fatalf("outcome %+v", o)
+	}
+}

@@ -839,6 +839,11 @@ func (r *Run) cancelFor(cause EndCause) bool {
 		r.cause = cause
 	}
 	already := r.cancelled.Swap(true)
+	if b, ok := r.bridge.(*agyBridge); ok {
+		// Fence before releasing endMu so even a concurrent Cancel that
+		// returns on already observes the prompt fenced before returning.
+		b.fence()
+	}
 	r.endMu.Unlock()
 	if already {
 		return true
@@ -847,11 +852,6 @@ func (r *Run) cancelFor(cause EndCause) bool {
 	// gets the native interrupt first: agy acp keeps running the prompt
 	// until session/cancel.
 	if r.worker != nil || r.harness == "agy" {
-		if b, ok := r.bridge.(*agyBridge); ok {
-			// The prompt is fenced before Cancel returns: a request whose
-			// prompt was not being written yet provably never reached agy.
-			b.fence()
-		}
 		go func() {
 			go r.interrupt()
 			select {
