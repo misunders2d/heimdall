@@ -803,9 +803,9 @@ func (r *Run) Exited() <-chan struct{} { return r.exited }
 // Result is the final outcome; call after Done.
 func (r *Run) Result() Result { <-r.done; return r.result }
 
-// PromptUnsent reports, without waiting, that the request provably never
-// reached the engine (Result.NotSent). After Cancel it is final for AGY:
-// a stop fences the prompt out before Cancel returns.
+// PromptUnsent reports that the request provably never reached the engine
+// (Result.NotSent). After Cancel it is final for AGY: a stop fences the
+// prompt out before Cancel returns.
 func (r *Run) PromptUnsent() bool {
 	return r.bridge != nil && r.bridge.outcome().unsent
 }
@@ -848,13 +848,12 @@ func (r *Run) cancelFor(cause EndCause) bool {
 	// until session/cancel.
 	if r.worker != nil || r.harness == "agy" {
 		if b, ok := r.bridge.(*agyBridge); ok {
-			// Synchronous: the prompt is fenced before Cancel returns (only
-			// the bridge lock; the cancel's write is queued).
-			b.sendCancel()
-		} else {
-			go r.interrupt()
+			// The prompt is fenced before Cancel returns: a request whose
+			// prompt was not being written yet provably never reached agy.
+			b.fence()
 		}
 		go func() {
+			go r.interrupt()
 			select {
 			case <-r.done:
 			case <-time.After(r.term):

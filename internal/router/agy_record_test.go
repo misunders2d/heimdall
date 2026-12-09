@@ -105,3 +105,30 @@ func TestAgyDurableTimeoutBeforePromptContinues(t *testing.T) {
 	}
 	e.noReply(300 * time.Millisecond)
 }
+
+// The same on a later message whose AGY conversation is resumed cold (no
+// warm process): the continuation carries the request itself, since the
+// conversation never got it.
+func TestAgyDurableTimeoutBeforePromptOnResumeKeepsRequest(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"agy"}, "agy")
+	e.stop()
+	stopOnce.Delete(e.st)
+	e.opt.Harness.RunTimeoutSeconds = 1
+	e.opt.Harness.MaxWarmPerHarness = map[string]int{"agy": 0}
+	e.start()
+	e.send(owner, "c1", "first ask")
+	want(t, e.reply(), "first ask")
+	if err := os.WriteFile(filepath.Join(e.state, "agy-hang-init"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.send(owner, "c1", "second ask")
+	out := e.reply()
+	if strings.Contains(out.Text, "took too long") || strings.Contains(out.Text, "not continued") {
+		t.Fatalf("reply = %+v", out)
+	}
+	ins := fakeharness.Inputs(e.state)
+	if len(ins) != 2 || !strings.Contains(ins[1].Text, "second ask") || !strings.Contains(ins[1].Text, "Heimdall continues this request") {
+		t.Fatalf("inputs %+v", ins)
+	}
+	e.noReply(300 * time.Millisecond)
+}

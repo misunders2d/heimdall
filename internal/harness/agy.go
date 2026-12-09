@@ -78,6 +78,7 @@ type agyBridge struct {
 	ctx                            context.Context
 	input                          io.WriteCloser
 	ready, answered, closed        chan struct{}
+	cancelled                      atomic.Bool // a stop came: no session/prompt is written after it
 	readyOnce, answerOnce, closeOn sync.Once
 	mu, writeMu, readMu            sync.Mutex
 	writeTurn                      *sync.Cond // on writeMu: messages leave in the order they were made
@@ -98,10 +99,10 @@ type agyBridge struct {
 	seen               map[string]string   // steers agy took: id → text
 
 	active, done, published, failed bool
-	// The prompt and a stop are fenced under mu: a stop before the
-	// prompt's write began (cancelled) means it is never written; once it
-	// began (promptBegun) agy may hold it, and session/cancel follows it.
-	cancelled            bool // a stop came: no session/prompt is written after it
+	// A stop and the prompt's write are fenced: a stop before the write
+	// began (cancelled, set without the bridge lock; read under mu) means
+	// the prompt is never written; once it began (promptBegun, under mu)
+	// agy may hold it, and session/cancel follows it.
 	promptBegun          bool // this request's session/prompt write began
 	prompted             bool // this request's session/prompt was written
 	run                  limitedBuffer
@@ -249,7 +250,7 @@ func (b *agyBridge) content(text string, images []Image) []map[string]any {
 }
 
 func (b *agyBridge) promptLocked() {
-	if b.cancelled {
+	if b.cancelled.Load() {
 		// A stop during the protocol start: the prompt never goes out.
 		b.failLocked(agyStopped)
 		return
@@ -267,7 +268,7 @@ func (b *agyBridge) promptLocked() {
 		// cancels it.
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		if b.cancelled || b.done {
+		if b.cancelled.Load() || b.done {
 			return false
 		}
 		b.promptBegun = true
@@ -403,17 +404,20 @@ func (b *agyBridge) dropPromptLocked(id int64) {
 	b.prompts = slices.DeleteFunc(b.prompts, func(p int64) bool { return p == id })
 }
 
+// fence keeps a prompt not yet being written out, without the bridge lock
+// (event holds it across callbacks): a stop calls it before it returns.
+func (b *agyBridge) fence() { b.cancelled.Store(true) }
+
 // sendCancel asks agy to cancel this request's running prompt (a stop).
-// It only takes mu (the write is queued), so a caller fences the prompt
-// synchronously. Before the prompt's write began, the prompt is never
+// The write is queued. Before the prompt's write began, the prompt is never
 // written and the request ends; once it began, session/cancel follows it
 // in write order and goes out if the prompt's write succeeded. Only a
 // prompt this bridge wrote is cancelled, never an earlier turn's or other
 // native work on a shared process.
 func (b *agyBridge) sendCancel() {
+	b.fence()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.cancelled = true
 	if b.done {
 		return
 	}
