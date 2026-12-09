@@ -636,9 +636,11 @@ func (b *agyBridge) requestLocked(id json.RawMessage, method string, params json
 }
 
 // agyMCPKinds are the ACP tool kinds accepted on a call_mcp_tool approval.
-// Unverified on a live agy (no captured request carries one): ACP's
-// generic kinds for a call; a kind naming something else (read, edit,
-// delete, move, search, think, switch_mode) is refused.
+// Checked live on agy 1.5.27 (Contabo 2026-12-09): call_mcp_tool sends
+// kind "execute", status "pending", and matching args + rawInput. Other
+// generic call kinds ("", "other", "fetch") stay admitted; a kind naming
+// another operation (read, edit, delete, move, search, think, switch_mode)
+// is refused.
 var agyMCPKinds = []string{"", "other", "execute", "fetch"}
 
 // agyOpenStatuses are the tool statuses a permission may still be asked in.

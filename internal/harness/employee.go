@@ -306,11 +306,11 @@ func agyEmployeeAllowed(tool string, raw json.RawMessage) bool {
 	return false
 }
 
-// agySchemaRead admits agy's read of an MCP tool's input schema from its
-// own cache before it calls the tool: exactly
-// <lease>/antigravity-cli/mcp/<approved server>/<name>.json, a regular file
-// reached through no symlink, in this turn's lease (named by Heimdall in
-// the environment, never by the model). Nothing else under the cache.
+// agySchemaRead admits agy's read of an MCP tool's input schema or server
+// instructions from its own cache before it calls the tool: exactly
+// <lease>/antigravity-cli/mcp/<approved server>/<name>.json or instructions.md,
+// a regular file reached through no symlink, in this turn's lease (named by
+// Heimdall in the environment, never by the model). Nothing else under the cache.
 func agySchemaRead(path string) bool {
 	lease := os.Getenv("HEIMDALL_AGY_LEASE")
 	if lease == "" || !filepath.IsAbs(lease) || filepath.Clean(lease) != lease || filepath.Clean(path) != path {
@@ -320,7 +320,7 @@ func agySchemaRead(path string) bool {
 		return false
 	}
 	name := filepath.Base(path)
-	if !agySchemaName.MatchString(name) {
+	if name != "instructions.md" && !agySchemaName.MatchString(name) {
 		return false
 	}
 	dir := filepath.Dir(path)
