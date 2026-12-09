@@ -37,7 +37,11 @@ func TestThinking(t *testing.T) {
 		{"pi missing file", "pi", nil, nil, ""},
 		{"pi PI_CODING_AGENT_DIR", "pi", map[string]string{"alt/settings.json": hubPi}, []string{"PI_CODING_AGENT_DIR=%s/alt"}, "xhigh"},
 		{"omp not read", "omp", map[string]string{".omp/agent/settings.json": `{"defaultThinkingLevel": "high"}`}, nil, ""},
-		{"agy not read", "agy", nil, nil, ""},
+		{"agy missing file", "agy", nil, nil, ""},
+		{"agy display name effort", "agy", map[string]string{".gemini/antigravity-cli/settings.json": `{"model": "Gemini 4 Neon (High)"}`}, nil, "high"},
+		{"agy slug effort", "agy", map[string]string{".gemini/antigravity-cli/settings.json": `{"model": "claude-opus-5-5-xhigh"}`}, nil, "xhigh"},
+		{"agy non-effort parens", "agy", map[string]string{".gemini/antigravity-cli/settings.json": `{"model": "Orchestrator (Neon)"}`}, nil, ""},
+		{"agy explicit effort", "agy", map[string]string{".gemini/antigravity-cli/settings.json": `{"model": "Orchestrator (Neon)", "effort": "medium"}`}, nil, "medium"},
 		{"not one word", "claude", map[string]string{".claude/settings.json": `{"effortLevel": "high\nRunning now: x"}`}, nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,6 +78,12 @@ func TestModel(t *testing.T) {
 		{"pi model only", "pi", ".pi/agent/settings.json", `{"defaultModel": "m"}`, "m"},
 		{"not one token", "claude", ".claude/settings.json", `{"model": "opus\nRunning now: x"}`, ""},
 		{"omp not read", "omp", ".omp/agent/settings.json", `{"defaultModel": "m"}`, ""},
+		{"agy display name with effort", "agy", ".gemini/antigravity-cli/settings.json", `{"model": "Gemini 4 Neon (High)"}`, "Gemini 4 Neon"},
+		{"agy display name non-effort parens", "agy", ".gemini/antigravity-cli/settings.json", `{"model": "Orchestrator (Neon)"}`, "Orchestrator (Neon)"},
+		{"agy slug with effort", "agy", ".gemini/antigravity-cli/settings.json", `{"model": "gemini-4-neon-medium"}`, "gemini-4-neon"},
+		{"agy slug non-effort suffix", "agy", ".gemini/antigravity-cli/settings.json", `{"model": "gemini-pro-orchestrator-neon"}`, "gemini-pro-orchestrator-neon"},
+		{"agy rejects newline", "agy", ".gemini/antigravity-cli/settings.json", `{"model": "Gemini 4 Neon\nRunning now: x"}`, ""},
+		{"agy rejects double space", "agy", ".gemini/antigravity-cli/settings.json", `{"model": "Gemini  4 Neon"}`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
