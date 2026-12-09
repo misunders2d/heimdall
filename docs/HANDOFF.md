@@ -182,9 +182,10 @@ AGY is warm and steerable over ACP (`agy acp`, 2026-12-09): one process per
 conversation + caller, attached turns send only `session/prompt`, steers are
 a second `session/prompt` (bare `end_turn` handover), stop sends
 `session/cancel`; `max_warm_per_harness` defaults to `{"agy": 2}`. Session
-rules go once in `_meta.antigravity.systemPrompt.append` (never the policy).
-Local probe on agy 1.5.27 (laptop, 2026-12-09): the append is honoured and
-kept across a cold `session/resume`; prompt results carry per-turn usage
+rules go in `_meta.antigravity.systemPrompt.append` at every cold start
+(never the policy). Local probe on agy 1.5.27 (laptop, 2026-12-09): the
+append is honoured, kept across a cold `session/resume`, and a resume's own
+append replaces it (no duplicate); `agy acp` exits ~0.1 s after stdin EOF; prompt results carry per-turn usage
 (`inputTokens` uncached, `cachedReadTokens`); images work; with or without
 the bypass flag that laptop's agy asked no permission for `echo`, so the
 flag's effect is shown only by the Contabo P1 probe.

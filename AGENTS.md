@@ -465,9 +465,10 @@ thinking stream and live-session reply registration.
   (verified: an empty directory starts fresh, the same directory resumes);
   Claude `--session-id` / `--resume`; Codex app-server `thread/start` /
   `thread/resume`; AGY ACP `session/new` / `session/resume` (`session/load`
-  fallback, its replay not read). AGY's session rules go once in
-  `_meta.antigravity.systemPrompt.append` at `session/new` (kept across a
-  resume, checked on 1.5.27), never the owner's policy (its `GEMINI.md`
+  fallback, its replay not read). AGY's session rules go in
+  `_meta.antigravity.systemPrompt.append` at every cold `session/new` or
+  `session/resume` (a resume's append replaces the old, checked on 1.5.27),
+  never the owner's policy (its `GEMINI.md`
   includes it). Owner AGY launches add `--dangerously-skip-permissions`
   (`agy acp` ignores `--mode`); employee AGY stays refused. An ACP
   permission request is answered `reject_once` (else `cancelled`), any other

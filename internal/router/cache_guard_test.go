@@ -25,9 +25,10 @@ const (
 )
 
 // cacheEngines speak a native context channel, so their prompt is the
-// person's text alone. OMP has no request-local injection: its prompt keeps
-// the frame, its Instructions still go in --append-system-prompt.
-var cacheEngines = []string{"pi", "claude", "codex", "omp"}
+// person's text alone. OMP and AGY have no request-local injection: their
+// prompt keeps the frame; their Instructions still go natively
+// (--append-system-prompt; ACP systemPrompt.append).
+var cacheEngines = []string{"pi", "claude", "codex", "omp", "agy"}
 
 func checkCacheTurns(t *testing.T, h string, in []fakeharness.Input, texts ...string) {
 	t.Helper()
@@ -44,9 +45,9 @@ func checkCacheTurns(t *testing.T, h string, in []fakeharness.Input, texts ...st
 		if x.Instructions != in[0].Instructions {
 			t.Fatalf("%s: session rules changed on turn %d (cache miss):\n%q\nvs\n%q", h, i+1, in[0].Instructions, x.Instructions)
 		}
-		if h == "omp" {
+		if h == "omp" || h == "agy" {
 			if !strings.Contains(x.Text, texts[i]) || strings.Contains(x.Text, "Heimdall jobs:") {
-				t.Fatalf("omp turn %d prompt %q", i+1, x.Text)
+				t.Fatalf("%s turn %d prompt %q", h, i+1, x.Text)
 			}
 			continue
 		}

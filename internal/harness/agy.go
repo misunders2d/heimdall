@@ -11,15 +11,15 @@ package harness
 // newer prompt's reply, so that handover is the native acceptance of the
 // steer. Checked live on agy 1.5.27 (2026-12-09): the handover shape,
 // subagent updates staying off the parent sessionId, images
-// (promptCapabilities.image), _meta.antigravity.systemPrompt.append on
-// session/new kept across a cold session/resume, and per-turn usage in the
-// prompt result.
+// (promptCapabilities.image), _meta.antigravity.systemPrompt.append (kept
+// across a cold session/resume; a resume's own append replaces it), and
+// per-turn usage in the prompt result.
 //
 // Changes for Heimdall: the bridge serves warm workers (a retained process
 // takes later turns as attached bridges with only session/prompt, and its
 // stdin stays open between turns); images go natively as ACP image blocks;
 // the conversation's session rules go in _meta.antigravity.systemPrompt.append
-// at session/new (never the owner's policy: agy loads the owner's files
+// at every cold session/new or session/resume (never the owner's policy: agy loads the owner's files
 // itself); mcpServers is passed through (empty for now); public tool
 // progress is reported; ready (the side-effect boundary) is agy's first
 // update after the prompt. A permission request is rejected once (never
@@ -610,8 +610,6 @@ func (b *agyBridge) responseLocked(id int64, result json.RawMessage, e *acpError
 		params := map[string]any{"cwd": b.dir, "mcpServers": b.mcpServers}
 		method := "session/new"
 		if b.resume {
-			// The rules given at session/new stay with the conversation
-			// (checked on 1.5.27): a resume does not send them again.
 			params["sessionId"] = b.session
 			switch {
 			case r.Caps.Session.Resume != nil:
@@ -622,7 +620,11 @@ func (b *agyBridge) responseLocked(id int64, result json.RawMessage, e *acpError
 				b.failLocked("Antigravity cannot continue its saved conversation over ACP")
 				return
 			}
-		} else if b.rules != "" {
+		}
+		// The rules go with every cold start: a resume's append replaces the
+		// conversation's earlier one (checked on 1.5.27), so a conversation
+		// begun without them, or under older rules, gets the current ones.
+		if b.rules != "" {
 			if !r.Caps.Meta.Antigravity.SystemPrompt.Append {
 				b.failLocked("Antigravity cannot take Heimdall's session rules over ACP (no systemPrompt.append)")
 				return

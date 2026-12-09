@@ -168,8 +168,8 @@ func employeeAgents() (string, error) {
 // sessionRules is the one native session-rules string a launch carries: the
 // owner's policy first (a prefix every conversation shares), then the
 // conversation's Instructions. Employee Claude also carries the shared
-// AGENTS.md ahead of both. AGY takes no policy (it loads the owner's files
-// itself); its Instructions go ahead of its prompt in the router.
+// AGENTS.md ahead of both. AGY takes no policy (its GEMINI.md includes the
+// owner's files); its Instructions go in ACP systemPrompt.append.
 func (s Spec) sessionRules() string {
 	var parts []string
 	if s.Harness != "agy" {

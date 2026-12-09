@@ -994,7 +994,7 @@ func (f *fake) codex() {
 
 // agy speaks Antigravity's ACP server (`agy acp`) as checked on 1.5.27:
 // initialize, session/new (its _meta.antigravity.systemPrompt.append kept
-// with the conversation), session/resume or session/load (FAKE_AGY_LOAD=1:
+// with the conversation; a resume's own append replaces it), session/resume or session/load (FAKE_AGY_LOAD=1:
 // load only, replaying an update first), then session/prompt, many per
 // process. A prompt that arrives while WAIT_STEER runs is a steer: the
 // earlier prompt is answered with a bare end_turn (the handover), unless
@@ -1057,11 +1057,15 @@ func (f *fake) agy() {
 				f.emit(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32002, "message": "conversation not found"}})
 				continue
 			}
-			if _, has := params["_meta"]; has {
-				_ = os.WriteFile(filepath.Join(f.state, "agy-resume-meta"), nil, 0o600)
-			}
 			rules, _ := os.ReadFile(path + ".rules")
 			f.instructions = string(rules)
+			if meta, ok := params["_meta"].(map[string]any); ok {
+				// A resume's append replaces the conversation's rules.
+				ag, _ := meta["antigravity"].(map[string]any)
+				sp, _ := ag["systemPrompt"].(map[string]any)
+				f.instructions, _ = sp["append"].(string)
+				_ = os.WriteFile(path+".rules", []byte(f.instructions), 0o600)
+			}
 			f.turn, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
 			f.resumed = true
 			if method == "session/load" {

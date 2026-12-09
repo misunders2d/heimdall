@@ -121,9 +121,10 @@ func TestAgyCancel(t *testing.T) {
 	}
 }
 
-// Rules go once in systemPrompt.append at session/new; the owner's policy
-// never (agy loads it itself). A cold resume sends no rules again and the
-// conversation keeps them; session/load's replay is never the answer.
+// Rules go in systemPrompt.append at every cold start; the owner's policy
+// never (agy loads it itself). A cold resume sends the current rules,
+// which replace the conversation's (a session begun without rules, or
+// under older ones, gets them); session/load's replay is never the answer.
 func TestAgyRulesAndResume(t *testing.T) {
 	for _, load := range []bool{false, true} {
 		t.Run(map[bool]string{false: "resume", true: "load"}[load], func(t *testing.T) {
@@ -139,16 +140,14 @@ func TestAgyRulesAndResume(t *testing.T) {
 			}
 			s.Session = harness.Session{ID: first.SessionID, Resume: true}
 			s.Prompt = "again"
+			s.Instructions = "RULES-Z"
 			second := agyResult(t, agyStart(t, s))
 			if second.Failure != "" || second.SessionID != first.SessionID || !strings.HasPrefix(second.Answer, "agy#2 resumed=true") || strings.Contains(second.Answer, "REPLAYED") {
 				t.Fatalf("second %+v", second)
 			}
 			ins := fakeharness.Inputs(state)
-			if len(ins) != 2 || ins[0].Instructions != "RULES-X" || ins[1].Instructions != "RULES-X" {
+			if len(ins) != 2 || ins[0].Instructions != "RULES-X" || ins[1].Instructions != "RULES-Z" {
 				t.Fatalf("inputs %+v", ins)
-			}
-			if _, err := os.Stat(filepath.Join(state, "agy-resume-meta")); err == nil {
-				t.Fatal("rules sent again on resume")
 			}
 		})
 	}
