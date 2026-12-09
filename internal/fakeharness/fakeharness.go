@@ -1061,6 +1061,10 @@ func (f *fake) agy() {
 			f.instructions, _ = sp["append"].(string)
 			_ = os.WriteFile(path+".rules", []byte(f.instructions), 0o600)
 			_ = os.WriteFile(path, []byte("0"), 0o600)
+			// The session's mcpServers as sent (STATE/agy-mcp-servers).
+			if servers, err := json.Marshal(params["mcpServers"]); err == nil {
+				_ = os.WriteFile(filepath.Join(f.state, "agy-mcp-servers"), servers, 0o600)
+			}
 			f.turn, f.resumed = 0, false
 			if raw := os.Getenv("FAKE_AGY_NEW_RESULT"); raw != "" {
 				result(id, json.RawMessage(raw))

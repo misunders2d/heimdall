@@ -362,8 +362,8 @@ var (
 // --json` left one with 29 minutes left unchanged (1.5.27, Contabo,
 // 2026-12-09). So the copy's expiry is moved into the past in a private
 // scratch HOME under the owner's home, the owner's own CLI renews it there
-// (as root, root's environment with that HOME, 20 s), and the scratch is
-// removed. The refresh token came back unchanged. A variable for tests.
+// (as root, root's environment less HEIMDALL_* with that HOME, 20 s), and
+// the scratch is removed. The refresh token came back unchanged. A variable for tests.
 var agyRenew = func(ctx context.Context, bin string, owner []byte) ([]byte, error) {
 	var login map[string]any
 	if json.Unmarshal(owner, &login) != nil {
@@ -378,7 +378,17 @@ var agyRenew = func(ctx context.Context, bin string, owner []byte) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	scratch, err := os.MkdirTemp(filepath.Join(ownerHome, ".gemini"), "heimdall-renew-")
+	// Renewals run one at a time (agyRenewMu): any scratch here was left by
+	// a crash and still holds a refresh token copy.
+	parent := filepath.Join(ownerHome, ".gemini")
+	if left, _ := filepath.Glob(filepath.Join(parent, "heimdall-renew-*")); len(left) > 0 {
+		for _, d := range left {
+			if st, err := os.Lstat(d); err == nil && st.IsDir() {
+				os.RemoveAll(d)
+			}
+		}
+	}
+	scratch, err := os.MkdirTemp(parent, "heimdall-renew-")
 	if err != nil {
 		return nil, err
 	}
@@ -395,7 +405,15 @@ var agyRenew = func(ctx context.Context, bin string, owner []byte) ([]byte, erro
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "usage", "--json")
 	cmd.Dir = scratch
-	cmd.Env = setEnv(os.Environ(), "HOME", scratch)
+	// Root's environment without Heimdall's own secrets (signing key, bot
+	// tokens), as owner launches get it (Accounts.Prepare).
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "HEIMDALL_") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = setEnv(env, "HOME", scratch)
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 	cmd.WaitDelay = 2 * time.Second
 	if err = cmd.Run(); err != nil {

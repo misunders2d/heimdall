@@ -65,9 +65,10 @@ policy and the conversation's instructions go in
 
 agy writes each session's `mcpServers` headers into
 `conversations/<id>.db`. That store lives in the employee home under
-`.gemini/heimdall-conversations`. Every employee reader denies `.gemini`
-and the lease parents, so `session/resume` works without exposing old
-bearers. Each bearer expires one minute after the turn limit.
+`.gemini/heimdall-conversations`, outside the lease, so `session/resume`
+works. Every employee reader is confined to the shared root and its turn
+directory (Claude also denies `.gemini` and the lease parents by path), so
+no employee reads the store or an old bearer. Each bearer expires one minute after the turn limit.
 
 Observed on agy 1.5.27 (Contabo, 2026-12-09, run as root):
 

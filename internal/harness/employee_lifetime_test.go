@@ -1,7 +1,9 @@
 package harness
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -263,4 +265,44 @@ func TestEmployeeLeasesIsolatedAcrossConcurrentTurns(t *testing.T) {
 	hung.Cancel()
 	<-hung.Exited()
 	gone(t, "stopped turn", hungLease)
+}
+
+// Employee AGY through Start: the caller's Mellanni server and signed bearer
+// reach agy in-band in session/new (never argv), and the session rules are
+// the shared AGENTS.md, the policy and the conversation's instructions.
+func TestEmployeeAgyStartCarriesMCPAndRules(t *testing.T) {
+	state, leases, launchFor := leaseFixture(t)
+	useAgents(t, "SHARED-AGENTS")
+	t.Setenv(callerTokenKeyEnv, strings.Repeat("k", 32))
+	capture := filepath.Join(t.TempDir(), "capture.json")
+	l := launchFor("agy")
+	l.Env = append(l.Env, "FAKE_CAPTURE_LAUNCH="+capture)
+	c := Caller{Role: core.RoleEmployee, Principal: core.Principal{Platform: core.PlatformSlack, Team: "T1", ID: "worker@example.com", Email: "worker@example.com", SlackUserID: "U123ABC"}, Conv: core.ConvKey{Interface: "slack", Chat: "D1"}, Private: true}
+	r, err := Start(context.Background(), Spec{Harness: "agy", Caller: c, Launch: l, Prompt: "synthetic", Instructions: "CONV-RULES", Policy: PolicySnapshot{Text: "OWNER-POLICY", Hash: "h"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := r.Result()
+	<-r.Exited()
+	if res.Failure != "" || res.Answer == "" {
+		t.Fatalf("%+v", res)
+	}
+	gone(t, "agy", leases.last(t))
+	ins := fakeharness.Inputs(state)
+	if len(ins) != 1 || ins[0].Instructions != "SHARED-AGENTS\n\nOWNER-POLICY\n\nCONV-RULES" {
+		t.Fatalf("inputs %+v", ins)
+	}
+	raw, _ := os.ReadFile(filepath.Join(state, "agy-mcp-servers"))
+	var servers []struct {
+		Type, Name, URL string
+		Headers         []struct{ Name, Value string }
+	}
+	if json.Unmarshal(raw, &servers) != nil || len(servers) != 1 || servers[0].Type != "http" || servers[0].Name != "mellanni" || servers[0].URL != mellanniMCPURL ||
+		len(servers[0].Headers) != 1 || servers[0].Headers[0].Name != "Authorization" || !strings.HasPrefix(servers[0].Headers[0].Value, "Bearer hw1.") {
+		t.Fatalf("mcpServers %s", raw)
+	}
+	launched, _ := os.ReadFile(capture)
+	if bytes.Contains(launched, []byte("hw1.")) || bytes.Contains(launched, []byte("dangerously")) || !bytes.Contains(launched, []byte("--sandbox")) {
+		t.Fatalf("launch %s", launched)
+	}
 }

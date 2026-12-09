@@ -396,10 +396,14 @@ func TestAgyRenewInScratch(t *testing.T) {
 	// The fake renews like agy: it reads $HOME's login and replaces it.
 	script := `#!/bin/sh
 f="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
-{ echo "$HOME"; echo "$*"; cat "$f"; } > ` + seen + `
+{ echo "$HOME"; echo "$*${HEIMDALL_CALLER_TOKEN_KEY:+ LEAKED}"; cat "$f"; } > ` + seen + `
 printf '{"token":{"access_token":"RENEWED","refresh_token":"OWNER_REFRESH","expiry":"2999-01-01T00:00:00Z"}}' > "$f.new" && mv "$f.new" "$f"
 `
 	os.WriteFile(bin, []byte(script), 0700)
+	t.Setenv("HEIMDALL_CALLER_TOKEN_KEY", "signing-key-never-for-agy")
+	// A scratch a crash left behind is swept.
+	stale := filepath.Join(dir, ".gemini", "heimdall-renew-crashed")
+	os.MkdirAll(stale, 0700)
 	renewed, err := agyRenew(context.Background(), bin, owner)
 	if err != nil {
 		t.Fatal(err)
