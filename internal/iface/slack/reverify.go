@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
+	"github.com/misunders2d/heimdall/internal/router"
 	"github.com/misunders2d/heimdall/internal/scheduler"
 )
 
@@ -46,4 +47,44 @@ func (s *Slack) Reverify(parent context.Context, p core.Principal) (scheduler.Ve
 		return scheduler.Verified{}, false, nil
 	}
 	return scheduler.Verified{Principal: live, OAuthActor: "sl_user_" + u.ID, OAuthInstallation: "sl_user_" + s.botID}, true, nil
+}
+
+// CheckPrivate reads live, before Heimdall writes to the owner key in chat,
+// that key's email is still a member of this workspace and an owner, and that
+// chat is the bot's own DM with that member (router.PrivateChecker). An
+// account the owner left, whatever its email is now, is refused.
+func (s *Slack) CheckPrivate(ctx context.Context, key, chat string) error {
+	if err := s.await(ctx); err != nil {
+		return err
+	}
+	stale := router.PermanentError{Err: errors.New("slack: no longer the owner's private chat")}
+	p, err := core.ParsePrincipalKey(key)
+	if err != nil || p.Platform != core.PlatformSlack {
+		return stale
+	}
+	p.Team = s.opt.TeamID
+	v, live, err := s.Reverify(ctx, p)
+	if err != nil {
+		return err
+	}
+	if !live {
+		return stale
+	}
+	if owner, err := s.ownerCheck(v.Principal); err != nil {
+		return err
+	} else if !owner {
+		return stale
+	}
+	var dm struct {
+		Channel struct {
+			ID string `json:"id"`
+		} `json:"channel"`
+	}
+	if err := s.bot.call(ctx, "conversations.open", map[string]string{"users": v.Principal.SlackUserID}, &dm); err != nil {
+		return err
+	}
+	if dm.Channel.ID != chat {
+		return stale
+	}
+	return nil
 }

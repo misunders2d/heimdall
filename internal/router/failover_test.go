@@ -8,8 +8,10 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
 	"github.com/misunders2d/heimdall/internal/store"
@@ -20,9 +22,17 @@ type chatIface struct {
 	*fakeIface
 	platform string
 	fail     func(core.Outbound) error
+	check    func(key, chat string) error // CheckPrivate
 }
 
 func (c chatIface) Name() string { return c.platform }
+
+func (c chatIface) CheckPrivate(_ context.Context, key, chat string) error {
+	if c.check == nil || c.platform != core.PlatformSlack {
+		return nil
+	}
+	return c.check(key, chat)
+}
 
 func (c chatIface) Send(ctx context.Context, out core.Outbound) error {
 	if c.fail != nil {
@@ -63,6 +73,10 @@ type failoverEnv struct {
 // newFailover is delivery alone, on Slack and Telegram, for an owner who
 // has written privately on both and is one person by the access files.
 func newFailover(t *testing.T, fail func(core.Outbound) error) *failoverEnv {
+	return newCheckedFailover(t, fail, nil)
+}
+
+func newCheckedFailover(t *testing.T, fail func(core.Outbound) error, check func(key, chat string) error) *failoverEnv {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "h.db"))
 	if err != nil {
@@ -83,12 +97,15 @@ func newFailover(t *testing.T, fail func(core.Outbound) error) *failoverEnv {
 		{Conv: core.ConvKey{Interface: "slack", Chat: "Dcolleague", Thread: "2.2"}, From: bossSlack}, // newer, not private
 	} {
 		in.MsgID, in.Origin, in.Text = fmt.Sprint("i", i), core.OriginLive, "x"
+		if in.From == bossSlack {
+			in.OAuthActor = "sl_user_UOWNER"
+		}
 		if _, _, err := st.AddInbound(in); err != nil {
 			t.Fatal(err)
 		}
 	}
 	e.r = New(Options{Access: core.Access{Dir: e.access}, MaxAttempts: 2, Log: log.New(testLog{t}, "", 0)}, st,
-		chatIface{e.slack, "slack", fail}, chatIface{e.tg, "telegram", fail})
+		chatIface{e.slack, "slack", fail, check}, chatIface{e.tg, "telegram", fail, check})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{}, 2)
 	for _, i := range e.r.ifaces {
@@ -164,6 +181,176 @@ func TestFailoverSecondHopIsTelegram(t *testing.T) {
 		t.Fatalf("deliveries %+v", got)
 	}
 	want(t, got[0], "slack Downer", "MEL-1 done: shipped")
+}
+
+// A private copy is sent to the owner's Slack DM only while the live check
+// says it is theirs: an account they left gets nothing, and the copy goes on
+// to Telegram. A check that cannot be made yet is retried, never skipped.
+func TestPrivateCopyIsCheckedBeforeItIsSent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		check func(calls int) error
+		iface string
+	}{
+		"theirs":      {func(int) error { return nil }, "slack"},
+		"not theirs":  {func(int) error { return PermanentError{errors.New("slack: no longer the owner's private chat")} }, "telegram"},
+		"unknown yet": {func(int) error { return errors.New("slack: lookup failed") }, "telegram"}, // MaxAttempts
+		"known later": {func(n int) error {
+			if n == 1 {
+				return errors.New("slack: lookup failed")
+			}
+			return nil
+		}, "slack"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			e := newCheckedFailover(t, failing("slack/Dcolleague"), func(key, chat string) error {
+				if calls++; key != bossSlack.Key() || chat != "Downer" {
+					t.Errorf("checked %s in %s", key, chat)
+				}
+				return tc.check(calls)
+			})
+			if rc := e.put(ownerRow()); rc.State != store.OutSent {
+				t.Fatalf("receipt %+v", rc)
+			}
+			slack, tg := drain(e.slack.out), drain(e.tg.out)
+			got := map[string][]core.Outbound{"slack": slack, "telegram": tg}
+			if len(slack)+len(tg) != 1 || len(got[tc.iface]) != 1 {
+				t.Fatalf("deliveries: slack %+v, telegram %+v", slack, tg)
+			}
+		})
+	}
+}
+
+// A notice bound to a DM that is no longer the owner's fails over too, its
+// caption row included: neither is sent there.
+func TestBoundRowsAreChecked(t *testing.T) {
+	stale := func(key, chat string) error { return PermanentError{errors.New("stale")} }
+	e := newCheckedFailover(t, nil, stale)
+	row := ownerRow()
+	row.Conv, row.PrivateTo = core.ConvKey{Interface: "slack", Chat: "Downer"}, bossSlack.Key()
+	if rc := e.put(row); rc.State != store.OutSent {
+		t.Fatalf("receipt %+v", rc)
+	}
+	if got := drain(e.tg.out); len(got) != 1 || len(drain(e.slack.out)) != 0 {
+		t.Fatalf("deliveries %+v", got)
+	}
+	iface := noCaption{newFakeIface()}
+	r := New(Options{Log: log.New(testLog{t}, "", 0)}, e.st, iface)
+	split := r.splitCaptions([]core.Outbound{{Conv: core.ConvKey{Interface: iface.Name(), Chat: "D"}, PrivateTo: bossSlack.Key(), File: &core.File{Caption: "long"}}})
+	if len(split) != 2 || split[1].PrivateTo != bossSlack.Key() {
+		t.Fatalf("%+v", split)
+	}
+}
+
+type noCaption struct{ *fakeIface }
+
+func (noCaption) CaptionFits(string) bool { return false }
+
+// The owner is listed only by Slack member ID, with no email alias: the
+// binding their private chat was verified with still finds both chats.
+func TestFailoverOfAMemberIDOwner(t *testing.T) {
+	identities := func(e *failoverEnv) {
+		e.t.Setenv("ADMIN_USER_IDS", "UOWNER")
+		if err := os.WriteFile(filepath.Join(e.access, "identities.json"), []byte(`{"principals":{"boss":{"aliases":["sl_user_UOWNER","tg_user_1"]}}}`), 0o600); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	e := newFailover(t, failing("slack/Dcolleague"))
+	identities(e)
+	if rc := e.put(ownerRow()); rc.State != store.OutSent {
+		t.Fatalf("receipt %+v", rc)
+	}
+	if got := drain(e.slack.out); len(got) != 1 || got[0].Conv.Chat != "Downer" {
+		t.Fatalf("deliveries %+v", got)
+	}
+	e = newFailover(t, failing("slack/Dcolleague", "slack/Downer"))
+	identities(e)
+	if rc := e.put(ownerRow()); rc.State != store.OutSent {
+		t.Fatalf("receipt %+v", rc)
+	}
+	if got := drain(e.tg.out); len(got) != 1 {
+		t.Fatalf("deliveries %+v", got)
+	}
+}
+
+// A file nobody could be sent is said so where it was last tried, once.
+func TestLostFileIsSaid(t *testing.T) {
+	e := newFailover(t, func(out core.Outbound) error {
+		if out.File != nil {
+			return errGone
+		}
+		return nil
+	})
+	row := ownerRow()
+	row.Text, row.Reactions, row.File = "", nil, &core.File{Path: filepath.Join(t.TempDir(), "r.txt"), Name: "r.txt"}
+	if rc := e.put(row); rc.State != store.OutFailed {
+		t.Fatalf("receipt %+v", rc)
+	}
+	var got []core.Outbound
+	eventuallyTrue(t, "notice", func() bool {
+		got = append(got, append(drain(e.slack.out), drain(e.tg.out)...)...)
+		return len(got) == 1
+	})
+	if got[0].File != nil || got[0].Conv.Interface != "telegram" || got[0].Text != "⚠ A file could not be delivered. — heimdall" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// Start-up removes old outbox copies, never one a reply still has to send.
+func TestPruneOutboxKeepsQueuedFiles(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "h.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	dir := t.TempDir()
+	r := New(Options{OutboxDir: dir, Log: log.New(testLog{t}, "", 0)}, st)
+	for name, age := range map[string]time.Duration{"queued": 8 * 24 * time.Hour, "orphan": 8 * 24 * time.Hour, "recent": time.Hour} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, time.Now(), time.Now().Add(-age)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The private copy of a failed file row, not delivered yet.
+	row := ownerRow()
+	row.File = &core.File{Path: filepath.Join(dir, "queued")}
+	id, err := st.Enqueue(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FailOver(id, "gone", []core.Outbound{row}); err != nil {
+		t.Fatal(err)
+	}
+	left := func() (names []string) {
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return names
+	}
+	r.pruneOutbox()
+	if got := left(); !slices.Equal(got, []string{"queued", "recent"}) {
+		t.Fatalf("left %q", got)
+	}
+	if err := st.Sent(id + 1); err != nil {
+		t.Fatal(err)
+	}
+	r.pruneOutbox()
+	if got := left(); !slices.Equal(got, []string{"recent"}) {
+		t.Fatalf("left %q", got)
+	}
+	st.Close() // unreadable: nothing is removed
+	old := filepath.Join(dir, "recent")
+	if err := os.Chtimes(old, time.Now(), time.Now().Add(-8*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	r.pruneOutbox()
+	if got := left(); !slices.Equal(got, []string{"recent"}) {
+		t.Fatalf("left %q", got)
+	}
 }
 
 // Each private chat is tried once: when all fail, the receipt fails.

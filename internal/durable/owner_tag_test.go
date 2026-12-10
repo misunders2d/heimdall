@@ -20,7 +20,7 @@ import (
 type sentRow struct {
 	text, chat, thread, replyTo, state string
 	ownerTag                           bool
-	failover                           string
+	failover, privateTo                string
 }
 
 func rowsOf(t *testing.T, dir, needle string) (out []sentRow) {
@@ -41,12 +41,13 @@ func rowsOf(t *testing.T, dir, needle string) (out []sentRow) {
 		var x struct {
 			SlackOwnerTag bool   `json:"slack_owner_tag"`
 			Failover      string `json:"failover"`
+			PrivateTo     string `json:"private_to"`
 		}
 		if err := rows.Scan(&r.text, &r.chat, &r.thread, &r.replyTo, &r.state, &extra); err != nil {
 			t.Fatal(err)
 		}
 		_ = json.Unmarshal([]byte(extra), &x)
-		if r.ownerTag, r.failover = x.SlackOwnerTag, x.Failover; strings.Contains(r.text, needle) {
+		if r.ownerTag, r.failover, r.privateTo = x.SlackOwnerTag, x.Failover, x.PrivateTo; strings.Contains(r.text, needle) {
 			out = append(out, r)
 		}
 	}
@@ -88,7 +89,7 @@ func TestNoticesOfSharedChatsGoToTheOwnersDM(t *testing.T) {
 			t.Fatalf("%s notices %+v", issue, rows)
 		}
 		for _, r := range rows {
-			if r.chat != ownerDM.Chat || r.thread != "" || r.replyTo != "" || r.ownerTag || r.failover != owner.Principal.Key() || r.state != store.OutSent {
+			if r.chat != ownerDM.Chat || r.thread != "" || r.replyTo != "" || r.ownerTag || r.failover != owner.Principal.Key() || r.privateTo != owner.Principal.Key() || r.state != store.OutSent {
 				t.Fatalf("%s notice %+v", issue, r)
 			}
 		}
@@ -104,7 +105,7 @@ func TestNoticesOfSharedChatsGoToTheOwnersDM(t *testing.T) {
 	private.MsgID = "rp"
 	e.rt.Command(private, "report MEL-34 done")
 	e.phase("MEL-34", PhaseReported, 1)
-	if rows := rowsOf(t, e.dir, "MEL-34"); len(rows) != 1 || rows[0].chat != "dm" || rows[0].replyTo != "mp" {
+	if rows := rowsOf(t, e.dir, "MEL-34"); len(rows) != 1 || rows[0].chat != "dm" || rows[0].replyTo != "mp" || rows[0].privateTo != owner.Principal.Key() {
 		t.Fatalf("private notices %+v", rows)
 	}
 }
@@ -112,7 +113,7 @@ func TestNoticesOfSharedChatsGoToTheOwnersDM(t *testing.T) {
 // homeless is an outbox whose owner never wrote to the bot privately.
 type homeless struct{ *crashOutbox }
 
-func (homeless) OwnerDM(string) (core.ConvKey, error) {
+func (homeless) OwnerDM(core.Principal) (core.ConvKey, error) {
 	return core.ConvKey{}, errors.New("no verified private chat")
 }
 
@@ -183,7 +184,7 @@ func TestOldCommitmentReplaysUnchanged(t *testing.T) {
 		t.Fatalf("notices %+v", rows)
 	}
 	for _, r := range rows {
-		if r.chat != "colleague" || r.thread != "5.5" || r.replyTo != "m5" || !r.ownerTag || r.state != store.OutSent {
+		if r.chat != "colleague" || r.thread != "5.5" || r.replyTo != "m5" || !r.ownerTag || r.privateTo != "" || r.state != store.OutSent {
 			t.Fatalf("notice %+v", r)
 		}
 	}
@@ -211,6 +212,23 @@ func TestFailedOverNoticeClosesTheTask(t *testing.T) {
 	if !slices.Equal(states, []string{"colleague failed", "dm-owner sent", "colleague failed", "dm-owner sent"}) {
 		t.Fatalf("%q", states)
 	}
+}
+
+// A notice whose link to a private copy is malformed is a failed notice: its
+// task is held visibly, at once, never stuck in technical retries.
+func TestMalformedCopyLinkHoldsTheTask(t *testing.T) {
+	chatMode.Store("colleague", "badlink")
+	defer chatMode.Delete("colleague")
+	e := open(t, t.TempDir(), Options{})
+	defer e.close()
+	if _, err := e.rt.Admit(old("MEL-38")); err != nil {
+		t.Fatal(err)
+	}
+	e.phase("MEL-38", PhaseWorking, 1)
+	_ = e.rt.Signal("MEL-38", Event{Kind: "report", By: "owner", Evidence: "done"}, "k1")
+	e.phase("MEL-38", PhaseReported, 1)
+	_ = e.rt.Signal("MEL-38", Event{Kind: "accept", By: "owner"}, "k2")
+	e.held("MEL-38", "invalid private copy link")
 }
 
 // watchWork is a Slack watch task of one channel.
@@ -259,7 +277,7 @@ func TestHeldWatchTasksAlertOncePerChannel(t *testing.T) {
 		waitFor(t, 10*time.Second, "alerts", func() bool { return len(outbound(t, dir, "Slack watch task")) >= len(want) })
 		time.Sleep(200 * time.Millisecond)
 		for _, r := range rowsOf(t, dir, "Slack watch task") {
-			if r.chat != ownerDM.Chat || r.thread != "" || r.ownerTag || strings.Contains(r.text, "\n") {
+			if r.chat != ownerDM.Chat || r.thread != "" || r.ownerTag || r.privateTo != owner.Principal.Key() || strings.Contains(r.text, "\n") {
 				t.Fatalf("alert %+v", r)
 			}
 			got = append(got, strings.Fields(strings.SplitAfter(r.text, " in ")[1])[0])

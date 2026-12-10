@@ -236,7 +236,7 @@ func (r *Runtime) notify(cm *Commitment) error {
 	if _, ok := r.input(cm.Issue); ok {
 		return nil // already tracked: Admit says so
 	}
-	to, err := r.opt.Outbox.OwnerDM(cm.Creator)
+	to, err := r.opt.Outbox.OwnerDM(cm.Owner)
 	if err != nil {
 		return errors.New("not tracked: task notices go to your private chat with me and there is none yet. Message me privately once, then add it again")
 	}

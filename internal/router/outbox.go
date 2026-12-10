@@ -121,7 +121,7 @@ func (r *Router) splitCaptions(rows []core.Outbound) []core.Outbound {
 		caption := file.Caption
 		file.Caption = ""
 		row.File = &file
-		out = append(out, row, core.Outbound{Window: row.Window, Conv: row.Conv, ReplyTo: row.ReplyTo, SlackOwnerTag: row.SlackOwnerTag, Failover: row.Failover, Tried: row.Tried, Text: caption, Formatted: true})
+		out = append(out, row, core.Outbound{Window: row.Window, Conv: row.Conv, ReplyTo: row.ReplyTo, SlackOwnerTag: row.SlackOwnerTag, Failover: row.Failover, Tried: row.Tried, PrivateTo: row.PrivateTo, Text: caption, Formatted: true})
 	}
 	return out
 }
@@ -141,13 +141,25 @@ func removeFiles(files []harness.OutFile) {
 }
 
 // pruneOutbox removes copies older than outboxRetention: files whose turn
-// ended without recording them.
+// ended without recording them. One a reply still has to deliver stays.
 func (r *Router) pruneOutbox() {
 	if r.opt.OutboxDir == "" {
 		return
 	}
+	paths, err := r.store.UndeliveredFiles()
+	if err != nil {
+		r.log.Printf("outbox not pruned: %v", err)
+		return
+	}
+	queued := map[string]bool{}
+	for _, p := range paths {
+		queued[filepath.Base(p)] = true // names are unique (TurnDir.Collect)
+	}
 	entries, _ := os.ReadDir(r.opt.OutboxDir)
 	for _, e := range entries {
+		if queued[e.Name()] {
+			continue
+		}
 		if info, err := e.Info(); err == nil && info.Mode().IsRegular() && time.Since(info.ModTime()) > outboxRetention {
 			os.Remove(filepath.Join(r.opt.OutboxDir, e.Name()))
 		}

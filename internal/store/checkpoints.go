@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
@@ -285,17 +286,58 @@ func (s *Store) ControlBinding(key string, source ...*core.ConvKey) (core.Princi
 	return p, k, nil
 }
 
-// OwnerDM is where Heimdall writes to the person behind key privately:
-// their own chat with the bot (ControlBinding), at the top level on Slack.
-func (s *Store) OwnerDM(key string) (core.ConvKey, error) {
-	_, k, err := s.ControlBinding(key)
+// PrivateChat is a person's own chat with the bot and the identity it was
+// last verified as there, the Slack member ID included.
+type PrivateChat struct {
+	Principal core.Principal
+	Conv      core.ConvKey
+}
+
+// PrivateChats are each person's latest private chat with the bot (as
+// ControlBinding reads it), at the top level on Slack, newest first. Who
+// they are was verified when they wrote: admission, and for Slack the live
+// account (core.Outbound.PrivateTo), are checked again before use.
+func (s *Store) PrivateChats() (chats []PrivateChat, err error) {
+	rows, err := s.db.Query(`SELECT iface,chat,thread,platform,user_id,user_email,user_team,user_key_id,coalesce(json_extract(nullif(extra,''),'$.oauth_actor'),'') FROM inbound WHERE id IN
+(SELECT max(id) FROM inbound WHERE platform IN (?,?) AND private=1 AND origin=? AND NOT (iface='telegram' AND (thread LIKE 'biz%' OR chat LIKE 'biz%')) AND coalesce(json_extract(nullif(extra,''),'$.mcp_control'),0)=0 GROUP BY platform,user_id) ORDER BY id DESC`,
+		core.PlatformTelegram, core.PlatformSlack, core.OriginLive)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c PrivateChat
+		var actor string
+		p := &c.Principal
+		if err := rows.Scan(&c.Conv.Interface, &c.Conv.Chat, &c.Conv.Thread, &p.Platform, &p.ID, &p.Email, &p.Team, &p.KeyID, &actor); err != nil {
+			return nil, err
+		}
+		if c.Conv.Interface != p.Platform {
+			continue
+		}
+		if p.Platform == core.PlatformSlack {
+			c.Conv.Thread = ""
+			p.SlackUserID = strings.TrimPrefix(actor, "sl_user_")
+		}
+		chats = append(chats, c)
+	}
+	return chats, rows.Err()
+}
+
+// OwnerDM is where Heimdall writes to p privately: their own chat with the
+// bot. A chat of another Slack account than p's, where known, is not theirs:
+// they must write to the bot from the account they use now.
+func (s *Store) OwnerDM(p core.Principal) (core.ConvKey, error) {
+	chats, err := s.PrivateChats()
 	if err != nil {
 		return core.ConvKey{}, err
 	}
-	if k.Interface == core.PlatformSlack {
-		k.Thread = ""
+	for _, c := range chats {
+		if member := c.Principal.SlackUserID; c.Principal.Key() == p.Key() && (member == "" || p.SlackUserID == "" || member == p.SlackUserID) {
+			return c.Conv, nil
+		}
 	}
-	return k, nil
+	return core.ConvKey{}, errors.New("owner has no registered private platform conversation")
 }
 
 // ControlCommit applies a canonical JobChange, reply and content-free operator

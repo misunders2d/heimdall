@@ -23,7 +23,7 @@ import (
 // owner (the real one reads Slack and Telegram ingress only).
 type workOutbox struct{ *store.Store }
 
-func (workOutbox) OwnerDM(string) (core.ConvKey, error) {
+func (workOutbox) OwnerDM(core.Principal) (core.ConvKey, error) {
 	return core.ConvKey{Interface: "fake", Chat: "dm-owner"}, nil
 }
 

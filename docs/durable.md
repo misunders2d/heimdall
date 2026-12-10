@@ -120,7 +120,8 @@ Owner, 2026-12-10: a task added anywhere but the owner's private chat
 (`!work add` or `task_add` in a channel or group, or through the owner's
 `@bezos` tag in a colleague's DM) sends every notice to the **owner's
 private chat** (`Commitment.Notify`, bound at admission from their latest
-verified private chat, on Slack its top level). Never to the chat it was
+verified private chat, on Slack its top level; one of another Slack account
+than the caller's does not count). Never to the chat it was
 added in: no reply target, no thread and no `slack_owner_tag` go along.
 This supersedes the task-notice part of PR #64; the turn that added the task
 still answers where it was asked. With no private chat the task is refused
@@ -138,9 +139,24 @@ its attempts used up), one SQLite transaction marks it failed with its
 error, stores a private copy, and links the two. The copy names the failed
 destination and the error. It goes to the owner's private Slack DM, or, if
 that is where it failed, their private Telegram chat; each chat is tried at
-most once, so it always ends. `OutboundReceipt` follows the links: sent when
-a copy is delivered, failed only when the last one failed. An attached file
-is kept until then. Delivery is at least once, the copy included.
+most once, so it always ends. Whose chats those are comes from the owner's
+own verified private messages (email and Slack member ID) against the access
+files as they are now. `OutboundReceipt` follows the links: sent when
+a copy is delivered, failed only when the last one failed; a malformed link
+is a failure too. An attached file is kept until then, start-up pruning
+included. Delivery is at least once, the copy included.
+
+Every row Heimdall addresses to the owner's private chat itself (task
+notices, hold alerts, copies; `private_to` in `extra`) is checked right
+before it is sent to Slack: the owner's email is still a live member of the
+bot's workspace and an owner, and the chat is the bot's DM with that member.
+If not, it fails for good and goes on to the next chat; a check that cannot
+be made is retried.
+
+A Slack upload of such a reply's file that fails posts no warning in the
+chat: the file is copied instead, at once unless Slack was unreachable before
+anything could be posted (then it is retried first). When no copy could be
+delivered, one line says so in the chat tried last.
 
 Never: employee replies, Slack watch replies, a revoked watch, a post the
 owner already answered, or a message that is only reactions. The marker and

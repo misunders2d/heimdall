@@ -247,20 +247,21 @@ type outExtra struct {
 	// JobID is the scheduler job a turnless row (notify text, watch
 	// output, run notice) belongs to, so startup fences can find it.
 	JobID string `json:"job_id,omitempty"`
-	// Failover and Tried are core.Outbound's; Fallback is the row holding
-	// this failed row's private copy (FailOver). All live here, not in
-	// columns, so an older Heimdall still opens the database.
-	Failover string   `json:"failover,omitempty"`
-	Tried    []string `json:"tried,omitempty"`
-	Fallback int64    `json:"fallback,omitempty"`
+	// Failover and Tried are core.Outbound's. A failed row's "fallback" is
+	// the row holding its private copy (FailOver), read in SQL only. All
+	// live here, not in columns, so an older Heimdall still opens the
+	// database.
+	Failover  string   `json:"failover,omitempty"`
+	Tried     []string `json:"tried,omitempty"`
+	PrivateTo string   `json:"private_to,omitempty"` // core.Outbound's
 }
 
 func outExtraOf(out core.Outbound, job string) (string, error) {
-	x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, SlackOwnerMention: out.SlackOwnerMention, SlackOwnerTag: out.SlackOwnerTag, SlackWatch: out.SlackWatch, Failover: out.Failover, Tried: out.Tried}
+	x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, SlackOwnerMention: out.SlackOwnerMention, SlackOwnerTag: out.SlackOwnerTag, SlackWatch: out.SlackWatch, Failover: out.Failover, Tried: out.Tried, PrivateTo: out.PrivateTo}
 	if x.TurnID == 0 {
 		x.JobID = job
 	}
-	if x.Window == nil && x.TurnID == 0 && !x.Formatted && len(x.Reactions) == 0 && x.File == nil && x.SlackOwnerMention == "" && !x.SlackOwnerTag && x.JobID == "" && x.Failover == "" {
+	if x.Window == nil && x.TurnID == 0 && !x.Formatted && len(x.Reactions) == 0 && x.File == nil && x.SlackOwnerMention == "" && !x.SlackOwnerTag && x.JobID == "" && x.Failover == "" && x.PrivateTo == "" {
 		return "", nil
 	}
 	b, err := json.Marshal(x)
@@ -271,7 +272,7 @@ func (x outExtra) apply(out *core.Outbound) {
 	out.Window = x.Window
 	out.SlackOwnerMention, out.SlackOwnerTag = x.SlackOwnerMention, x.SlackOwnerTag
 	out.SlackWatch = x.SlackWatch
-	out.Failover, out.Tried = x.Failover, x.Tried
+	out.Failover, out.Tried, out.PrivateTo = x.Failover, x.Tried, x.PrivateTo
 	out.Formatted, out.Reactions, out.File, out.TurnID = x.Formatted, x.Reactions, x.File, x.TurnID
 }
 
@@ -935,6 +936,24 @@ func (s *Store) Retry(id int64, next time.Time, why string) error {
 	return err
 }
 
+// UndeliveredFiles are the paths of the files replies not yet sent or failed
+// still carry.
+func (s *Store) UndeliveredFiles() (paths []string, err error) {
+	rows, err := s.db.Query(`SELECT path FROM (SELECT CASE WHEN json_valid(extra) THEN json_extract(extra,'$.file.path') END AS path FROM outbound WHERE state IN (?,?,?)) WHERE path IS NOT NULL`, OutPending, OutHeld, OutSending)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		paths = append(paths, path)
+	}
+	return paths, rows.Err()
+}
+
 // Failed records a permanent delivery failure.
 func (s *Store) Failed(id int64, why string) error { return s.FailOver(id, why, nil) }
 
@@ -948,7 +967,7 @@ func (s *Store) FailOver(id int64, why string, copies []core.Outbound) error {
 		if err := tx.QueryRow(`SELECT `+fallbackID+` FROM outbound WHERE id=?`, id).Scan(&linked); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if linked != 0 {
+		if linked > 0 {
 			return nil
 		}
 		if _, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE id=?`, OutFailed, clip(why), id); err != nil {

@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -50,6 +51,10 @@ func (r *Router) failed(row store.OutboundRow, cause error, msg string) error {
 	if len(copies) == 0 {
 		if row.File != nil {
 			os.Remove(row.File.Path)
+			if row.FailsOver() { // visible where it was last tried
+				r.enqueue(core.Outbound{Conv: row.Conv, ReplyTo: row.ReplyTo, SlackOwnerTag: row.SlackOwnerTag, PrivateTo: row.PrivateTo,
+					Text: "⚠ A file could not be delivered. — heimdall"})
+			}
 		}
 		return nil
 	}
@@ -62,26 +67,36 @@ func (r *Router) failed(row store.OutboundRow, cause error, msg string) error {
 // has not failed yet; none when row is not eligible or every chat was
 // tried. The error means the owner cannot be checked now.
 func (r *Router) privateCopy(row store.OutboundRow, cause error) ([]core.Outbound, error) {
-	if row.Failover == "" || row.SlackOwnerMention != "" || row.SlackWatch != (core.SlackWatchRef{}) ||
+	if !row.FailsOver() ||
 		errors.Is(cause, core.ErrSlackWatchRevoked) || errors.Is(cause, core.ErrSlackOwnerReplied) ||
 		row.Text == "" && row.File == nil { // reactions belong to their own chat
 		return nil, nil
 	}
-	keys, err := r.opt.Access.OwnerIdentities(row.Failover)
+	chats, err := r.store.PrivateChats()
+	if err != nil {
+		return nil, err
+	}
+	bound := make([]core.Principal, len(chats))
+	for i, c := range chats {
+		bound[i] = c.Principal
+	}
+	owner, err := r.opt.Access.OwnerIdentities(row.Failover, bound)
 	if err != nil {
 		return nil, err
 	}
 	tried := append(slices.Clone(row.Tried), place(row.Conv))
 	for _, platform := range failoverOrder {
-		for _, key := range keys {
-			if !strings.HasPrefix(key, platform+":") || r.ifaces[platform] == nil {
+		for _, p := range owner {
+			if p.Platform != platform || r.ifaces[platform] == nil {
 				continue
 			}
-			to, err := r.store.OwnerDM(key)
-			if err != nil || slices.Contains(tried, place(to)) {
+			to := chats[slices.Index(bound, p)].Conv
+			if slices.Contains(tried, place(to)) {
 				continue
 			}
-			return r.splitCaptions([]core.Outbound{r.copyTo(to, row, tried, cause)}), nil
+			out := r.copyTo(to, row, tried, cause)
+			out.PrivateTo = p.Key()
+			return r.splitCaptions([]core.Outbound{out}), nil
 		}
 	}
 	return nil, nil
@@ -108,6 +123,23 @@ func (r *Router) copyTo(to core.ConvKey, row store.OutboundRow, tried []string, 
 	}
 	out.Text = note + "\n\n" + row.Text
 	return out
+}
+
+// PrivateChecker is an optional Interface whose private chats can change
+// hands. CheckPrivate reports, now, whether chat is still the bot's private
+// chat with key, an owner: a PermanentError when not, any other error when
+// it cannot be known yet.
+type PrivateChecker interface {
+	CheckPrivate(ctx context.Context, key, chat string) error
+}
+
+// checkPrivate is that check, right before a row bound to a private chat
+// (core.Outbound.PrivateTo) is sent.
+func checkPrivate(ctx context.Context, i Interface, out core.Outbound) error {
+	if c, ok := i.(PrivateChecker); ok && out.PrivateTo != "" {
+		return c.CheckPrivate(ctx, out.PrivateTo, out.Conv.Chat)
+	}
+	return nil
 }
 
 func code(s string) string { return "`" + strings.ReplaceAll(s, "`", "'") + "`" }

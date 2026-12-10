@@ -38,7 +38,7 @@ func (s *Store) EnqueueEffect(effect string, out core.Outbound) (id int64, err e
 		if err := out.Window.Validate(); err != nil {
 			return err
 		}
-		x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, Effect: effect, SlackOwnerMention: out.SlackOwnerMention, SlackOwnerTag: out.SlackOwnerTag, SlackWatch: out.SlackWatch, Failover: out.Failover, Tried: out.Tried}
+		x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, Effect: effect, SlackOwnerMention: out.SlackOwnerMention, SlackOwnerTag: out.SlackOwnerTag, SlackWatch: out.SlackWatch, Failover: out.Failover, Tried: out.Tried, PrivateTo: out.PrivateTo}
 		b, err := json.Marshal(x)
 		if err != nil {
 			return err
@@ -62,28 +62,41 @@ type Receipt struct {
 	SentAt int64 // unix ms; 0 until sent
 }
 
-// fallbackID reads a row's private copy (FailOver), 0 when it has none.
-// Legacy rows may hold non-JSON extra.
-const fallbackID = `coalesce(CASE WHEN json_valid(extra) THEN json_extract(extra,'$.fallback') END,0)`
+// fallbackLink is a row's link to its private copy (FailOver), NULL when it
+// has none. Legacy rows may hold non-JSON extra.
+const fallbackLink = `CASE WHEN json_valid(extra) THEN json_extract(extra,'$.fallback') END`
+
+// fallbackID is fallbackLink as a row ID: 0 when there is none, -1 when it
+// is no ID at all (malformed).
+const fallbackID = `CASE typeof(` + fallbackLink + `) WHEN 'null' THEN 0 WHEN 'integer' THEN ` + fallbackLink + ` ELSE -1 END`
+
+// maxCopies bounds the links OutboundReceipt follows: far more than anyone
+// has private chats.
+const maxCopies = 16
 
 // OutboundReceipt reads reply id's delivery state. A failed reply with a
 // private copy (FailOver) has the copy's state: failed only once the last
-// copy failed too.
+// copy failed too. A link that leads nowhere is a failed reply, never an
+// error: the caller would retry that forever.
 func (s *Store) OutboundReceipt(id int64) (Receipt, bool, error) {
 	var r Receipt
-	for found := false; ; found = true {
+	for hop := 0; ; hop++ {
 		var at Receipt
 		var sent sql.NullInt64
 		var next int64
 		err := s.db.QueryRow(`SELECT state,error,sent_at,`+fallbackID+` FROM outbound WHERE id=?`, id).Scan(&at.State, &at.Error, &sent, &next)
 		if err == sql.ErrNoRows {
-			return r, found, nil
+			return r, hop > 0, nil // a missing copy: the failure it was for
 		}
 		if err != nil {
 			return at, false, err
 		}
 		r, r.SentAt = at, sent.Int64
-		if r.State != OutFailed || next <= id { // a copy is always newer: no loop
+		if r.State != OutFailed || next == 0 {
+			return r, true, nil
+		}
+		if next <= id || hop == maxCopies { // a copy is always newer
+			r.Error += " (invalid private copy link)"
 			return r, true, nil
 		}
 		id = next

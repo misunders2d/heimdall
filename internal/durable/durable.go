@@ -55,7 +55,7 @@ type Outbox interface {
 	EnqueueEffect(effect string, out core.Outbound) (int64, error)
 	OutboundReceipt(id int64) (store.Receipt, bool, error)
 	// OwnerDM is a principal's own private chat with the bot.
-	OwnerDM(key string) (core.ConvKey, error)
+	OwnerDM(p core.Principal) (core.ConvKey, error)
 }
 
 // Dispatcher hands one attempt's brief to the owner-selected worker. The
@@ -1564,6 +1564,9 @@ func (r *Runtime) send(ctx dbos.Context, w *run, effect, text string, blocking b
 			}
 			if c.SlackWork == nil {
 				out.Failover = c.Creator
+				if c.Private || c.Notify != (core.ConvKey{}) {
+					out.PrivateTo = c.Creator
+				}
 			} else {
 				out.SlackOwnerMention, out.Formatted = c.Owner.SlackUserID, true
 				out.SlackWatch = c.SlackWork.Watch.Ref()
@@ -1708,11 +1711,11 @@ func (r *Runtime) alertHeld(ctx dbos.Context, w *run, reason string) error {
 		return nil
 	}
 	_, err := step(r, ctx, w, "hold-alert", func(context.Context) (int64, error) {
-		to, err := r.opt.Outbox.OwnerDM(c.Creator)
+		to, err := r.opt.Outbox.OwnerDM(c.Owner)
 		if err != nil {
 			return 0, Permanent{err}
 		}
-		id, err := r.opt.Outbox.EnqueueEffect("slack-hold/"+c.Creator+"/"+c.Route.Chat+"/"+time.Now().UTC().Format(time.DateOnly), core.Outbound{Conv: to, Failover: c.Creator,
+		id, err := r.opt.Outbox.EnqueueEffect("slack-hold/"+c.Creator+"/"+c.Route.Chat+"/"+time.Now().UTC().Format(time.DateOnly), core.Outbound{Conv: to, Failover: c.Creator, PrivateTo: c.Creator,
 			Text: fmt.Sprintf("Slack watch task %s in %s is held and needs you: %s. Reply \"!work retry %s\" or \"!work close %s\"; \"!work list\" shows any others (one alert per channel a day). — heimdall", c.Issue, c.Route.Chat, reason, c.Issue, c.Issue)})
 		if errors.Is(err, store.ErrEffectConflict) {
 			return 0, nil // told today, in another private chat

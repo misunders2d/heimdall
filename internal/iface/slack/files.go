@@ -225,7 +225,10 @@ func (s *Slack) upload(ctx context.Context, out core.Outbound) error {
 	if c := slackCaption(out.File.Caption); c != "" {
 		complete["initial_comment"] = c
 	}
-	return api.call(ctx, "files.completeUploadExternal", complete, nil)
+	if err := api.call(ctx, "files.completeUploadExternal", complete, nil); err != nil {
+		return completionError{err}
+	}
+	return nil
 }
 
 // slackCaption is a file's caption as a Slack reply formats a harness's
@@ -241,6 +244,23 @@ func slackCaption(caption string) string {
 // comment: one reply part, as splitReply cuts them (router.CaptionFitter).
 func (s *Slack) CaptionFits(caption string) bool {
 	return len(splitReply(slackCaption(caption))) <= 1
+}
+
+// completionError is an upload's last call failing: the file may be posted.
+type completionError struct{ error }
+
+func (e completionError) Unwrap() error { return e.error }
+
+// uploadFailed is the error of a file the router copies to its owner's
+// private chat (failover) instead of a warning here. It is final, as the
+// warning was: repeating an upload that may have landed posts the file again.
+// Only Slack being unreachable before anything was posted is retried.
+func uploadFailed(ctx context.Context, err error) error {
+	var ae *apiError
+	if ctx.Err() != nil || errors.As(err, &ae) && ae.Ambiguous && !errors.As(err, new(completionError)) {
+		return err
+	}
+	return router.PermanentError{Err: errors.New("file upload failed: " + uploadReason(err))}
 }
 
 func uploadReason(err error) string {

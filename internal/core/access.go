@@ -82,6 +82,17 @@ func (f accessFiles) ids(platform, id string) []string {
 	}
 	return out
 }
+
+// person is every alias of p: its identity's and, on Slack, its verified
+// member ID's.
+func (f accessFiles) person(p Principal) []string {
+	ids := f.ids(platformID(p), p.ID)
+	if p.Platform == PlatformSlack && p.SlackUserID != "" {
+		ids = append(ids, f.ids(platformID(p), p.SlackUserID)...)
+	}
+	return ids
+}
+
 func (a Access) files() (accessFiles, bool) {
 	var f accessFiles
 	for name, dst := range map[string]any{"whitelist.json": &f.White, "blacklist.json": &f.Black, "admins.json": &f.Admins, "identities.json": &f.Identities, "capabilities.json": &f.Caps} {
@@ -147,10 +158,7 @@ func (a Access) check(p Principal, conv ConvKey, conversationWork bool) (Role, [
 	if !ok {
 		return "", nil, false, ErrAccessUnavailable
 	}
-	ids := f.ids(platform, p.ID)
-	if p.Platform == PlatformSlack && p.SlackUserID != "" {
-		ids = append(ids, f.ids(platform, p.SlackUserID)...)
-	}
+	ids := f.person(p)
 	chats := f.ids(platform, conv.Chat)
 	has := func(list []string, ids []string) bool {
 		for _, v := range list {
@@ -232,26 +240,48 @@ func (a Access) OwnerKeys() []string {
 	return keys
 }
 
-// OwnerIdentities are the owner keys of the person behind key, itself
-// included while it is one; none once that person is no owner. The error is
-// ErrAccessUnavailable.
-func (a Access) OwnerIdentities(key string) ([]string, error) {
-	p, err := ParsePrincipalKey(key)
+// OwnerIdentities are those of bound (principals as verified in their own
+// private chats with the bot) that are owners now and the person behind key:
+// key's own first. A bound principal carries its Slack member ID, so an owner
+// listed only by that ID is found too. The error is ErrAccessUnavailable.
+func (a Access) OwnerIdentities(key string, bound []Principal) ([]Principal, error) {
+	who, err := ParsePrincipalKey(key)
 	if err != nil {
 		return nil, nil
 	}
+	var f accessFiles
 	if a.Dir != "" {
-		if _, ok := a.files(); !ok {
+		var ok bool
+		if f, ok = a.files(); !ok {
 			return nil, ErrAccessUnavailable
 		}
 	}
-	var keys []string
-	for _, k := range a.OwnerKeys() {
-		if q, err := ParsePrincipalKey(k); err == nil && a.SamePerson(p, q) {
-			keys = append(keys, k)
+	var ids []string
+	if platformID(who) != "" {
+		ids = f.person(who)
+	}
+	for _, p := range bound {
+		if p.Key() == key {
+			ids = append(ids, f.person(p)...)
 		}
 	}
-	return keys, nil
+	var own, others []Principal
+	for _, p := range bound {
+		if p.Key() != key && (a.Dir == "" || platformID(p) == "" || !overlap(ids, f.person(p))) {
+			continue // another person
+		}
+		role, _, ok, err := a.Check(p, ConvKey{})
+		switch {
+		case err != nil:
+			return nil, err
+		case !ok || role != RoleOwner:
+		case p.Key() == key:
+			own = append(own, p)
+		default:
+			others = append(others, p)
+		}
+	}
+	return append(own, others...), nil
 }
 
 // SamePerson reports whether two verified principals are the same person: the

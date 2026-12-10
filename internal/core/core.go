@@ -419,6 +419,16 @@ type Outbound struct {
 	// names the chats (interface/chat) that already failed.
 	Failover string
 	Tried    []string
+	// PrivateTo is the principal key whose own private chat Conv is, for a
+	// row Heimdall addressed there itself (task notices, alerts, private
+	// copies): the interface checks it is still theirs before each send.
+	PrivateTo string
+}
+
+// FailsOver reports whether the reply, once it failed for good, may be copied
+// to its owner's private chats. Slack watch replies never are.
+func (o Outbound) FailsOver() bool {
+	return o.Failover != "" && o.SlackOwnerMention == "" && o.SlackWatch == (SlackWatchRef{})
 }
 
 // File is a file a harness left for the chat: Heimdall's own copy, which

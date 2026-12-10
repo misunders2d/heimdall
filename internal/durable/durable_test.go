@@ -32,7 +32,7 @@ var ownerDM = core.ConvKey{Interface: "test", Chat: "dm-owner"}
 // testOutbox is the real store, with ownerDM as every private chat.
 type testOutbox struct{ *store.Store }
 
-func (testOutbox) OwnerDM(string) (core.ConvKey, error) { return ownerDM, nil }
+func (testOutbox) OwnerDM(core.Principal) (core.ConvKey, error) { return ownerDM, nil }
 
 type env struct {
 	t    *testing.T
@@ -71,9 +71,14 @@ func open(t *testing.T, dir string, opt Options) *env {
 	if err := rt.Launch(); err != nil {
 		t.Fatal(err)
 	}
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "heimdall.db")+"?_pragma=busy_timeout(5000)") // to damage rows
+	if err != nil {
+		t.Fatal(err)
+	}
 	e.done.Add(1)
 	go func() {
 		defer e.done.Done()
+		defer db.Close()
 		for {
 			select {
 			case <-e.stop:
@@ -90,6 +95,9 @@ func open(t *testing.T, dir string, opt Options) *env {
 					_ = st.Failed(row.ID, "chat not found")
 				case "failover": // failed, its private copy queued
 					_ = st.FailOver(row.ID, "channel_not_found", []core.Outbound{{Conv: ownerDM, Text: row.Text}})
+				case "badlink": // failed, its link to a copy malformed
+					_, _ = db.Exec(`UPDATE outbound SET extra=json_set(extra,'$.fallback','nope') WHERE id=?`, row.ID)
+					_ = st.Failed(row.ID, "channel_not_found")
 				case "hang": // handed to the platform; outcome unknown
 					_ = st.Sending(row.ID)
 				default:
@@ -800,7 +808,7 @@ func (c *crashOutbox) EnqueueEffect(effect string, out core.Outbound) (int64, er
 	return id, err
 }
 
-func (c *crashOutbox) OwnerDM(string) (core.ConvKey, error) { return ownerDM, nil }
+func (c *crashOutbox) OwnerDM(core.Principal) (core.ConvKey, error) { return ownerDM, nil }
 
 func (c *crashOutbox) OutboundReceipt(id int64) (store.Receipt, bool, error) {
 	return c.st.OutboundReceipt(id)

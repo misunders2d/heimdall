@@ -79,6 +79,9 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 	if out.File != nil {
 		err := s.upload(ctx, out)
 		if err != nil {
+			if out.FailsOver() {
+				return uploadFailed(ctx, err)
+			}
 			warning := out
 			warning.File = nil
 			warning.Text = "File upload failed: " + safeFilename(out.File.Name) + ": " + uploadReason(err)
