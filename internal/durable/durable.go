@@ -1563,7 +1563,7 @@ func (r *Runtime) send(ctx dbos.Context, w *run, effect, text string, blocking b
 				out.ReplyTo, out.SlackOwnerTag = c.ReplyTo, c.SlackOwnerTag
 			}
 			if c.SlackWork == nil {
-				out.Failover = c.Creator
+				out.SetFailover(c.Owner)
 				if c.Private || c.Notify != (core.ConvKey{}) {
 					out.PrivateTo = c.Creator
 				}
@@ -1715,8 +1715,10 @@ func (r *Runtime) alertHeld(ctx dbos.Context, w *run, reason string) error {
 		if err != nil {
 			return 0, Permanent{err}
 		}
-		id, err := r.opt.Outbox.EnqueueEffect("slack-hold/"+c.Creator+"/"+c.Route.Chat+"/"+time.Now().UTC().Format(time.DateOnly), core.Outbound{Conv: to, Failover: c.Creator, PrivateTo: c.Creator,
-			Text: fmt.Sprintf("Slack watch task %s in %s is held and needs you: %s. Reply \"!work retry %s\" or \"!work close %s\"; \"!work list\" shows any others (one alert per channel a day). — heimdall", c.Issue, c.Route.Chat, reason, c.Issue, c.Issue)})
+		out := core.Outbound{Conv: to, PrivateTo: c.Creator,
+			Text: fmt.Sprintf("Slack watch task %s in %s is held and needs you: %s. Reply \"!work retry %s\" or \"!work close %s\"; \"!work list\" shows any others (one alert per channel a day). — heimdall", c.Issue, c.Route.Chat, reason, c.Issue, c.Issue)}
+		out.SetFailover(c.Owner)
+		id, err := r.opt.Outbox.EnqueueEffect("slack-hold/"+c.Creator+"/"+c.Route.Chat+"/"+time.Now().UTC().Format(time.DateOnly), out)
 		if errors.Is(err, store.ErrEffectConflict) {
 			return 0, nil // told today, in another private chat
 		}

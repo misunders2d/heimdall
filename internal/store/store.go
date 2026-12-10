@@ -231,6 +231,15 @@ func (x inExtra) apply(in *core.Inbound) {
 	in.ControlIngress = x.ControlIngress
 	in.Context, in.Attachments, in.Group, in.InterfaceReply = x.Context, x.Attachments, x.Group, x.InterfaceReply
 	in.Run, in.Review = x.Run, x.Review
+	if in.From.Platform == core.PlatformSlack {
+		in.From.SlackUserID = slackMember(x.OAuthActor)
+	}
+}
+
+// slackMember is the member ID a Slack sender's message was verified with:
+// the interface takes its OAuth actor from the same live lookup.
+func slackMember(actor string) string {
+	return strings.TrimPrefix(actor, "sl_user_")
 }
 
 // outExtra is the outbound extra column: delivery details beyond the text.
@@ -251,13 +260,15 @@ type outExtra struct {
 	// the row holding its private copy (FailOver), read in SQL only. All
 	// live here, not in columns, so an older Heimdall still opens the
 	// database.
-	Failover  string   `json:"failover,omitempty"`
-	Tried     []string `json:"tried,omitempty"`
-	PrivateTo string   `json:"private_to,omitempty"` // core.Outbound's
+	Failover       string   `json:"failover,omitempty"`
+	FailoverMember string   `json:"failover_member,omitempty"`
+	FailoverTeam   string   `json:"failover_team,omitempty"`
+	Tried          []string `json:"tried,omitempty"`
+	PrivateTo      string   `json:"private_to,omitempty"` // core.Outbound's
 }
 
 func outExtraOf(out core.Outbound, job string) (string, error) {
-	x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, SlackOwnerMention: out.SlackOwnerMention, SlackOwnerTag: out.SlackOwnerTag, SlackWatch: out.SlackWatch, Failover: out.Failover, Tried: out.Tried, PrivateTo: out.PrivateTo}
+	x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, SlackOwnerMention: out.SlackOwnerMention, SlackOwnerTag: out.SlackOwnerTag, SlackWatch: out.SlackWatch, Failover: out.Failover, FailoverMember: out.FailoverMember, FailoverTeam: out.FailoverTeam, Tried: out.Tried, PrivateTo: out.PrivateTo}
 	if x.TurnID == 0 {
 		x.JobID = job
 	}
@@ -272,6 +283,7 @@ func (x outExtra) apply(out *core.Outbound) {
 	out.Window = x.Window
 	out.SlackOwnerMention, out.SlackOwnerTag = x.SlackOwnerMention, x.SlackOwnerTag
 	out.SlackWatch = x.SlackWatch
+	out.FailoverMember, out.FailoverTeam = x.FailoverMember, x.FailoverTeam
 	out.Failover, out.Tried, out.PrivateTo = x.Failover, x.Tried, x.PrivateTo
 	out.Formatted, out.Reactions, out.File, out.TurnID = x.Formatted, x.Reactions, x.File, x.TurnID
 }
@@ -967,11 +979,13 @@ func (s *Store) Failed(id int64, why string) error { return s.FailOver(id, why, 
 // FailOver records reply id's permanent failure and, in the same
 // transaction, queues copies (its private copy for the owner) and links it
 // to the first: OutboundReceipt then follows the copy. A repeat, after a
-// commit whose outcome the caller could not see, changes nothing.
-func (s *Store) FailOver(id int64, why string, copies []core.Outbound) error {
+// commit whose outcome the caller could not see, changes nothing. notices
+// are queued with it too, unlinked: the receipt stays the failure's.
+func (s *Store) FailOver(id int64, why string, copies []core.Outbound, notices ...core.Outbound) error {
 	return s.tx(func(tx *sql.Tx) error {
 		var linked int64
-		if err := tx.QueryRow(`SELECT `+fallbackID+` FROM outbound WHERE id=?`, id).Scan(&linked); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		var state string
+		if err := tx.QueryRow(`SELECT `+fallbackID+`,state FROM outbound WHERE id=?`, id).Scan(&linked, &state); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if linked > 0 {
@@ -979,6 +993,11 @@ func (s *Store) FailOver(id int64, why string, copies []core.Outbound) error {
 		}
 		if _, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE id=?`, OutFailed, clip(why), id); err != nil {
 			return err
+		}
+		if state != OutFailed {
+			if err := enqueueAll(tx, notices); err != nil {
+				return err
+			}
 		}
 		for i, out := range copies {
 			n, err := enqueue(tx, out)

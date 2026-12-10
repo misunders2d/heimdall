@@ -241,12 +241,14 @@ func (a Access) OwnerKeys() []string {
 }
 
 // OwnerIdentities are those of bound (principals as verified in their own
-// private chats with the bot) that are owners now and the person behind key:
-// key's own first. A bound principal carries its Slack member ID, so an owner
-// listed only by that ID is found too. The error is ErrAccessUnavailable.
-func (a Access) OwnerIdentities(key string, bound []Principal) ([]Principal, error) {
-	who, err := ParsePrincipalKey(key)
-	if err != nil {
+// private chats with the bot) that are owners now and the person who: who's
+// own account first. A Slack principal carries its member ID, so an owner
+// listed only by that ID is found too, and the same email on another account
+// is another person: an email bound to more than one account links nobody,
+// only their member IDs do. A Slack who without a member ID is nobody. The
+// error is ErrAccessUnavailable.
+func (a Access) OwnerIdentities(who Principal, bound []Principal) ([]Principal, error) {
+	if who.Platform == PlatformSlack && who.SlackUserID == "" {
 		return nil, nil
 	}
 	var f accessFiles
@@ -256,26 +258,31 @@ func (a Access) OwnerIdentities(key string, bound []Principal) ([]Principal, err
 			return nil, ErrAccessUnavailable
 		}
 	}
+	all := append([]Principal{who}, bound...)
+	link := func(p Principal) []string {
+		if p.Platform == PlatformSlack && slices.ContainsFunc(all, func(q Principal) bool {
+			return q.Key() == p.Key() && q.SlackUserID != "" && !q.SameAccount(p)
+		}) {
+			return f.ids(platformID(p), p.SlackUserID)
+		}
+		return f.person(p)
+	}
 	var ids []string
 	if platformID(who) != "" {
-		ids = f.person(who)
-	}
-	for _, p := range bound {
-		if p.Key() == key {
-			ids = append(ids, f.person(p)...)
-		}
+		ids = link(who)
 	}
 	var own, others []Principal
 	for _, p := range bound {
-		if p.Key() != key && (a.Dir == "" || platformID(p) == "" || !overlap(ids, f.person(p))) {
-			continue // another person
+		same := p.SameAccount(who)
+		if !same && (p.Key() == who.Key() || a.Dir == "" || platformID(p) == "" || !overlap(ids, link(p))) {
+			continue // another person, or another account with their email
 		}
 		role, _, ok, err := a.Check(p, ConvKey{})
 		switch {
 		case err != nil:
 			return nil, err
 		case !ok || role != RoleOwner:
-		case p.Key() == key:
+		case same:
 			own = append(own, p)
 		default:
 			others = append(others, p)

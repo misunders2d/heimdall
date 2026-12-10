@@ -27,35 +27,38 @@ var failoverOrder = []string{core.PlatformSlack, core.PlatformTelegram}
 // cannot be checked (access files unreadable).
 const failoverRetry = time.Minute
 
-// failover is the owner a turn's replies may fail over to; "" for an
+// failover is the owner a turn's replies may fail over to; nobody for an
 // employee's turn and for one that writes to no chat of its own (a review).
-func (t *turn) failover() string {
+func (t *turn) failover() core.Principal {
 	if t.role != core.RoleOwner || t.review != nil {
-		return ""
+		return core.Principal{}
 	}
-	return t.who
+	return t.from
 }
 
 // failed records row's permanent failure, with its private copy if there is
-// somewhere left to send one, in one transaction. The row's file goes only
-// when no copy needs it.
+// somewhere left to send one, or else the line saying its file is lost
+// (visible where it was last tried), in one transaction. The row's file goes
+// only when no copy needs it.
 func (r *Router) failed(row store.OutboundRow, cause error, msg string) error {
 	copies, err := r.privateCopy(row, cause)
 	if err != nil {
 		r.log.Printf("reply %d to %s: no private copy yet: %v", row.ID, row.Conv, err)
 		return r.store.Retry(row.ID, time.Now().Add(failoverRetry), msg)
 	}
-	if err := r.store.FailOver(row.ID, msg, copies); err != nil {
+	var lost []core.Outbound
+	if len(copies) == 0 && row.File != nil && row.FailsOver() && !errors.Is(cause, core.ErrFileMaybeSent) {
+		lost = []core.Outbound{{Conv: row.Conv, ReplyTo: row.ReplyTo, SlackOwnerTag: row.SlackOwnerTag, PrivateTo: row.PrivateTo,
+			Text: "⚠ A file could not be delivered. — heimdall"}}
+	}
+	if err := r.store.FailOver(row.ID, msg, copies, lost...); err != nil {
 		return err
 	}
 	if len(copies) == 0 {
 		if row.File != nil {
 			os.Remove(row.File.Path)
-			if row.FailsOver() && !errors.Is(cause, core.ErrFileMaybeSent) { // visible where it was last tried
-				r.enqueue(core.Outbound{Conv: row.Conv, ReplyTo: row.ReplyTo, SlackOwnerTag: row.SlackOwnerTag, PrivateTo: row.PrivateTo,
-					Text: "⚠ A file could not be delivered. — heimdall"})
-			}
 		}
+		r.wake(row.Conv.Interface)
 		return nil
 	}
 	r.log.Printf("reply %d to %s: private copy queued for %s", row.ID, row.Conv, copies[0].Conv)
@@ -72,6 +75,10 @@ func (r *Router) privateCopy(row store.OutboundRow, cause error) ([]core.Outboun
 		row.Text == "" && row.File == nil { // reactions belong to their own chat
 		return nil, nil
 	}
+	who, ok := row.FailoverOwner()
+	if !ok {
+		return nil, nil
+	}
 	chats, err := r.store.PrivateChats()
 	if err != nil {
 		return nil, err
@@ -80,7 +87,7 @@ func (r *Router) privateCopy(row store.OutboundRow, cause error) ([]core.Outboun
 	for i, c := range chats {
 		bound[i] = c.Principal
 	}
-	owner, err := r.opt.Access.OwnerIdentities(row.Failover, bound)
+	owner, err := r.opt.Access.OwnerIdentities(who, bound)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +117,7 @@ func (r *Router) copyTo(to core.ConvKey, row store.OutboundRow, tried []string, 
 	if c := []rune(why); len(c) > 200 {
 		why = string(c[:200]) + "…"
 	}
-	out := core.Outbound{Conv: to, Window: row.Window, Formatted: row.Formatted, Failover: row.Failover, Tried: tried}
+	out := core.Outbound{Conv: to, Window: row.Window, Formatted: row.Formatted, Failover: row.Failover, FailoverMember: row.FailoverMember, FailoverTeam: row.FailoverTeam, Tried: tried}
 	if row.Formatted || row.File != nil { // markup: ids and errors stay literal
 		where, why = code(where), code(why)
 	}

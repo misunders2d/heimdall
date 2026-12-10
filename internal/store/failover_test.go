@@ -146,8 +146,8 @@ func TestOwnerDM(t *testing.T) {
 		}
 	}
 	dm := core.ConvKey{Interface: "slack", Chat: "Downer"}
-	if k, err := s.OwnerDM(p); err != nil || k != dm {
-		t.Fatalf("%+v %v", k, err)
+	if k, err := s.OwnerDM(p); err == nil {
+		t.Fatalf("%+v for an unknown account", k)
 	}
 	p.SlackUserID = "UOLD"
 	if k, err := s.OwnerDM(p); err != nil || k != dm {
@@ -168,6 +168,81 @@ func TestOwnerDM(t *testing.T) {
 	}
 	if k, err := s.OwnerDM(p); err != nil || k != (core.ConvKey{Interface: "slack", Chat: "Dnew"}) {
 		t.Fatalf("%+v %v", k, err)
+	}
+}
+
+// A message waiting across a restart keeps the Slack member it was verified
+// as: its sender still gets no chat of the email's former account.
+func TestOwnerDMAfterRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "h.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := core.SlackPrincipal("owner@example.test", "T", "Owner")
+	add := func(id, chat, member string, private bool) {
+		t.Helper()
+		from := p
+		from.SlackUserID = member
+		if _, _, err := s.AddInbound(core.Inbound{Conv: core.ConvKey{Interface: "slack", Chat: chat, Thread: id}, MsgID: id, From: from, Private: private, Origin: core.OriginLive, Text: "!work add MEL-1 X", OAuthActor: "sl_user_" + member}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("1", "Dold", "UOLD", true)
+	if err := s.SetInbound(1, InDone, ""); err != nil {
+		t.Fatal(err)
+	}
+	add("2", "Cteam", "UNEW", false)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rows, err := s.Pending()
+	if err != nil || len(rows) != 1 || rows[0].From.SlackUserID != "UNEW" {
+		t.Fatalf("%+v %v", rows, err)
+	}
+	if k, err := s.OwnerDM(rows[0].From); err == nil {
+		t.Fatalf("the old account's chat %+v", k)
+	}
+	add("3", "Dnew", "UNEW", true)
+	if k, err := s.OwnerDM(rows[0].From); err != nil || k.Chat != "Dnew" {
+		t.Fatalf("%+v %v", k, err)
+	}
+	// Both accounts' chats stay known, the newest first.
+	if chats, err := s.PrivateChats(); err != nil || len(chats) != 2 || chats[0].Principal.SlackUserID != "UNEW" || chats[1].Principal.SlackUserID != "UOLD" {
+		t.Fatalf("%+v %v", chats, err)
+	}
+}
+
+// The owner's account is stored with the reply, its effect row included.
+func TestFailoverAccountIsStored(t *testing.T) {
+	s, origin, _ := failoverStore(t)
+	p := core.SlackPrincipal("owner@example.test", "T", "")
+	p.SlackUserID = "UOWNER"
+	origin.SetFailover(p)
+	id, err := s.Enqueue(origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, effect := range []bool{false, true} {
+		if effect {
+			if err := s.Sent(id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.EnqueueEffect("k", origin); err != nil {
+				t.Fatal(err)
+			}
+		}
+		row, ok, err := s.NextOutbound("slack")
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		if got, ok := row.FailoverOwner(); !ok || !got.SameAccount(p) {
+			t.Fatalf("effect %v: %+v", effect, got)
+		}
 	}
 }
 

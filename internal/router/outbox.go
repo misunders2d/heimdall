@@ -96,7 +96,8 @@ func (c *conv) caption(t *turn, text string) string {
 func (c *conv) fileReplies(t *turn, files []harness.OutFile) []core.Outbound {
 	out := make([]core.Outbound, len(files))
 	for i, f := range files {
-		out[i] = core.Outbound{Conv: c.key, ReplyTo: t.replyTo, SlackOwnerTag: t.ownerTag, Failover: t.failover(), File: &core.File{Path: f.Path, Name: f.Name, MIME: mimeOf(f.Name), Caption: f.Caption}}
+		out[i] = core.Outbound{Conv: c.key, ReplyTo: t.replyTo, SlackOwnerTag: t.ownerTag, File: &core.File{Path: f.Path, Name: f.Name, MIME: mimeOf(f.Name), Caption: f.Caption}}
+		out[i].SetFailover(t.failover())
 	}
 	return out
 }
@@ -121,7 +122,7 @@ func (r *Router) splitCaptions(rows []core.Outbound) []core.Outbound {
 		caption := file.Caption
 		file.Caption = ""
 		row.File = &file
-		out = append(out, row, core.Outbound{Window: row.Window, Conv: row.Conv, ReplyTo: row.ReplyTo, SlackOwnerTag: row.SlackOwnerTag, Failover: row.Failover, Tried: row.Tried, PrivateTo: row.PrivateTo, Text: caption, Formatted: true})
+		out = append(out, row, core.Outbound{Window: row.Window, Conv: row.Conv, ReplyTo: row.ReplyTo, SlackOwnerTag: row.SlackOwnerTag, Failover: row.Failover, FailoverMember: row.FailoverMember, FailoverTeam: row.FailoverTeam, Tried: row.Tried, PrivateTo: row.PrivateTo, Text: caption, Formatted: true})
 	}
 	return out
 }

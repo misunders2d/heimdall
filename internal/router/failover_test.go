@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,6 +69,7 @@ type failoverEnv struct {
 	r         *Router
 	slack, tg *fakeIface
 	access    string // the access files' directory
+	db        string
 }
 
 // newFailover is delivery alone, on Slack and Telegram, for an owner who
@@ -78,11 +80,12 @@ func newFailover(t *testing.T, fail func(core.Outbound) error) *failoverEnv {
 
 func newCheckedFailover(t *testing.T, fail func(core.Outbound) error, check func(key, chat string) error) *failoverEnv {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "h.db"))
+	db := filepath.Join(t.TempDir(), "h.db")
+	st, err := store.Open(db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &failoverEnv{t: t, st: st, slack: newFakeIface(), tg: newFakeIface(), access: t.TempDir()}
+	e := &failoverEnv{t: t, st: st, db: db, slack: newFakeIface(), tg: newFakeIface(), access: t.TempDir()}
 	t.Setenv("ADMIN_USER_IDS", "tg_user_1,owner@example.test")
 	for name, v := range map[string]any{"whitelist.json": map[string]any{}, "blacklist.json": map[string]any{}, "admins.json": map[string]any{}, "capabilities.json": map[string]any{},
 		"identities.json": map[string]any{"principals": map[string]any{"owner@example.test": map[string]any{"aliases": []string{"tg_user_1"}}}}} {
@@ -150,8 +153,12 @@ func drain(ch chan core.Outbound) (out []core.Outbound) {
 }
 
 func ownerRow() core.Outbound {
-	return core.Outbound{Conv: core.ConvKey{Interface: "slack", Chat: "Dcolleague", Thread: "2.2"}, ReplyTo: "2.3", TurnID: 7, SlackOwnerTag: true,
-		Reactions: []core.Reaction{{MsgID: "2.3", Emoji: "eyes"}}, Text: "MEL-1 done: shipped", Failover: bossSlack.Key()}
+	out := core.Outbound{Conv: core.ConvKey{Interface: "slack", Chat: "Dcolleague", Thread: "2.2"}, ReplyTo: "2.3", TurnID: 7, SlackOwnerTag: true,
+		Reactions: []core.Reaction{{MsgID: "2.3", Emoji: "eyes"}}, Text: "MEL-1 done: shipped"}
+	p := bossSlack
+	p.SlackUserID = "UOWNER" // as newFailover's private chat
+	out.SetFailover(p)
+	return out
 }
 
 func TestFailoverToOwnersSlackDM(t *testing.T) {
@@ -236,8 +243,8 @@ func TestBoundRowsAreChecked(t *testing.T) {
 	}
 	iface := noCaption{newFakeIface()}
 	r := New(Options{Log: log.New(testLog{t}, "", 0)}, e.st, iface)
-	split := r.splitCaptions([]core.Outbound{{Conv: core.ConvKey{Interface: iface.Name(), Chat: "D"}, PrivateTo: bossSlack.Key(), File: &core.File{Caption: "long"}}})
-	if len(split) != 2 || split[1].PrivateTo != bossSlack.Key() {
+	split := r.splitCaptions([]core.Outbound{{Conv: core.ConvKey{Interface: iface.Name(), Chat: "D"}, PrivateTo: bossSlack.Key(), Failover: row.Failover, FailoverMember: row.FailoverMember, FailoverTeam: row.FailoverTeam, File: &core.File{Caption: "long"}}})
+	if len(split) != 2 || split[1].PrivateTo != bossSlack.Key() || split[1].FailoverMember != "UOWNER" || split[1].FailoverTeam != "T" {
 		t.Fatalf("%+v", split)
 	}
 }
@@ -270,6 +277,90 @@ func TestFailoverOfAMemberIDOwner(t *testing.T) {
 	}
 	if got := drain(e.tg.out); len(got) != 1 {
 		t.Fatalf("deliveries %+v", got)
+	}
+}
+
+// Another member who inherits the owner's email, an owner too, has no chat
+// of the former account's: their reply or file fails where it was sent.
+func TestFailoverOfAnInheritedEmail(t *testing.T) {
+	for name, identities := range map[string]string{
+		"linked by email":  `{"principals":{"owner@example.test":{"aliases":["tg_user_1"]}}}`,
+		"linked by member": `{"principals":{"former":{"aliases":["sl_user_UOWNER","tg_user_1"]}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newFailover(t, failing("slack/Dcolleague"))
+			if err := os.WriteFile(filepath.Join(e.access, "identities.json"), []byte(identities), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			heir := bossSlack
+			heir.SlackUserID = "UNEW"
+			row := ownerRow()
+			row.SetFailover(heir)
+			if rc := e.put(row); rc.State != store.OutFailed {
+				t.Fatalf("receipt %+v", rc)
+			}
+			row.Text, row.Reactions, row.File = "", nil, &core.File{Path: filepath.Join(t.TempDir(), "r.txt"), Name: "r.txt"}
+			if rc := e.put(row); rc.State != store.OutFailed {
+				t.Fatalf("receipt %+v", rc)
+			}
+			if got := append(drain(e.slack.out), drain(e.tg.out)...); len(got) != 0 {
+				t.Fatalf("sent to the former member: %+v", got)
+			}
+		})
+	}
+}
+
+// A lost file's failure and its warning are one write: neither is recorded
+// without the other, and recording it again adds no second warning.
+func TestLostFileIsSaidAtomically(t *testing.T) {
+	e := newFailover(t, nil)
+	row := ownerRow()
+	row.Conv.Interface = "elsewhere" // not delivered here: the outcome is recorded directly
+	row.Tried = []string{"slack/Downer", "telegram/1"}
+	path := filepath.Join(t.TempDir(), "r.txt")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	row.Text, row.Reactions, row.File = "", nil, &core.File{Path: path}
+	id, err := e.st.Enqueue(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", "file:"+e.db+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER crash BEFORE INSERT ON outbound BEGIN SELECT RAISE(ABORT,'crash'); END`); err != nil {
+		t.Fatal(err)
+	}
+	stored := store.OutboundRow{ID: id, Outbound: row}
+	if err := e.r.failed(stored, errGone, "gone"); err == nil || !strings.Contains(err.Error(), "crash") {
+		t.Fatalf("want the injected failure, got %v", err)
+	}
+	if rc, _, _ := e.st.OutboundReceipt(id); rc.State != store.OutPending {
+		t.Fatalf("failed without its warning: %+v", rc)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DROP TRIGGER crash`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := e.r.failed(stored, errGone, "gone"); err != nil {
+			t.Fatal(err)
+		}
+		var warnings int
+		if err := db.QueryRow(`SELECT count(*) FROM outbound WHERE iface='elsewhere' AND text='⚠ A file could not be delivered. — heimdall'`).Scan(&warnings); err != nil || warnings != 1 {
+			t.Fatalf("%d warnings, %v", warnings, err)
+		}
+		if rc, _, _ := e.st.OutboundReceipt(id); rc.State != store.OutFailed {
+			t.Fatalf("receipt %+v", rc)
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("file kept: %v", err)
 	}
 }
 
@@ -446,7 +537,7 @@ func TestNeverFailsOver(t *testing.T) {
 		cause error
 	}{
 		"unmarked (employee)":                {row: func(o *core.Outbound) { o.Failover = "" }},
-		"marked non-owner":                   {row: func(o *core.Outbound) { o.Failover = "slack:emp@example.test" }},
+		"marked non-owner":                   {row: func(o *core.Outbound) { o.Failover, o.FailoverMember = "slack:emp@example.test", "UEMP" }},
 		"Slack watch row":                    {row: func(o *core.Outbound) { o.SlackOwnerMention, o.SlackWatch = "U1", core.SlackWatchRef{Revision: 3} }},
 		"Slack watch ref only":               {row: func(o *core.Outbound) { o.SlackWatch = core.SlackWatchRef{Revision: 3} }},
 		"watch revoked":                      {cause: PermanentError{core.ErrSlackWatchRevoked}},

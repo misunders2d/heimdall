@@ -619,7 +619,7 @@ func TestCheckPrivate(t *testing.T) {
 			if r.URL.Path != path {
 				return false
 			}
-			fmt.Fprintf(w, `{"ok":false,"error":%q}`, code)
+			fmt.Fprintf(w, `{"ok":%v,"error":%q}`, code == "", code)
 			return true
 		}
 	}
@@ -646,6 +646,17 @@ func TestCheckPrivate(t *testing.T) {
 		"not a Slack key":    {key: "telegram:1", want: "stale"},
 		"lookup down":        {want: "retry", hook: fail("/users.info", "internal_error")},
 		"DM lookup down":     {want: "retry", hook: fail("/conversations.open", "internal_error")},
+		// Refusals Slack will not take back say nothing about the chat either.
+		"email lookup refused": {want: "retry", hook: fail("/users.lookupByEmail", "missing_scope")},
+		"lookup refused":       {want: "retry", hook: fail("/users.info", "missing_scope")},
+		"DM lookup refused":    {want: "retry", hook: fail("/conversations.open", "missing_scope")},
+		"DM not named":         {want: "retry", hook: fail("/conversations.open", "")},
+		"forbidden": {want: "retry", hook: func(w http.ResponseWriter, r *http.Request, _ map[string]any) bool {
+			if r.URL.Path == "/users.info" {
+				w.WriteHeader(http.StatusForbidden)
+			}
+			return r.URL.Path == "/users.info"
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newSlackFake(t)

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
@@ -293,13 +292,14 @@ type PrivateChat struct {
 	Conv      core.ConvKey
 }
 
-// PrivateChats are each person's latest private chat with the bot (as
-// ControlBinding reads it), at the top level on Slack, newest first. Who
+// PrivateChats are each account's latest private chat with the bot (as
+// ControlBinding reads it), at the top level on Slack, newest first; a Slack
+// email that moved to another member has one per member. Who
 // they are was verified when they wrote: admission, and for Slack the live
 // account (core.Outbound.PrivateTo), are checked again before use.
 func (s *Store) PrivateChats() (chats []PrivateChat, err error) {
 	rows, err := s.db.Query(`SELECT iface,chat,thread,platform,user_id,user_email,user_team,user_key_id,coalesce(json_extract(nullif(extra,''),'$.oauth_actor'),'') FROM inbound WHERE id IN
-(SELECT max(id) FROM inbound WHERE platform IN (?,?) AND private=1 AND origin=? AND NOT (iface='telegram' AND (thread LIKE 'biz%' OR chat LIKE 'biz%')) AND coalesce(json_extract(nullif(extra,''),'$.mcp_control'),0)=0 GROUP BY platform,user_id) ORDER BY id DESC`,
+(SELECT max(id) FROM inbound WHERE platform IN (?,?) AND private=1 AND origin=? AND NOT (iface='telegram' AND (thread LIKE 'biz%' OR chat LIKE 'biz%')) AND coalesce(json_extract(nullif(extra,''),'$.mcp_control'),0)=0 GROUP BY platform,user_id,json_extract(nullif(extra,''),'$.oauth_actor')) ORDER BY id DESC`,
 		core.PlatformTelegram, core.PlatformSlack, core.OriginLive)
 	if err != nil {
 		return nil, err
@@ -317,7 +317,7 @@ func (s *Store) PrivateChats() (chats []PrivateChat, err error) {
 		}
 		if p.Platform == core.PlatformSlack {
 			c.Conv.Thread = ""
-			p.SlackUserID = strings.TrimPrefix(actor, "sl_user_")
+			p.SlackUserID = slackMember(actor)
 		}
 		chats = append(chats, c)
 	}
@@ -325,15 +325,15 @@ func (s *Store) PrivateChats() (chats []PrivateChat, err error) {
 }
 
 // OwnerDM is where Heimdall writes to p privately: their own chat with the
-// bot. A chat of another Slack account than p's, where known, is not theirs:
-// they must write to the bot from the account they use now.
+// bot. A Slack chat of another account than p's, or of an unknown one, is not
+// theirs: they must write to the bot from the account they use now.
 func (s *Store) OwnerDM(p core.Principal) (core.ConvKey, error) {
 	chats, err := s.PrivateChats()
 	if err != nil {
 		return core.ConvKey{}, err
 	}
 	for _, c := range chats {
-		if member := c.Principal.SlackUserID; c.Principal.Key() == p.Key() && (member == "" || p.SlackUserID == "" || member == p.SlackUserID) {
+		if c.Principal.SameAccount(p) {
 			return c.Conv, nil
 		}
 	}

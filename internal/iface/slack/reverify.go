@@ -52,7 +52,9 @@ func (s *Slack) Reverify(parent context.Context, p core.Principal) (scheduler.Ve
 // CheckPrivate reads live, before Heimdall writes to the owner key in chat,
 // that key's email is still a member of this workspace and an owner, and that
 // chat is the bot's own DM with that member (router.PrivateChecker). An
-// account the owner left, whatever its email is now, is refused.
+// account the owner left, whatever its email is now, is refused: that is the
+// only permanent answer. Any error of the check itself, a Slack refusal such
+// as missing_scope included, says nothing about the chat and is temporary.
 func (s *Slack) CheckPrivate(ctx context.Context, key, chat string) error {
 	if err := s.await(ctx); err != nil {
 		return err
@@ -65,13 +67,13 @@ func (s *Slack) CheckPrivate(ctx context.Context, key, chat string) error {
 	p.Team = s.opt.TeamID
 	v, live, err := s.Reverify(ctx, p)
 	if err != nil {
-		return err
+		return indeterminate(err)
 	}
 	if !live {
 		return stale
 	}
 	if owner, err := s.ownerCheck(v.Principal); err != nil {
-		return err
+		return indeterminate(err)
 	} else if !owner {
 		return stale
 	}
@@ -81,10 +83,21 @@ func (s *Slack) CheckPrivate(ctx context.Context, key, chat string) error {
 		} `json:"channel"`
 	}
 	if err := s.bot.call(ctx, "conversations.open", map[string]string{"users": v.Principal.SlackUserID}, &dm); err != nil {
-		return err
+		return indeterminate(err)
+	}
+	if dm.Channel.ID == "" {
+		return errors.New("slack: private chat unknown")
 	}
 	if dm.Channel.ID != chat {
 		return stale
 	}
 	return nil
+}
+
+// indeterminate is err without its PermanentError marks.
+func indeterminate(err error) error {
+	for p := (router.PermanentError{}); errors.As(err, &p); {
+		err = p.Err
+	}
+	return err
 }

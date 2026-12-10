@@ -25,19 +25,25 @@ func slackBound(email, member string) Principal {
 	return p
 }
 
-func checkIdentities(t *testing.T, a Access, bound []Principal, cases map[string][]string) {
+func checkIdentities(t *testing.T, a Access, bound []Principal, cases map[Principal][]string) {
 	t.Helper()
-	for key, want := range cases {
-		got, err := a.OwnerIdentities(key, bound)
-		var keys []string
+	for who, want := range cases {
+		got, err := a.OwnerIdentities(who, bound)
+		var names []string
 		for _, p := range got {
-			keys = append(keys, p.Key())
+			name := p.Key()
+			if p.SlackUserID != "" {
+				name += "/" + p.SlackUserID
+			}
+			names = append(names, name)
 		}
-		if err != nil || !slices.Equal(keys, want) {
-			t.Errorf("%q: %q %v, want %q", key, keys, err, want)
+		if err != nil || !slices.Equal(names, want) {
+			t.Errorf("%s/%s: %q %v, want %q", who.Key(), who.SlackUserID, names, err, want)
 		}
 	}
 }
+
+var boundTG = Principal{Platform: PlatformTelegram, ID: "1"}
 
 // The owner identities a private copy may go to: the same person's only,
 // its own first, owners only, only those with a verified private chat, and
@@ -46,20 +52,22 @@ func TestOwnerIdentities(t *testing.T) {
 	t.Setenv("ADMIN_USER_IDS", "tg_user_1,owner@example.test,second@example.test,third@example.test")
 	dir := ownerFiles(t, `{"principals":{"owner@example.test":{"aliases":["tg_user_1"]}}}`)
 	a := Access{Dir: dir}
-	bound := []Principal{slackBound("emp@example.test", "UEMP"), {Platform: PlatformTelegram, ID: "1"}, slackBound("owner@example.test", "UOWNER"), slackBound("second@example.test", "USECOND")}
-	checkIdentities(t, a, bound, map[string][]string{
-		"slack:owner@example.test":  {"slack:owner@example.test", "telegram:1"},
-		"telegram:1":                {"telegram:1", "slack:owner@example.test"},
-		"slack:second@example.test": {"slack:second@example.test"},
-		"slack:third@example.test":  nil, // never wrote privately
-		"slack:emp@example.test":    nil,
-		"local:1":                   nil, // another platform's "1"
-		"":                          nil,
+	boss, emp, second := slackBound("owner@example.test", "UOWNER"), slackBound("emp@example.test", "UEMP"), slackBound("second@example.test", "USECOND")
+	bound := []Principal{emp, boundTG, boss, second}
+	checkIdentities(t, a, bound, map[Principal][]string{
+		boss:    {"slack:owner@example.test/UOWNER", "telegram:1"},
+		boundTG: {"telegram:1", "slack:owner@example.test/UOWNER"},
+		second:  {"slack:second@example.test/USECOND"},
+		slackBound("third@example.test", "UTHIRD"): nil, // never wrote privately
+		emp:                          nil,
+		slackBound(boss.ID, ""):      nil, // which account is unknown
+		{Platform: "local", ID: "1"}: nil, // another platform's "1"
+		{}:                           nil,
 	})
 	if err := os.Remove(filepath.Join(dir, "identities.json")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.OwnerIdentities("telegram:1", bound); !errors.Is(err, ErrAccessUnavailable) {
+	if _, err := a.OwnerIdentities(boundTG, bound); !errors.Is(err, ErrAccessUnavailable) {
 		t.Fatalf("unreadable access files: %v", err)
 	}
 }
@@ -67,19 +75,48 @@ func TestOwnerIdentities(t *testing.T) {
 // An owner listed only by their Slack member ID, with no email alias, is
 // found through the member ID their private chat was verified with.
 func TestOwnerIdentitiesByMemberID(t *testing.T) {
-	slack, tg := slackBound("owner@example.test", "U123"), Principal{Platform: PlatformTelegram, ID: "1"}
-	other := slackBound("other@example.test", "U999")
+	slack, other := slackBound("owner@example.test", "U123"), slackBound("other@example.test", "U999")
 	for _, admin := range []string{"U123", "sl_user_U123"} {
 		t.Setenv("ADMIN_USER_IDS", admin)
 		a := Access{Dir: ownerFiles(t, `{"principals":{"owner":{"aliases":["sl_user_U123","tg_user_1"]}}}`)}
-		checkIdentities(t, a, []Principal{other, tg, slack}, map[string][]string{
-			slack.Key(): {slack.Key(), tg.Key()},
-			tg.Key():    {tg.Key(), slack.Key()},
-			other.Key(): nil,
+		checkIdentities(t, a, []Principal{other, boundTG, slack}, map[Principal][]string{
+			slack:   {"slack:owner@example.test/U123", "telegram:1"},
+			boundTG: {"telegram:1", "slack:owner@example.test/U123"},
+			other:   nil,
 		})
 		a.Dir = ownerFiles(t, `{}`)
-		checkIdentities(t, a, []Principal{other, tg, slack}, map[string][]string{slack.Key(): {slack.Key()}, tg.Key(): nil})
+		checkIdentities(t, a, []Principal{other, boundTG, slack}, map[Principal][]string{slack: {"slack:owner@example.test/U123"}, boundTG: nil})
 		// The same email on another account is not that owner.
-		checkIdentities(t, a, []Principal{slackBound("owner@example.test", "U777")}, map[string][]string{slack.Key(): nil})
+		moved := slackBound("owner@example.test", "U777")
+		checkIdentities(t, a, []Principal{moved}, map[Principal][]string{slack: nil, moved: nil})
+	}
+}
+
+// Another member who inherits an owner's email, an owner too, is not that
+// person: neither reaches the other's private chats, however the access
+// files link the former owner's Telegram.
+func TestOwnerIdentitiesOfAnInheritedEmail(t *testing.T) {
+	t.Setenv("ADMIN_USER_IDS", "tg_user_1,owner@example.test")
+	old, heir := slackBound("owner@example.test", "UOLD"), slackBound("owner@example.test", "UNEW")
+	for _, tc := range []struct{ identities, oldTG string }{
+		{`{"principals":{"former":{"aliases":["sl_user_UOLD","tg_user_1"]}}}`, "telegram:1"}, // by member ID
+		{`{"principals":{"owner@example.test":{"aliases":["tg_user_1"]}}}`, ""},              // by the email alone: nobody's now
+		{`{"principals":{"owner@example.test":{"aliases":["sl_user_UOLD","tg_user_1"]}}}`, "telegram:1"},
+	} {
+		a := Access{Dir: ownerFiles(t, tc.identities)}
+		oldChats, tgChats := []string{"slack:owner@example.test/UOLD"}, []string{"telegram:1"}
+		if tc.oldTG != "" {
+			oldChats, tgChats = append(oldChats, tc.oldTG), append(tgChats, oldChats[0])
+		}
+		checkIdentities(t, a, []Principal{old, boundTG}, map[Principal][]string{heir: nil})
+		checkIdentities(t, a, []Principal{heir, old, boundTG}, map[Principal][]string{
+			heir:    {"slack:owner@example.test/UNEW"},
+			old:     oldChats,
+			boundTG: tgChats,
+		})
+		// The same member ID in another workspace is another account.
+		elsewhere := old
+		elsewhere.Team = "T2"
+		checkIdentities(t, Access{Owners: map[string]bool{old.Key(): true}}, []Principal{elsewhere}, map[Principal][]string{old: nil})
 	}
 }

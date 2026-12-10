@@ -2617,7 +2617,8 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		e.State, e.ItemState, e.Clean = store.TurnDone, store.InDone, !res.Unclean
 		text = strings.TrimSpace(res.Answer)
 	}
-	e.Reply = &core.Outbound{TurnID: t.id, Conv: c.key, ReplyTo: t.replyTo, SlackOwnerTag: t.ownerTag, Failover: t.failover(), Formatted: e.State == store.TurnDone}
+	e.Reply = &core.Outbound{TurnID: t.id, Conv: c.key, ReplyTo: t.replyTo, SlackOwnerTag: t.ownerTag, Formatted: e.State == store.TurnDone}
+	e.Reply.SetFailover(t.failover())
 	if r, ok := c.r.ifaces[c.key.Interface].(Reactor); ok && e.State == store.TurnDone {
 		t.mu.Lock()
 		var directives bool
@@ -2796,10 +2797,10 @@ func (c *conv) jobEnd(t *turn, d *doneEvent, res harness.Result) store.TurnEnd {
 	}
 	if e.Reply != nil {
 		e.Reply.Text = c.r.scrub(e.Reply.Text)
-		e.Reply.Failover = t.failover()
+		e.Reply.SetFailover(t.failover())
 	}
 	for i := range e.Files {
-		e.Files[i].Failover = t.failover()
+		e.Files[i].SetFailover(t.failover())
 	}
 	if len(e.Files) == 0 {
 		removeFiles(d.files)
