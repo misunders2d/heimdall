@@ -27,6 +27,8 @@ type ownerEnv struct {
 	mu    sync.Mutex
 	posts []map[string]any // chat.postMessage through the owner's token
 	calls []string         // every API method called with the owner's token
+	// completes holds files.completeUploadExternal calls through the owner's token.
+	completes []map[string]any
 	// usersFail, when set, is the error code the bot's users.info returns.
 	usersFail string
 }
@@ -41,6 +43,33 @@ func (e *ownerEnv) userCalls() []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return append([]string(nil), e.calls...)
+}
+
+func (e *ownerEnv) userCompletes() []map[string]any {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]map[string]any(nil), e.completes...)
+}
+
+// uploaded lists the bodies sent to the upload endpoint, by either token.
+func (e *ownerEnv) uploaded() []string {
+	e.f.mu.Lock()
+	defer e.f.mu.Unlock()
+	var bodies []string
+	for _, u := range e.f.uploads {
+		bodies = append(bodies, u[strings.LastIndex(u, "=")+1:]) // the type may hold "charset="
+	}
+	return bodies
+}
+
+// ownerFile is a reply row carrying report.txt.
+func ownerFile(t *testing.T, chat, body string) core.Outbound {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "report.txt")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return core.Outbound{ID: 21, Conv: core.ConvKey{Interface: "slack", Chat: chat, Thread: "990.000001"}, ReplyTo: "990.000001", SlackOwnerTag: true, File: &core.File{Path: p, Name: "report.txt"}}
 }
 
 func ownerMentionSlack(t *testing.T) *ownerEnv {
@@ -67,7 +96,20 @@ func ownerMentionSlack(t *testing.T) *ownerEnv {
 			if method == "chat.postMessage" {
 				e.posts = append(e.posts, args)
 			}
+			if method == "files.completeUploadExternal" {
+				e.completes = append(e.completes, args)
+			}
 			e.mu.Unlock()
+			// A file ID belongs to the token that asked for it (the bot's is Fout).
+			switch method {
+			case "files.getUploadURLExternal":
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "upload_url": f.srv.URL + "/upload", "file_id": "Fowner"})
+				return true
+			case "files.completeUploadExternal":
+				if files, _ := args["files"].([]any); len(files) != 1 || files[0].(map[string]any)["id"] != "Fowner" {
+					return fail("file_not_found")
+				}
+			}
 			return false
 		}
 		e.mu.Lock()
@@ -550,7 +592,7 @@ func TestOwnerMentionTransientVerification(t *testing.T) {
 			t.Fatalf("event not kept pending for replay: %+v", got)
 		}
 	})
-	for _, tc := range []struct {
+	cases := []struct {
 		name    string
 		breakIt func(*testing.T, *ownerEnv) func()
 	}{
@@ -561,7 +603,8 @@ func TestOwnerMentionTransientVerification(t *testing.T) {
 			e.mu.Unlock()
 			return func() { e.mu.Lock(); e.usersFail = ""; e.mu.Unlock() }
 		}},
-	} {
+	}
+	for _, tc := range cases {
 		t.Run("reply retries: "+tc.name, func(t *testing.T) {
 			e := ownerMentionSlack(t)
 			out := core.Outbound{ID: 12, Conv: core.ConvKey{Interface: "slack", Chat: "G9", Thread: "990.000001"}, ReplyTo: "990.000001", SlackOwnerTag: true, Text: "Summary."}
@@ -584,32 +627,136 @@ func TestOwnerMentionTransientVerification(t *testing.T) {
 			}
 		})
 	}
-	t.Run("upload warning retries on transient verification", func(t *testing.T) {
+	for _, tc := range cases {
+		t.Run("upload retries: "+tc.name, func(t *testing.T) {
+			e := ownerMentionSlack(t)
+			out := ownerFile(t, "G9", "hello")
+			restore := tc.breakIt(t, e)
+			err := e.s.Send(context.Background(), out)
+			var ae *apiError
+			if err == nil || errors.As(err, new(router.PermanentError)) || (errors.As(err, &ae) && ae.Code == "channel_not_found") {
+				t.Fatalf("want a retryable error, got %v", err)
+			}
+			if calls := e.userCalls(); len(calls) != 0 {
+				t.Fatalf("used the owner token before verification: %v", calls)
+			}
+			if e.f.hasText("File upload") {
+				t.Fatal("held-back upload reported as failed")
+			}
+			restore()
+			out.Attempt = 1
+			if err := e.s.Send(context.Background(), out); err != nil {
+				t.Fatal(err)
+			}
+			if got := e.userCompletes(); len(got) != 1 || e.f.hasText("File upload") {
+				t.Fatalf("retry did not deliver the file once: %v", got)
+			}
+		})
+	}
+}
+
+// Where the bot is absent, a file answering the owner's tag goes out through
+// his token, attributed; every other upload stays with the bot.
+func TestOwnerMentionUpload(t *testing.T) {
+	const prefix = "AI assistant covering for <@Uowner>."
+	body := strings.Repeat("full body ", 5000)
+	for _, tc := range []struct{ name, chat, caption, comment string }{
+		{"mpim", "G9", "", prefix},
+		{"colleague DM", "D7", "", prefix},
+		{"not_in_channel", "C08", "", prefix},
+		{"no_permission", "G7", "", prefix},
+		{"caption", "D7", "**Draft** for <@U1>", prefix + "\n\n*Draft* for &lt;@U1&gt;"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := ownerMentionSlack(t)
+			out := ownerFile(t, tc.chat, body)
+			out.File.Caption = tc.caption
+			if err := e.s.Send(context.Background(), out); err != nil {
+				t.Fatal(err)
+			}
+			if calls := strings.Join(e.userCalls(), " "); calls != "files.getUploadURLExternal files.completeUploadExternal" {
+				t.Fatalf("owner token calls: %s", calls)
+			}
+			c := e.userCompletes()[0]
+			if c["channel_id"] != tc.chat || c["thread_ts"] != "990.000001" || c["initial_comment"] != tc.comment {
+				t.Fatalf("complete: %v", c)
+			}
+			if got := e.uploaded(); len(got) != 2 || got[0] != body || got[1] != body {
+				t.Fatalf("want the whole file sent per token, got %d uploads", len(got))
+			}
+			if len(e.f.all("users.info")) != 1 {
+				t.Fatal("owner not verified live once")
+			}
+			if e.f.hasText("File upload") {
+				t.Fatal("delivered file reported as failed")
+			}
+			// Slack echoes it as the owner's file message: never a new tag.
+			ev := eventMessage{Type: "message", Subtype: "file_share", Channel: tc.chat, ChannelType: "im", User: "Uowner", Text: str(c["initial_comment"]) + " <@Ubot>", TS: "1000.000001"}
+			if ok, _, _, err := e.s.admission(authorizedPayload(ev, "Uowner")); ok || err != nil {
+				t.Fatalf("own upload re-admitted: %v", err)
+			}
+		})
+	}
+	t.Run("bot joined", func(t *testing.T) {
 		e := ownerMentionSlack(t)
-		p := filepath.Join(t.TempDir(), "report.txt")
-		if err := os.WriteFile(p, []byte("hello"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		out := core.Outbound{ID: 13, Conv: core.ConvKey{Interface: "slack", Chat: "G9", Thread: "990.000001"}, ReplyTo: "990.000001", SlackOwnerTag: true, File: &core.File{Path: p, Name: "report.txt"}}
-		e.mu.Lock()
-		e.usersFail = "service_unavailable"
-		e.mu.Unlock()
-		err := e.s.Send(context.Background(), out)
-		if err == nil || errors.As(err, new(router.PermanentError)) {
-			t.Fatalf("want retryable warning delivery error, got %v", err)
-		}
-		if calls := e.userCalls(); len(calls) != 0 {
-			t.Fatalf("used the owner token before verification: %v", calls)
-		}
-		e.mu.Lock()
-		e.usersFail = ""
-		e.mu.Unlock()
-		out.Attempt = 1
+		out := ownerFile(t, "C1", body)
+		out.File.Caption = "Report"
 		if err := e.s.Send(context.Background(), out); err != nil {
 			t.Fatal(err)
 		}
-		if posts := e.userPosts(); len(posts) != 1 || !strings.Contains(str(posts[0]["text"]), "File upload failed: report.txt:") {
-			t.Fatalf("retry did not post upload warning via owner token: %v", posts)
+		done := e.f.all("files.completeUploadExternal")
+		if len(e.userCalls()) != 0 || len(e.uploaded()) != 1 || len(done) != 1 || done[0].Body["initial_comment"] != "Report" {
+			t.Fatalf("bot upload changed: %v %v", e.userCalls(), done)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		edit func(*ownerEnv, *core.Outbound)
+	}{
+		{"untagged", func(_ *ownerEnv, o *core.Outbound) { o.SlackOwnerTag = false }},
+		{"watch reply", func(_ *ownerEnv, o *core.Outbound) { o.SlackOwnerMention = "Uowner" }},
+		{"demoted owner", func(e *ownerEnv, _ *core.Outbound) { e.demote() }},
+		{"deleted owner", func(e *ownerEnv, _ *core.Outbound) {
+			u := e.f.users["Uowner"]
+			u.Deleted = true
+			e.f.users["Uowner"] = u
+		}},
+		{"unknown owner", func(e *ownerEnv, _ *core.Outbound) { delete(e.f.users, "Uowner") }},
+		{"no owner token", func(e *ownerEnv, _ *core.Outbound) { e.s.workUser = nil }},
+	} {
+		t.Run("refused "+tc.name, func(t *testing.T) {
+			e := ownerMentionSlack(t)
+			out := ownerFile(t, "G9", body)
+			tc.edit(e, &out)
+			var ae *apiError
+			if err := e.s.Send(context.Background(), out); !errors.As(err, &ae) || ae.Code != "channel_not_found" {
+				t.Fatalf("want bot channel error, got %v", err)
+			}
+			if calls := e.userCalls(); len(calls) != 0 {
+				t.Fatalf("used the owner token: %v", calls)
+			}
+			// The warning is still tried; a watch reply's is fenced first.
+			if out.SlackOwnerMention == "" && !e.f.hasText("File upload failed: report.txt:") {
+				t.Fatal("no upload warning")
+			}
+		})
+	}
+	t.Run("owner upload failure warns", func(t *testing.T) {
+		e := ownerMentionSlack(t)
+		hook := e.f.hook
+		e.f.setHook(func(w http.ResponseWriter, r *http.Request, args map[string]any) bool {
+			if r.URL.Path == "/files.getUploadURLExternal" && r.Header.Get("Authorization") == "Bearer test-work-user" {
+				_, _ = w.Write([]byte(`{"ok":false,"error":"missing_scope"}`))
+				return true
+			}
+			return hook(w, r, args)
+		})
+		if err := e.s.Send(context.Background(), ownerFile(t, "G9", body)); err != nil {
+			t.Fatal(err)
+		}
+		posts := e.userPosts()
+		if len(posts) != 1 || !strings.Contains(str(posts[0]["text"]), "File upload failed: report.txt: slack API: missing_scope") {
+			t.Fatalf("no warning through the owner token: %v", posts)
 		}
 	})
 }

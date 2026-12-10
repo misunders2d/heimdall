@@ -78,6 +78,11 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 	}
 	if out.File != nil {
 		err := s.upload(ctx, out)
+		// The owner check may succeed later: the file row stays pending.
+		var pending ownerCheckError
+		if errors.As(err, &pending) {
+			return pending.error
+		}
 		if err != nil {
 			warning := out
 			warning.File = nil
@@ -183,27 +188,35 @@ func (s *Slack) ownerReroute(ctx context.Context, out core.Outbound, asOwner boo
 	if asOwner || !s.ownerTagRoute(out) || !botAbsent(err) {
 		return false, nil
 	}
-	// Only a definite answer that he is not the owner keeps the bot error;
-	// a lookup or access read that may succeed later keeps the reply retryable.
-	user, lookupErr := s.liveUser(ctx, s.opt.WorkOwnerID)
-	if lookupErr != nil {
-		if errors.As(lookupErr, new(router.PermanentError)) {
+	if owner, checkErr := s.workOwnerLive(ctx); checkErr != nil || !owner {
+		return checkErr != nil, checkErr
+	}
+	return true, s.sendTextVia(ctx, out, true, from)
+}
+
+// workOwnerLive re-reads the work owner's identity and role with the bot
+// token. false is a definite answer that he is not the owner; an error is a
+// lookup or access read that may succeed later.
+func (s *Slack) workOwnerLive(ctx context.Context) (bool, error) {
+	user, err := s.liveUser(ctx, s.opt.WorkOwnerID)
+	if err != nil {
+		if errors.As(err, new(router.PermanentError)) {
 			return false, nil
 		}
-		return true, lookupErr
-	}
-	if user == nil {
-		return false, nil
+		return false, err
 	}
 	p, ok := Verify(user, s.opt.TeamID)
 	if !ok {
 		return false, nil
 	}
-	if owner, accessErr := s.ownerCheck(p); accessErr != nil || !owner {
-		return accessErr != nil, accessErr
-	}
-	return true, s.sendTextVia(ctx, out, true, from)
+	return s.ownerCheck(p)
 }
+
+// ownerCheckError marks an upload held back by an owner check that may
+// succeed later, apart from Slack's own upload failures.
+type ownerCheckError struct{ error }
+
+func (e ownerCheckError) Unwrap() error { return e.error }
 
 // sendTextVia posts parts from index from on; earlier parts are delivered.
 func (s *Slack) sendTextVia(ctx context.Context, out core.Outbound, asOwner bool, from int) error {

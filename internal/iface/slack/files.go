@@ -179,7 +179,28 @@ func (s *Slack) pruneUploads() {
 		}
 	}
 }
+
+// upload sends a file through the bot. Where the bot is absent, the file of
+// a reply to the owner's admitted tag goes out through his token, attributed,
+// after the same live owner check as a text reply (ownerReroute).
 func (s *Slack) upload(ctx context.Context, out core.Outbound) error {
+	err := s.uploadVia(ctx, s.bot, out, false)
+	if !s.ownerTagRoute(out) || !botAbsent(err) {
+		return err
+	}
+	owner, checkErr := s.workOwnerLive(ctx)
+	if checkErr != nil {
+		return ownerCheckError{checkErr}
+	}
+	if !owner {
+		return err
+	}
+	return s.uploadVia(ctx, s.workUser, out, true)
+}
+
+// uploadVia runs the whole upload with one token: Slack binds the file ID to
+// the token that asked for it. Each call reads the file from the start.
+func (s *Slack) uploadVia(ctx context.Context, client *apiClient, out core.Outbound, asOwner bool) error {
 	f, err := os.Open(out.File.Path)
 	if err != nil {
 		return errors.New("slack: outbound file unavailable")
@@ -193,7 +214,7 @@ func (s *Slack) upload(ctx context.Context, out core.Outbound) error {
 		URL string `json:"upload_url"`
 		ID  string `json:"file_id"`
 	}
-	api := *s.bot
+	api := *client
 	api.timeout = 60 * time.Second
 	if err = api.call(ctx, "files.getUploadURLExternal", map[string]any{"filename": out.File.Name, "length": stat.Size()}, &grant); err != nil {
 		return err
@@ -219,8 +240,13 @@ func (s *Slack) upload(ctx context.Context, out core.Outbound) error {
 		return errors.New("slack: file upload rejected")
 	}
 	complete := map[string]any{"files": []map[string]string{{"id": grant.ID, "title": out.File.Name}}, "channel_id": out.Conv.Chat, "thread_ts": out.Conv.Thread}
-	if c := slackCaption(out.File.Caption); c != "" {
-		complete["initial_comment"] = c
+	comment := slackCaption(out.File.Caption)
+	if asOwner {
+		// The prefix also keeps the post from reading back as the owner's own.
+		comment = strings.TrimSpace(mentionAttribution(s.opt.WorkOwnerID) + "\n\n" + comment)
+	}
+	if comment != "" {
+		complete["initial_comment"] = comment
 	}
 	return api.call(ctx, "files.completeUploadExternal", complete, nil)
 }
