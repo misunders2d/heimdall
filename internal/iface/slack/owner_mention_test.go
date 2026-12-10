@@ -880,22 +880,37 @@ func TestOwnerMentionUpload(t *testing.T) {
 			}
 		})
 	}
-	t.Run("owner upload failure warns", func(t *testing.T) {
-		e := ownerMentionSlack(t)
-		hook := e.f.hook
-		e.f.setHook(func(w http.ResponseWriter, r *http.Request, args map[string]any) bool {
-			if r.URL.Path == "/files.getUploadURLExternal" && r.Header.Get("Authorization") == "Bearer test-work-user" {
-				_, _ = w.Write([]byte(`{"ok":false,"error":"missing_scope"}`))
-				return true
+	for _, failover := range []string{"", "slack:uowner@example.test"} {
+		t.Run(map[bool]string{true: "owner upload failure warns", false: "owner upload failure fails over"}[failover == ""], func(t *testing.T) {
+			e := ownerMentionSlack(t)
+			hook := e.f.hook
+			e.f.setHook(func(w http.ResponseWriter, r *http.Request, args map[string]any) bool {
+				if r.URL.Path == "/files.getUploadURLExternal" && r.Header.Get("Authorization") == "Bearer test-work-user" {
+					_, _ = w.Write([]byte(`{"ok":false,"error":"missing_scope"}`))
+					return true
+				}
+				return hook(w, r, args)
+			})
+			out := ownerFile(t, "G9", body)
+			out.Failover = failover
+			err := e.s.Send(context.Background(), out)
+			if failover != "" {
+				// The router copies the file to the owner's private chat instead.
+				if !errors.As(err, new(router.PermanentError)) || len(e.f.all("chat.postMessage")) != 0 || len(e.userPosts()) != 0 {
+					t.Fatalf("want a permanent failure and no warning, got %v", err)
+				}
+				if _, err := os.Stat(out.File.Path); err != nil {
+					t.Fatal(err)
+				}
+				return
 			}
-			return hook(w, r, args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			posts := e.userPosts()
+			if len(posts) != 1 || !strings.Contains(str(posts[0]["text"]), "File upload failed: report.txt: slack API: missing_scope") {
+				t.Fatalf("no warning through the owner token: %v", posts)
+			}
 		})
-		if err := e.s.Send(context.Background(), ownerFile(t, "G9", body)); err != nil {
-			t.Fatal(err)
-		}
-		posts := e.userPosts()
-		if len(posts) != 1 || !strings.Contains(str(posts[0]["text"]), "File upload failed: report.txt: slack API: missing_scope") {
-			t.Fatalf("no warning through the owner token: %v", posts)
-		}
-	})
+	}
 }

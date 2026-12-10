@@ -82,6 +82,17 @@ func (f accessFiles) ids(platform, id string) []string {
 	}
 	return out
 }
+
+// person is every alias of p: its identity's and, on Slack, its verified
+// member ID's.
+func (f accessFiles) person(p Principal) []string {
+	ids := f.ids(platformID(p), p.ID)
+	if p.Platform == PlatformSlack && p.SlackUserID != "" {
+		ids = append(ids, f.ids(platformID(p), p.SlackUserID)...)
+	}
+	return ids
+}
+
 func (a Access) files() (accessFiles, bool) {
 	var f accessFiles
 	for name, dst := range map[string]any{"whitelist.json": &f.White, "blacklist.json": &f.Black, "admins.json": &f.Admins, "identities.json": &f.Identities, "capabilities.json": &f.Caps} {
@@ -147,10 +158,7 @@ func (a Access) check(p Principal, conv ConvKey, conversationWork bool) (Role, [
 	if !ok {
 		return "", nil, false, ErrAccessUnavailable
 	}
-	ids := f.ids(platform, p.ID)
-	if p.Platform == PlatformSlack && p.SlackUserID != "" {
-		ids = append(ids, f.ids(platform, p.SlackUserID)...)
-	}
+	ids := f.person(p)
 	chats := f.ids(platform, conv.Chat)
 	has := func(list []string, ids []string) bool {
 		for _, v := range list {
@@ -230,6 +238,57 @@ func (a Access) OwnerKeys() []string {
 	}
 	slices.Sort(keys)
 	return keys
+}
+
+// OwnerIdentities are those of bound (principals as verified in their own
+// private chats with the bot) that are owners now and the person who: who's
+// own account first. A Slack principal carries its member ID, so an owner
+// listed only by that ID is found too, and the same email on another account
+// is another person: an email bound to more than one account links nobody,
+// only their member IDs do. A Slack who without a member ID is nobody. The
+// error is ErrAccessUnavailable.
+func (a Access) OwnerIdentities(who Principal, bound []Principal) ([]Principal, error) {
+	if who.Platform == PlatformSlack && who.SlackUserID == "" {
+		return nil, nil
+	}
+	var f accessFiles
+	if a.Dir != "" {
+		var ok bool
+		if f, ok = a.files(); !ok {
+			return nil, ErrAccessUnavailable
+		}
+	}
+	all := append([]Principal{who}, bound...)
+	link := func(p Principal) []string {
+		if p.Platform == PlatformSlack && slices.ContainsFunc(all, func(q Principal) bool {
+			return q.Key() == p.Key() && q.SlackUserID != "" && !q.SameAccount(p)
+		}) {
+			return f.ids(platformID(p), p.SlackUserID)
+		}
+		return f.person(p)
+	}
+	var ids []string
+	if platformID(who) != "" {
+		ids = link(who)
+	}
+	var own, others []Principal
+	for _, p := range bound {
+		same := p.SameAccount(who)
+		if !same && (p.Key() == who.Key() || a.Dir == "" || platformID(p) == "" || !overlap(ids, link(p))) {
+			continue // another person, or another account with their email
+		}
+		role, _, ok, err := a.Check(p, ConvKey{})
+		switch {
+		case err != nil:
+			return nil, err
+		case !ok || role != RoleOwner:
+		case same:
+			own = append(own, p)
+		default:
+			others = append(others, p)
+		}
+	}
+	return append(own, others...), nil
 }
 
 // SamePerson reports whether two verified principals are the same person: the

@@ -529,18 +529,12 @@ func (r *Router) deliver(ctx context.Context, i Interface) {
 			}
 		case errors.As(err, &perm):
 			r.log.Printf("reply %d to %s failed permanently: %v", row.ID, row.Conv, err)
-			msg := err.Error()
-			record = func() error { return r.store.Failed(row.ID, msg) }
-			if row.File != nil {
-				os.Remove(row.File.Path)
-			}
+			cause, msg := err, err.Error()
+			record = func() error { return r.failed(row, cause, msg) }
 		case row.Attempts+1 >= r.opt.MaxAttempts:
 			r.log.Printf("reply %d to %s failed after %d attempts: %v", row.ID, row.Conv, row.Attempts+1, err)
-			msg := fmt.Sprintf("gave up after %d attempts: %v", row.Attempts+1, err)
-			record = func() error { return r.store.Failed(row.ID, msg) }
-			if row.File != nil {
-				os.Remove(row.File.Path)
-			}
+			cause, msg := err, fmt.Sprintf("gave up after %d attempts: %v", row.Attempts+1, err)
+			record = func() error { return r.failed(row, cause, msg) }
 		default:
 			backoff := min(time.Second<<min(row.Attempts, 9), 5*time.Minute)
 			r.log.Printf("reply %d to %s: retry in %s: %v", row.ID, row.Conv, backoff, err)
@@ -2624,6 +2618,7 @@ func (c *conv) finish(ctx context.Context, t *turn) {
 		text = strings.TrimSpace(res.Answer)
 	}
 	e.Reply = &core.Outbound{TurnID: t.id, Conv: c.key, ReplyTo: t.replyTo, SlackOwnerTag: t.ownerTag, Formatted: e.State == store.TurnDone}
+	e.Reply.SetFailover(t.failover())
 	if r, ok := c.r.ifaces[c.key.Interface].(Reactor); ok && e.State == store.TurnDone {
 		t.mu.Lock()
 		var directives bool
@@ -2802,6 +2797,10 @@ func (c *conv) jobEnd(t *turn, d *doneEvent, res harness.Result) store.TurnEnd {
 	}
 	if e.Reply != nil {
 		e.Reply.Text = c.r.scrub(e.Reply.Text)
+		e.Reply.SetFailover(t.failover())
+	}
+	for i := range e.Files {
+		e.Files[i].SetFailover(t.failover())
 	}
 	if len(e.Files) == 0 {
 		removeFiles(d.files)

@@ -221,7 +221,7 @@ func TestOwnerLineFailureDoesNotStop(t *testing.T) {
 	e := open(t, t.TempDir(), Options{Assistant: a, Silence: -1})
 	defer e.close()
 	c := owner
-	c.Conv.Chat = "nofeed"
+	c.Conv.Chat, c.Private = "nofeed", true // its notices go to this chat
 	e.rt.Command(c, "add MEL-98 Broken chat")
 	waitFor(t, 20*time.Second, "note", func() bool {
 		st, _ := e.rt.State("MEL-98")
@@ -548,7 +548,7 @@ func TestTaskWakeStoredBeforeAckSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt, err := Open(Options{Path: filepath.Join(dir, "durable.db"), Outbox: st, Assistant: a, Silence: -1})
+	rt, err := Open(Options{Path: filepath.Join(dir, "durable.db"), Outbox: testOutbox{st}, Assistant: a, Silence: -1})
 	if err != nil {
 		t.Fatal(err)
 	}

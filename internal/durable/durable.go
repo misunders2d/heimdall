@@ -54,6 +54,8 @@ var slackWorkID = regexp.MustCompile(`^SLACK-[0-9A-F]{32}$`)
 type Outbox interface {
 	EnqueueEffect(effect string, out core.Outbound) (int64, error)
 	OutboundReceipt(id int64) (store.Receipt, bool, error)
+	// OwnerDM is a principal's own private chat with the bot.
+	OwnerDM(p core.Principal) (core.ConvKey, error)
 }
 
 // Dispatcher hands one attempt's brief to the owner-selected worker. The
@@ -506,7 +508,7 @@ type Commitment struct {
 	// runs with the creator's own native sign-ins, as a !job run does.
 	OAuthActor        string       `json:"oauth_actor,omitempty"`
 	OAuthInstallation string       `json:"oauth_installation,omitempty"`
-	Route             core.ConvKey `json:"route"`                     // replies go only here
+	Route             core.ConvKey `json:"route"`                     // where it was admitted: authority, visibility, its turns
 	Private           bool         `json:"private,omitempty"`         // admitted in the creator's private chat
 	SlackOwnerTag     bool         `json:"slack_owner_tag,omitempty"` // admitted from the owner's Slack bot tag (core.Outbound.SlackOwnerTag)
 	ReplyTo           string       `json:"reply_to"`
@@ -517,6 +519,23 @@ type Commitment struct {
 	Next              string       `json:"next,omitempty"`   // authorized work left after acceptance; "" = single step
 	Origin            string       `json:"origin,omitempty"` // registration source when not a live message, e.g. "trusted T3"
 	Intake            *Intake      `json:"intake,omitempty"` // a T3 request this follows (T3-<n>); no Linear issue
+	// Notify is the creator's private chat, for a commitment admitted
+	// anywhere else: its notices go only there, never to Route. Empty when
+	// Route is private, for Slack watch work (answered in its thread), and in
+	// commitments from before it existed.
+	Notify core.ConvKey `json:"notify,omitzero"`
+	// HoldAlert: a Slack watch task that is held alerts the owner privately
+	// (alertHeld). Frozen here at admission, so a task admitted before it
+	// existed replays its history unchanged.
+	HoldAlert bool `json:"hold_alert,omitempty"`
+}
+
+// notices is where the commitment's own lines go.
+func (c Commitment) notices() core.ConvKey {
+	if c.Notify != (core.ConvKey{}) {
+		return c.Notify
+	}
+	return c.Route
 }
 
 // Event is an attributed signal to a commitment. By is the verified
@@ -1518,9 +1537,11 @@ func (r *Runtime) close(ctx dbos.Context, w *run, ev Event) (State, error) {
 	return w.st, r.publish(ctx, w, PhaseClosed, "none: closed by owner")
 }
 
-// deliver enqueues text to the commitment's original route once per effect
-// key and waits durably for that reply's receipt. Transient failures are
-// the outbox's own retry policy. A permanent failure is never replayed
+// deliver enqueues text to where the commitment's notices go (its Slack
+// thread for watch work) once per effect key and waits durably for that
+// reply's receipt. Transient failures are the outbox's own retry policy,
+// and so is a notice's private copy when its chat failed for good (the
+// receipt is then the copy's). A permanent failure is never replayed
 // blindly: a blocking delivery holds the commitment on the failed receipt
 // until an explicit !work retry (re-enqueued under a new key) or close. A
 // non-blocking delivery (notices) records the failure and moves on.
@@ -1537,8 +1558,16 @@ func (r *Runtime) send(ctx dbos.Context, w *run, effect, text string, blocking b
 			key = fmt.Sprintf("%s#retry%d", key, n)
 		}
 		id, err := step(r, ctx, w, "deliver", func(context.Context) (int64, error) {
-			out := core.Outbound{Conv: c.Route, ReplyTo: c.ReplyTo, SlackOwnerTag: c.SlackOwnerTag, Text: text}
-			if c.SlackWork != nil {
+			out := core.Outbound{Conv: c.notices(), Text: text}
+			if c.Notify == (core.ConvKey{}) {
+				out.ReplyTo, out.SlackOwnerTag = c.ReplyTo, c.SlackOwnerTag
+			}
+			if c.SlackWork == nil {
+				out.SetFailover(c.Owner)
+				if c.Private || c.Notify != (core.ConvKey{}) {
+					out.PrivateTo = c.Creator
+				}
+			} else {
 				out.SlackOwnerMention, out.Formatted = c.Owner.SlackUserID, true
 				out.SlackWatch = c.SlackWork.Watch.Ref()
 				out.SlackWatch.Via = c.SlackWork.Via
@@ -1584,8 +1613,15 @@ func (r *Runtime) send(ctx dbos.Context, w *run, effect, text string, blocking b
 }
 
 // hold stops the commitment without telling the owner (a failed delivery,
-// or the old path).
-func (r *Runtime) hold(ctx dbos.Context, w *run, why string) error { return r.stop(ctx, w, why, "") }
+// or the old path). A Slack watch reply has no failover, so its held task
+// alerts the owner.
+func (r *Runtime) hold(ctx dbos.Context, w *run, why string) error {
+	reason := ""
+	if w.c.HoldAlert {
+		reason = "its reply could not be delivered"
+	}
+	return r.stop(ctx, w, why, reason)
+}
 
 // stop publishes the held phase with why and waits durably for an explicit
 // retry (returns nil) or close; other events are kept for later. With the
@@ -1645,8 +1681,11 @@ func (r *Runtime) upgrade(ctx dbos.Context, w *run) error {
 // under a fixed key per stop so it is never repeated. A failed send is a
 // note; it never stops the task again.
 func (r *Runtime) tell(ctx dbos.Context, w *run, reason string) error {
-	if !w.v2 || w.c.SlackWork != nil {
+	if !w.v2 {
 		return nil
+	}
+	if w.c.SlackWork != nil {
+		return r.alertHeld(ctx, w, reason)
 	}
 	w.stops++
 	title := clip(strings.Join(strings.Fields(w.c.Title), " "), 80)
@@ -1659,6 +1698,41 @@ func (r *Runtime) tell(ctx dbos.Context, w *run, reason string) error {
 		return r.publish(ctx, w, w.st.Phase, w.st.Next)
 	}
 	return nil
+}
+
+// alertHeld tells the owner, in their private chat, that a Slack watch task
+// is held: at most one line per owner, channel and UTC day. The outbox's
+// effect key is that limit, so it survives restarts and covers every task
+// of the channel. It waits for no receipt; without a private chat it is
+// only logged. One step, run only by tasks admitted with HoldAlert.
+func (r *Runtime) alertHeld(ctx dbos.Context, w *run, reason string) error {
+	c := w.c
+	if !c.HoldAlert {
+		return nil
+	}
+	_, err := step(r, ctx, w, "hold-alert", func(context.Context) (int64, error) {
+		to, err := r.opt.Outbox.OwnerDM(c.Owner)
+		if err != nil {
+			return 0, Permanent{err}
+		}
+		out := core.Outbound{Conv: to, PrivateTo: c.Creator,
+			Text: fmt.Sprintf("Slack watch task %s in %s is held and needs you: %s. Reply \"!work retry %s\" or \"!work close %s\"; \"!work list\" shows any others (one alert per channel a day). — heimdall", c.Issue, c.Route.Chat, reason, c.Issue, c.Issue)}
+		out.SetFailover(c.Owner)
+		id, err := r.opt.Outbox.EnqueueEffect("slack-hold/"+c.Creator+"/"+c.Route.Chat+"/"+time.Now().UTC().Format(time.DateOnly), out)
+		if errors.Is(err, store.ErrEffectConflict) {
+			return 0, nil // told today, in another private chat
+		}
+		if err == nil && r.opt.Wake != nil {
+			r.opt.Wake(to.Interface)
+		}
+		return id, err
+	})
+	var p Permanent
+	if errors.As(err, &p) {
+		r.opt.Log.Printf("durable: %s held, owner not told: %v", c.Issue, p)
+		return nil
+	}
+	return err
 }
 
 // rejected counts an automatic rejection of the current stage (v2): at
@@ -1682,7 +1756,7 @@ func (r *Runtime) receipt(ctx dbos.Context, w *run, id int64) (store.Receipt, er
 	for {
 		rc, err := step(r, ctx, w, "receipt", func(context.Context) (store.Receipt, error) {
 			if r.opt.Wake != nil {
-				r.opt.Wake(c.Route.Interface)
+				r.opt.Wake(c.notices().Interface)
 			}
 			rc, ok, err := r.opt.Outbox.OutboundReceipt(id)
 			if err == nil && !ok {

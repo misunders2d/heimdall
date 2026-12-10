@@ -57,6 +57,13 @@ type Principal struct {
 // and what sessions are kept per.
 func (p Principal) Key() string { return p.Platform + ":" + p.ID }
 
+// SameAccount reports whether p and q are one verified platform account. A
+// Slack email can move to another member, so there the member ID and the
+// workspace decide too, and an unknown member ID matches nothing.
+func (p Principal) SameAccount(q Principal) bool {
+	return p.Key() == q.Key() && (p.Platform != PlatformSlack || p.SlackUserID != "" && p.SlackUserID == q.SlackUserID && p.Team == q.Team)
+}
+
 // SlackPrincipal is a Slack caller identified by the email Slack verified
 // in workspace team. Only the Slack interface's verification builds one
 // for a live caller.
@@ -279,6 +286,10 @@ func (w SlackWatch) Delay() time.Duration {
 var ErrSlackWatchRevoked = errors.New("slack: watch is no longer authorized")
 var ErrSlackOwnerReplied = errors.New("slack: the owner replied")
 
+// ErrFileMaybeSent marks a delivery failure of a row whose file may already
+// be in the chat (File.MaybeSent): it is never copied elsewhere.
+var ErrFileMaybeSent = errors.New("file may already be sent")
+
 // SlackWatchRef is enough to fence a queued delivery after an owner edit.
 type SlackWatchRef struct {
 	Thread   string `json:"thread,omitempty"`
@@ -412,6 +423,51 @@ type Outbound struct {
 	Reactions []Reaction
 	// File is a file to send instead of text.
 	File *File
+
+	// Failover is the principal key of the owner this reply is for: when its
+	// destination fails for good, a copy goes to that owner's own private
+	// chats. Empty (employees, Slack watches): the failure stands. Tried
+	// names the chats (interface/chat) that already failed. FailoverMember
+	// and FailoverTeam are a Slack owner's verified member ID and workspace:
+	// the email in the key may belong to another account later. SetFailover
+	// sets all three.
+	Failover       string
+	FailoverMember string
+	FailoverTeam   string
+	Tried          []string
+	// PrivateTo is the principal key whose own private chat Conv is, for a
+	// row Heimdall addressed there itself (task notices, alerts, private
+	// copies): the interface checks it is still theirs before each send.
+	PrivateTo string
+}
+
+// SetFailover makes p the owner the reply is for; the zero Principal is nobody.
+func (o *Outbound) SetFailover(p Principal) {
+	o.Failover, o.FailoverMember, o.FailoverTeam = "", "", ""
+	if p.Platform == "" {
+		return
+	}
+	o.Failover = p.Key()
+	if p.Platform == PlatformSlack {
+		o.FailoverMember, o.FailoverTeam = p.SlackUserID, p.Team
+	}
+}
+
+// FailoverOwner is the owner SetFailover stored; false when there is none.
+func (o Outbound) FailoverOwner() (Principal, bool) {
+	p, err := ParsePrincipalKey(o.Failover)
+	if err != nil {
+		return Principal{}, false
+	}
+	p.SlackUserID, p.Team = o.FailoverMember, o.FailoverTeam
+	return p, true
+}
+
+// FailsOver reports whether the reply, once it failed for good, may be copied
+// to its owner's private chats. Slack watch replies, and files that may
+// already be in their chat, never are.
+func (o Outbound) FailsOver() bool {
+	return o.Failover != "" && o.SlackOwnerMention == "" && o.SlackWatch == (SlackWatchRef{}) && (o.File == nil || !o.File.MaybeSent)
 }
 
 // File is a file a harness left for the chat: Heimdall's own copy, which

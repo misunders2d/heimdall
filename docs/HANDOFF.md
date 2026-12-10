@@ -949,7 +949,8 @@ reading a path the model chose.
   message in its topic, as the hub's `sendLocalArtifact`. The retry rules
   are those of text: 429, 5xx and network errors are transient, other 4xx
   permanent. The copy is removed once its row is sent or failed; copies
-  older than 7 days are pruned at start.
+  older than 7 days are pruned at start, unless a reply still has to send
+  them.
 - **Harness-agnostic.** The harness writes files with its own tools as the
   turn's OS user. Interfaces opt in (`router.FileSender`); others get no
   note and no outbox.

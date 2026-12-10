@@ -52,7 +52,7 @@ func TestReviewIsInternalUntilAccepted(t *testing.T) {
 	e := open(t, dir, Options{Reviewer: f})
 	defer e.close()
 	c := owner
-	c.Conv.Chat, c.MsgID = "silent", "s0"
+	c.Conv.Chat, c.MsgID, c.Private = "silent", "s0", true // its notices go to this chat
 	e.rt.Command(c, "add MEL-50 Silent route")
 	e.phase("MEL-50", PhaseWorking, 1)
 	c.MsgID = "s1"

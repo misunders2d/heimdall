@@ -77,7 +77,7 @@ For a question that calls for the owner's response, use the thread and general k
 		Issue: "SLACK-" + strings.ToUpper(fmt.Sprintf("%x", id[:16])), Title: "Slack conversation request",
 		Creator: owner.Key(), Owner: owner, Route: in.Conv, ReplyTo: in.MsgID,
 		OAuthActor: "sl_user_" + owner.SlackUserID, OAuthInstallation: in.OAuthInstallation,
-		Resource: "default", Brief: brief, SlackWork: work,
+		Resource: "default", Brief: brief, SlackWork: work, HoldAlert: true,
 	})
 	return err
 }

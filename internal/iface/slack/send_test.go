@@ -2,6 +2,7 @@ package slack
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -366,6 +367,21 @@ func TestReactionErrorAndExternalUpload(t *testing.T) {
 	if len(calls) != 1 || calls[0].Body["thread_ts"] != conv.Thread || calls[0].Body["channel_id"] != "C1" {
 		t.Fatal("wrong external upload destination")
 	}
+	// The top level of a DM (a private notice or copy): no thread at all.
+	if err := s.Send(ctx, core.Outbound{ID: 8, Conv: core.ConvKey{Interface: "slack", Chat: "Downer"}, Text: "private notice"}); err != nil {
+		t.Fatal(err)
+	}
+	posts := f.all("chat.postMessage")
+	if last := posts[len(posts)-1].Body; last["channel"] != "Downer" || last["thread_ts"] != nil {
+		t.Fatalf("top-level post %v", last)
+	}
+	if err := s.Send(ctx, core.Outbound{ID: 9, Conv: core.ConvKey{Interface: "slack", Chat: "Downer"}, File: &core.File{Path: path, Name: "artifact.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	calls = f.all("files.completeUploadExternal")
+	if _, threaded := calls[1].Body["thread_ts"]; len(calls) != 2 || threaded || calls[1].Body["channel_id"] != "Downer" {
+		t.Fatalf("top-level upload %v", calls[1].Body)
+	}
 	f.mu.Lock()
 	f.hook = func(w http.ResponseWriter, r *http.Request, args map[string]any) bool {
 		if r.URL.Path == "/reactions.add" {
@@ -590,5 +606,206 @@ func TestFileUploadFailureKeepsDeliveredReaction(t *testing.T) {
 	}
 	if len(f.all("reactions.add")) != 1 || !f.hasText("File upload failed: file.txt") {
 		t.Fatal("file failure suppressed reaction or warning")
+	}
+}
+
+// Before Heimdall writes to an owner's own DM it reads live that the email
+// is still a member's here, that member an owner, and the DM the bot's with
+// that member.
+func TestCheckPrivate(t *testing.T) {
+	const key = "slack:uowner@example.test"
+	fail := func(path, code string) func(http.ResponseWriter, *http.Request, map[string]any) bool {
+		return func(w http.ResponseWriter, r *http.Request, _ map[string]any) bool {
+			if r.URL.Path != path {
+				return false
+			}
+			fmt.Fprintf(w, `{"ok":%v,"error":%q}`, code == "", code)
+			return true
+		}
+	}
+	for name, tc := range map[string]struct {
+		key, chat string
+		users     func(map[string]User)
+		hook      func(http.ResponseWriter, *http.Request, map[string]any) bool
+		want      string // "", "stale" or "retry"
+	}{
+		"theirs": {},
+		// The owner moved to a new account; the old one lives on under
+		// another email, its DM still on record.
+		"old account's DM": {chat: "Dold", want: "stale", users: func(us map[string]User) {
+			old := us["Uowner"]
+			fresh := old
+			fresh.ID = "Unew"
+			old.Profile.Email = "former@example.test"
+			us["Uowner"], us["Unew"] = old, fresh
+		}},
+		"email gone":         {want: "stale", hook: fail("/users.lookupByEmail", "users_not_found")},
+		"account removed":    {want: "stale", users: func(us map[string]User) { u := us["Uowner"]; u.Deleted = true; us["Uowner"] = u }},
+		"another workspace":  {want: "stale", users: func(us map[string]User) { u := us["Uowner"]; u.TeamID = "Tother"; us["Uowner"] = u }},
+		"no longer an owner": {key: "slack:uemployee@example.test", want: "stale"},
+		"not a Slack key":    {key: "telegram:1", want: "stale"},
+		"lookup down":        {want: "retry", hook: fail("/users.info", "internal_error")},
+		"DM lookup down":     {want: "retry", hook: fail("/conversations.open", "internal_error")},
+		// Refusals Slack will not take back say nothing about the chat either.
+		"email lookup refused": {want: "retry", hook: fail("/users.lookupByEmail", "missing_scope")},
+		"lookup refused":       {want: "retry", hook: fail("/users.info", "missing_scope")},
+		"DM lookup refused":    {want: "retry", hook: fail("/conversations.open", "missing_scope")},
+		"DM not named":         {want: "retry", hook: fail("/conversations.open", "")},
+		"forbidden": {want: "retry", hook: func(w http.ResponseWriter, r *http.Request, _ map[string]any) bool {
+			if r.URL.Path == "/users.info" {
+				w.WriteHeader(http.StatusForbidden)
+			}
+			return r.URL.Path == "/users.info"
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSlackFake(t)
+			s, _ := readySlack(t, f)
+			s.opt.Owners = []string{key}
+			if tc.users != nil {
+				tc.users(f.users)
+			}
+			f.setHook(func(w http.ResponseWriter, r *http.Request, args map[string]any) bool {
+				if tc.hook != nil && tc.hook(w, r, args) {
+					return true
+				}
+				// Each member has a DM of their own with the bot.
+				if r.URL.Path == "/conversations.open" && args["users"] == "Unew" {
+					fmt.Fprint(w, `{"ok":true,"channel":{"id":"Dnew"}}`)
+					return true
+				}
+				return false
+			})
+			err := s.CheckPrivate(context.Background(), first(tc.key, key), first(tc.chat, "Downer"))
+			permanent := errors.As(err, new(router.PermanentError))
+			if (err != nil) != (tc.want != "") || permanent != (tc.want == "stale") {
+				t.Fatalf("%v (permanent %v), want %q", err, permanent, tc.want)
+			}
+			if err != nil && strings.Contains(err.Error(), "@") {
+				t.Fatalf("names an email: %v", err)
+			}
+		})
+	}
+}
+
+// A file that may be copied to its owner's private chat fails for good as
+// itself, with no warning in the chat: the router then keeps it for the copy.
+// One that may be posted only warns; one that cannot be yet is tried again.
+func TestUploadFailureOfAFailoverFile(t *testing.T) {
+	for name, tc := range map[string]struct {
+		path, response string
+		status         int
+		want           string // "fails over", "warns" or "retry"
+	}{
+		"refused":                 {"/files.getUploadURLExternal", `{"ok":false,"error":"file_uploads_disabled"}`, 200, "fails over"},
+		"transfer rejected":       {"/upload", "", 403, "fails over"},
+		"completion refused":      {"/files.completeUploadExternal", `{"ok":false,"error":"not_in_channel"}`, 200, "fails over"},
+		"completion uncertain":    {"/files.completeUploadExternal", "", 503, "warns"},
+		"unreachable, not posted": {"/files.getUploadURLExternal", "", 503, "retry"},
+		"transfer unavailable":    {"/upload", "", 503, "retry"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newSlackFake(t)
+			s, st := readySlack(t, f)
+			serve := func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != tc.path {
+					return false
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.response)
+				return true
+			}
+			f.setHook(func(w http.ResponseWriter, r *http.Request, _ map[string]any) bool { return serve(w, r) })
+			inner := f.srv.Config.Handler
+			f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/upload" || !serve(w, r) {
+					inner.ServeHTTP(w, r)
+				}
+			})
+			path := filepath.Join(t.TempDir(), "r.txt")
+			if err := os.WriteFile(path, []byte("report"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			send := func(failover string) error {
+				id, err := st.Enqueue(core.Outbound{Conv: core.ConvKey{Interface: "slack", Chat: "C1", Thread: "990.000001"}, Failover: failover, File: &core.File{Path: path, Name: "r.txt"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				row, ok, err := st.NextOutbound("slack")
+				if err != nil || !ok || row.ID != id {
+					t.Fatalf("row %d: %v %v", row.ID, ok, err)
+				}
+				row.Outbound.ID = id
+				err = s.Send(context.Background(), row.Outbound)
+				if tc.want == "warns" { // a retry after a restart only warns again
+					again, _, e := st.NextOutbound("slack")
+					if e != nil || again.File == nil || !again.File.MaybeSent || again.FailsOver() {
+						t.Fatalf("not marked: %+v, %v", again.File, e)
+					}
+					again.Outbound.ID, again.Outbound.Attempt, again.CreatedAt = id, 1, time.Time{} // the fake's clock is not real
+					if e := s.Send(context.Background(), again.Outbound); e != nil {
+						t.Fatal(e)
+					}
+				}
+				if e := st.Sent(id); e != nil {
+					t.Fatal(e)
+				}
+				return err
+			}
+			check := func(err error, want string, warnings int) {
+				t.Helper()
+				got := "warns"
+				if err != nil {
+					got = "retry"
+					if errors.As(err, new(router.PermanentError)) {
+						got = "fails over"
+					}
+				}
+				if n := len(f.all("chat.postMessage")); got != want || n != warnings {
+					t.Fatalf("%s (%v), want %s; %d warnings, want %d", got, err, want, n, warnings)
+				}
+			}
+			warned := map[bool]int{tc.want == "warns": 1}[true]
+			check(send("slack:uowner@example.test"), tc.want, warned)
+			if tc.want == "warns" && (len(f.all("files.completeUploadExternal")) != 1 || !f.hasText("File upload completion uncertain: r.txt")) {
+				t.Fatal("an uncertain upload was repeated or not reported")
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal(err)
+			}
+			// Not eligible (an employee's, a watch's): the warning stands.
+			want := tc.want
+			if want == "fails over" {
+				want = "warns"
+			}
+			if want == "warns" {
+				warned++
+			}
+			check(send(""), want, warned)
+		})
+	}
+}
+
+// An uncertain upload whose warning fails too still never fails over.
+func TestUncertainUploadNeverFailsOver(t *testing.T) {
+	f := newSlackFake(t)
+	s, _ := readySlack(t, f)
+	f.setHook(func(w http.ResponseWriter, r *http.Request, _ map[string]any) bool {
+		switch r.URL.Path {
+		case "/files.completeUploadExternal":
+			panic(http.ErrAbortHandler) // accepted, response lost
+		case "/chat.postMessage":
+			fmt.Fprint(w, `{"ok":false,"error":"channel_not_found"}`)
+			return true
+		}
+		return false
+	})
+	path := filepath.Join(t.TempDir(), "r.txt")
+	if err := os.WriteFile(path, []byte("report"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := s.Send(context.Background(), core.Outbound{ID: 91, Conv: core.ConvKey{Interface: "slack", Chat: "C1", Thread: "1000.000001"}, Failover: "slack:uowner@example.test", File: &core.File{Path: path, Name: "r.txt"}})
+	if !errors.Is(err, core.ErrFileMaybeSent) || !errors.As(err, new(router.PermanentError)) {
+		t.Fatalf("error %v", err)
 	}
 }

@@ -151,7 +151,11 @@ func (c *conv) recoverTurn(ctx context.Context, t *turn, attempt int) {
 // sendSafely is i.Send with a panic reported as a transient failure: the
 // reply is retried with backoff, as after any other failed send.
 func (r *Router) sendSafely(ctx context.Context, i Interface, out core.Outbound) (err error) {
-	if r.safely("delivery to "+i.Name(), func() { err = i.Send(ctx, out) }) {
+	if r.safely("delivery to "+i.Name(), func() {
+		if err = checkPrivate(ctx, i, out); err == nil {
+			err = i.Send(ctx, out)
+		}
+	}) {
 		err = errors.New("internal error while sending")
 	}
 	return err

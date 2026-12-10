@@ -285,6 +285,61 @@ func (s *Store) ControlBinding(key string, source ...*core.ConvKey) (core.Princi
 	return p, k, nil
 }
 
+// PrivateChat is a person's own chat with the bot and the identity it was
+// last verified as there, the Slack member ID included.
+type PrivateChat struct {
+	Principal core.Principal
+	Conv      core.ConvKey
+}
+
+// PrivateChats are each account's latest private chat with the bot (as
+// ControlBinding reads it), at the top level on Slack, newest first; a Slack
+// email that moved to another member has one per member. Who
+// they are was verified when they wrote: admission, and for Slack the live
+// account (core.Outbound.PrivateTo), are checked again before use.
+func (s *Store) PrivateChats() (chats []PrivateChat, err error) {
+	rows, err := s.db.Query(`SELECT iface,chat,thread,platform,user_id,user_email,user_team,user_key_id,coalesce(json_extract(nullif(extra,''),'$.oauth_actor'),'') FROM inbound WHERE id IN
+(SELECT max(id) FROM inbound WHERE platform IN (?,?) AND private=1 AND origin=? AND NOT (iface='telegram' AND (thread LIKE 'biz%' OR chat LIKE 'biz%')) AND coalesce(json_extract(nullif(extra,''),'$.mcp_control'),0)=0 GROUP BY platform,user_id,json_extract(nullif(extra,''),'$.oauth_actor')) ORDER BY id DESC`,
+		core.PlatformTelegram, core.PlatformSlack, core.OriginLive)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c PrivateChat
+		var actor string
+		p := &c.Principal
+		if err := rows.Scan(&c.Conv.Interface, &c.Conv.Chat, &c.Conv.Thread, &p.Platform, &p.ID, &p.Email, &p.Team, &p.KeyID, &actor); err != nil {
+			return nil, err
+		}
+		if c.Conv.Interface != p.Platform {
+			continue
+		}
+		if p.Platform == core.PlatformSlack {
+			c.Conv.Thread = ""
+			p.SlackUserID = slackMember(actor)
+		}
+		chats = append(chats, c)
+	}
+	return chats, rows.Err()
+}
+
+// OwnerDM is where Heimdall writes to p privately: their own chat with the
+// bot. A Slack chat of another account than p's, or of an unknown one, is not
+// theirs: they must write to the bot from the account they use now.
+func (s *Store) OwnerDM(p core.Principal) (core.ConvKey, error) {
+	chats, err := s.PrivateChats()
+	if err != nil {
+		return core.ConvKey{}, err
+	}
+	for _, c := range chats {
+		if c.Principal.SameAccount(p) {
+			return c.Conv, nil
+		}
+	}
+	return core.ConvKey{}, errors.New("owner has no registered private platform conversation")
+}
+
 // ControlCommit applies a canonical JobChange, reply and content-free operator
 // provenance atomically. Request IDs make lost control replies safely retryable.
 func (s *Store) ControlCommit(creator, requestID, digest, action, job, response string, uid uint32, ch *JobChange, outs []core.Outbound) error {

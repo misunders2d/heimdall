@@ -245,7 +245,10 @@ func (s *Slack) uploadVia(ctx context.Context, client *apiClient, out core.Outbo
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("slack: file upload rejected")
 	}
-	complete := map[string]any{"files": []map[string]string{{"id": grant.ID, "title": out.File.Name}}, "channel_id": out.Conv.Chat, "thread_ts": out.Conv.Thread}
+	complete := map[string]any{"files": []map[string]string{{"id": grant.ID, "title": out.File.Name}}, "channel_id": out.Conv.Chat}
+	if out.Conv.Thread != "" {
+		complete["thread_ts"] = out.Conv.Thread
+	}
 	if comment := s.fileComment(out.File.Caption, asOwner); comment != "" {
 		complete["initial_comment"] = comment
 	}
@@ -280,6 +283,13 @@ func (s *Slack) fileComment(caption string, asOwner bool) string {
 // workUser, as the router may ask before start-up sets that.
 func (s *Slack) CaptionFits(caption string) bool {
 	return len(splitReply(s.fileComment(caption, s.opt.WorkOwnerID != ""))) <= 1
+}
+
+// uploadFailed is a definite upload failure (neither uploadRetryError nor
+// uploadUncertainError) of a file the router copies to its owner's private
+// chat (failover) instead of a warning here. It is final, as the warning is.
+func uploadFailed(err error) error {
+	return router.PermanentError{Err: errors.New("file upload failed: " + uploadReason(err))}
 }
 
 func uploadReason(err error) string {

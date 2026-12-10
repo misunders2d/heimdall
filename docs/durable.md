@@ -84,7 +84,8 @@ Steps, each checkpointed:
    before acceptance: the report, the review and its rejections stay in
    execution state (`!work show`). A reject opens the next attempt. See
    "Supervisor review".
-6. **Deliver** the accepted result to the original route.
+6. **Deliver** the accepted result to the original route, or to the owner's
+   private chat for a task added anywhere else (see "Where notices go").
 7. **Next authorized action.** If declared at admission (`| next: …`):
    with a dispatcher, it is dispatched once, as the next attempt, after the
    first stage is accepted; once that is accepted the commitment retires.
@@ -98,10 +99,11 @@ no schema version change, so an older Heimdall still opens the database. A
 repeated key returns the first reply. A key bound to another route is an
 error. The workflow waits for the reply's receipt:
 - **Transient failures** follow the outbox's existing retry policy.
-- **A permanent failure is never replayed.** The commitment shows `held`
-  with the failed receipt until `!work retry` or `!work close`. Events that
-  arrive meanwhile are kept. A key bound to another route is held the same
-  way.
+- **A permanent failure is never replayed.** A notice then fails over to
+  the owner's private chats (below); its receipt is the copy's. When that
+  fails too, the commitment shows `held` with the failed receipt until
+  `!work retry` or `!work close`. Events that arrive meanwhile are kept. A
+  key bound to another route is held the same way.
 - **Technical errors** (database, observer) retry with a durable backoff
   from 10 min to 1 h, shown as a note ("technical retry of …"). Native
   denials and route conflicts are `Permanent`: held, not retried.
@@ -111,6 +113,67 @@ error. The workflow waits for the reply's receipt:
 Events such as report, accept, reject, retry and close carry the attempt
 they belong to. Stale attempts are ignored. The DBOS idempotency key is the
 source message identity, so a redelivered message counts once.
+
+### Where notices go
+
+Owner, 2026-12-10: a task added anywhere but the owner's private chat
+(`!work add` or `task_add` in a channel or group, or through the owner's
+`@bezos` tag in a colleague's DM) sends every notice to the **owner's
+private chat** (`Commitment.Notify`, bound at admission from their latest
+verified private chat, on Slack its top level; one of another Slack account
+than the caller's, or of an unknown one, does not count). Never to the chat it was
+added in: no reply target, no thread and no `slack_owner_tag` go along.
+This supersedes the task-notice part of PR #64; the turn that added the task
+still answers where it was asked. With no private chat the task is refused
+with a line saying so. `Commitment.Route` stays the chat it was added in,
+for authority, visibility and turns. Slack watch work still answers in its
+own thread. Commitments admitted earlier have no `Notify` and keep their
+route.
+
+### Delivery failover
+
+Outbox level, no DBOS step, for durable notices (Slack watch replies
+excepted), an owner turn's reply and its files, scheduled owner runs
+included. When such a reply fails for good (a permanent platform error, or
+its attempts used up), one SQLite transaction marks it failed with its
+error, stores a private copy, and links the two. The copy names the failed
+destination and the error. It goes to the owner's private Slack DM, or, if
+that is where it failed, their private Telegram chat; each chat is tried at
+most once, so it always ends. Whose chats those are comes from the owner's
+own verified private messages (email and Slack member ID) against the access
+files as they are now. The reply's row keeps its Slack owner's member ID and
+workspace: the same email on another member is another person. An email seen
+on more than one member links nobody to another platform; only a member ID
+listed in `identities.json` does. `OutboundReceipt` follows the links: sent when
+a copy is delivered, failed only when the last one failed; a malformed link
+is a failure too. An attached file is kept until then, start-up pruning
+included. Delivery is at least once, the copy included.
+
+Every row Heimdall addresses to the owner's private chat itself (task
+notices, hold alerts, copies; `private_to` in `extra`) is checked right
+before it is sent to Slack: the owner's email is still a live member of the
+bot's workspace and an owner, and the chat is the bot's DM with that member.
+If not, it fails for good and goes on to the next chat; a check that cannot
+be made, a Slack refusal such as `missing_scope` included, is retried.
+
+A Slack upload of such a reply's file that fails posts no warning in the
+chat: the file is copied instead, at once unless Slack was unreachable before
+anything could be posted (then it is retried first). When no copy could be
+delivered, one line says so in the chat tried last, stored with the failure.
+
+Never: employee replies, Slack watch replies, a revoked watch, a post the
+owner already answered, or a message that is only reactions. The marker and
+link are in outbound `extra`; there is no schema change.
+
+### Held Slack watch tasks
+
+A watch task's lines never go to its thread, so a hold used to be silent.
+One that is held (an approval request, repeated failures, a reply that
+could not be delivered; not an owner's stop) now alerts the owner in their
+private chat: at most one line per channel and UTC day, whatever the number
+of tasks, retries and restarts. The alert's effect key
+(`slack-hold/<owner>/<channel>/<date>`) is the limit. Only tasks admitted with
+`Commitment.HoldAlert` do; earlier ones keep their recorded steps.
 
 **Not exactly once.** Steps run at least once. Effects are reconciled by key
 before any repeat. Platform delivery is at least once.
@@ -520,6 +583,19 @@ version.
   steps the local path does not have: a binary without them recovers such a
   watcher on the local path, which no longer matches its recorded steps,
   and its re-arm skips remote rows, which stay `active` without a watcher.
+- Private notices and watch-hold alerts need no patch: both are frozen in
+  the commitment's input (`notify`, `hold_alert`), so a workflow admitted
+  before them replays its history unchanged. Rolling back to a binary
+  without them is safe for the databases, with three limits:
+  - it ignores `notify`: later notices of those tasks go to the chat they
+    were added in again;
+  - it does not follow failover links: a task waiting on a failed notice
+    sees `failed` and is held until `!work retry`. Copies already queued are
+    still delivered;
+  - it does not know the `hold-alert` step: a watch task that recorded one
+    no longer matches its history and DBOS marks it failed
+    (`UnexpectedStep`). Before rolling back, close the held watch tasks
+    (`!work list`, `!work close`).
 - `wake-rules-v2` is such a patch: workflows started before it keep the old
   hold-until-retry path until `!work retry` moves them onto the wake rules.
 

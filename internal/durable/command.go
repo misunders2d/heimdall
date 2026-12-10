@@ -151,6 +151,9 @@ func (r *Runtime) Command(c Caller, text string) string {
 	case "add":
 		var cm Commitment
 		if cm, err = parseAdd(c, issue, f[2:]); err == nil {
+			err = r.notify(&cm)
+		}
+		if err == nil {
 			var existing bool
 			if existing, err = r.Admit(cm); err == nil {
 				if existing {
@@ -220,6 +223,25 @@ func parseAdd(c Caller, issue string, args []string) (Commitment, error) {
 		}
 	}
 	return cm, nil
+}
+
+// notify binds the notices of a commitment admitted outside its creator's
+// private chat to that private chat (owner, 2026-12-10: task lines never go
+// to a colleague's DM or a team channel). Without one it is refused: its
+// notices would reach nobody.
+func (r *Runtime) notify(cm *Commitment) error {
+	if cm.Private {
+		return nil
+	}
+	if _, ok := r.input(cm.Issue); ok {
+		return nil // already tracked: Admit says so
+	}
+	to, err := r.opt.Outbox.OwnerDM(cm.Owner)
+	if err != nil {
+		return errors.New("not tracked: task notices go to your private chat with me and there is none yet. Message me privately once, then add it again")
+	}
+	cm.Notify = to
+	return nil
 }
 
 // Admit durably admits cm: when it returns, the commitment is committed to

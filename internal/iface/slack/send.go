@@ -90,12 +90,16 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 			return retry.error
 		}
 		if err != nil {
+			// The file may be posted: it is never sent again, here or to a
+			// private chat. Marked before the warning is tried, so that a
+			// retry, even after a restart, only warns.
+			uncertain := errors.As(err, new(uploadUncertainError))
+			if !uncertain && out.FailsOver() {
+				return uploadFailed(err)
+			}
 			warning := out
 			warning.File = nil
 			warning.Text = "File upload failed: " + safeFilename(out.File.Name) + ": " + uploadReason(err)
-			// The file may be posted: marked before the warning is tried, so
-			// that a retry, even after a restart, only warns.
-			uncertain := errors.As(err, new(uploadUncertainError))
 			var markErr error
 			if uncertain {
 				if !out.File.MaybeSent {
@@ -111,9 +115,9 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 			}
 			if uncertain {
 				if markErr != nil {
-					return router.PermanentError{Err: errors.Join(sent, markErr)}
+					sent = router.PermanentError{Err: errors.Join(sent, markErr)}
 				}
-				return sent
+				return fmt.Errorf("%w: %w", core.ErrFileMaybeSent, sent)
 			}
 			if errors.As(err, new(router.PermanentError)) && !errors.As(sent, new(router.PermanentError)) {
 				return sent
