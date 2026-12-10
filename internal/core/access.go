@@ -232,6 +232,28 @@ func (a Access) OwnerKeys() []string {
 	return keys
 }
 
+// OwnerIdentities are the owner keys of the person behind key, itself
+// included while it is one; none once that person is no owner. The error is
+// ErrAccessUnavailable.
+func (a Access) OwnerIdentities(key string) ([]string, error) {
+	p, err := ParsePrincipalKey(key)
+	if err != nil {
+		return nil, nil
+	}
+	if a.Dir != "" {
+		if _, ok := a.files(); !ok {
+			return nil, ErrAccessUnavailable
+		}
+	}
+	var keys []string
+	for _, k := range a.OwnerKeys() {
+		if q, err := ParsePrincipalKey(k); err == nil && a.SamePerson(p, q) {
+			keys = append(keys, k)
+		}
+	}
+	return keys, nil
+}
+
 // SamePerson reports whether two verified principals are the same person: the
 // same key, or principals linked by the access snapshot's identity aliases (the
 // expansion Decide already uses). Without access files only equal keys match.

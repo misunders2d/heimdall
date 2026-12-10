@@ -38,7 +38,7 @@ func (s *Store) EnqueueEffect(effect string, out core.Outbound) (id int64, err e
 		if err := out.Window.Validate(); err != nil {
 			return err
 		}
-		x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, Effect: effect, SlackOwnerMention: out.SlackOwnerMention, SlackOwnerTag: out.SlackOwnerTag, SlackWatch: out.SlackWatch}
+		x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, Effect: effect, SlackOwnerMention: out.SlackOwnerMention, SlackOwnerTag: out.SlackOwnerTag, SlackWatch: out.SlackWatch, Failover: out.Failover, Tried: out.Tried}
 		b, err := json.Marshal(x)
 		if err != nil {
 			return err
@@ -62,16 +62,32 @@ type Receipt struct {
 	SentAt int64 // unix ms; 0 until sent
 }
 
-// OutboundReceipt reads reply id's delivery state.
+// fallbackID reads a row's private copy (FailOver), 0 when it has none.
+// Legacy rows may hold non-JSON extra.
+const fallbackID = `coalesce(CASE WHEN json_valid(extra) THEN json_extract(extra,'$.fallback') END,0)`
+
+// OutboundReceipt reads reply id's delivery state. A failed reply with a
+// private copy (FailOver) has the copy's state: failed only once the last
+// copy failed too.
 func (s *Store) OutboundReceipt(id int64) (Receipt, bool, error) {
 	var r Receipt
-	var sent sql.NullInt64
-	err := s.db.QueryRow(`SELECT state,error,sent_at FROM outbound WHERE id=?`, id).Scan(&r.State, &r.Error, &sent)
-	if err == sql.ErrNoRows {
-		return r, false, nil
+	for found := false; ; found = true {
+		var at Receipt
+		var sent sql.NullInt64
+		var next int64
+		err := s.db.QueryRow(`SELECT state,error,sent_at,`+fallbackID+` FROM outbound WHERE id=?`, id).Scan(&at.State, &at.Error, &sent, &next)
+		if err == sql.ErrNoRows {
+			return r, found, nil
+		}
+		if err != nil {
+			return at, false, err
+		}
+		r, r.SentAt = at, sent.Int64
+		if r.State != OutFailed || next <= id { // a copy is always newer: no loop
+			return r, true, nil
+		}
+		id = next
 	}
-	r.SentAt = sent.Int64
-	return r, err == nil, err
 }
 
 // InboundOutcome is a stored message's state and, once it ran, its turn's.

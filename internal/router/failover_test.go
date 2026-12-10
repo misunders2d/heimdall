@@ -1,0 +1,349 @@
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/misunders2d/heimdall/internal/core"
+	"github.com/misunders2d/heimdall/internal/store"
+)
+
+// chatIface is a fake platform whose Send fails as the test says.
+type chatIface struct {
+	*fakeIface
+	platform string
+	fail     func(core.Outbound) error
+}
+
+func (c chatIface) Name() string { return c.platform }
+
+func (c chatIface) Send(ctx context.Context, out core.Outbound) error {
+	if c.fail != nil {
+		if err := c.fail(out); err != nil {
+			return err
+		}
+	}
+	return c.fakeIface.Send(ctx, out)
+}
+
+var errGone = PermanentError{errors.New("slack: channel_not_found")}
+
+// failing makes Send fail for good in chats ("interface/chat").
+func failing(chats ...string) func(core.Outbound) error {
+	return func(out core.Outbound) error {
+		for _, c := range chats {
+			if place(out.Conv) == c {
+				return errGone
+			}
+		}
+		return nil
+	}
+}
+
+var (
+	bossSlack = core.SlackPrincipal("owner@example.test", "T", "Owner")
+	bossTG    = core.Principal{Platform: core.PlatformTelegram, ID: "1", Name: "Owner"}
+)
+
+type failoverEnv struct {
+	t         *testing.T
+	st        *store.Store
+	r         *Router
+	slack, tg *fakeIface
+	access    string // the access files' directory
+}
+
+// newFailover is delivery alone, on Slack and Telegram, for an owner who
+// has written privately on both and is one person by the access files.
+func newFailover(t *testing.T, fail func(core.Outbound) error) *failoverEnv {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "h.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &failoverEnv{t: t, st: st, slack: newFakeIface(), tg: newFakeIface(), access: t.TempDir()}
+	t.Setenv("ADMIN_USER_IDS", "tg_user_1,owner@example.test")
+	for name, v := range map[string]any{"whitelist.json": map[string]any{}, "blacklist.json": map[string]any{}, "admins.json": map[string]any{}, "capabilities.json": map[string]any{},
+		"identities.json": map[string]any{"principals": map[string]any{"owner@example.test": map[string]any{"aliases": []string{"tg_user_1"}}}}} {
+		b, _ := json.Marshal(v)
+		if err := os.WriteFile(filepath.Join(e.access, name), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, in := range []core.Inbound{
+		{Conv: core.ConvKey{Interface: "slack", Chat: "Downer", Thread: "1.1"}, From: bossSlack, Private: true},
+		{Conv: core.ConvKey{Interface: "telegram", Chat: "1"}, From: bossTG, Private: true},
+		{Conv: core.ConvKey{Interface: "slack", Chat: "Dcolleague", Thread: "2.2"}, From: bossSlack}, // newer, not private
+	} {
+		in.MsgID, in.Origin, in.Text = fmt.Sprint("i", i), core.OriginLive, "x"
+		if _, _, err := st.AddInbound(in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.r = New(Options{Access: core.Access{Dir: e.access}, MaxAttempts: 2, Log: log.New(testLog{t}, "", 0)}, st,
+		chatIface{e.slack, "slack", fail}, chatIface{e.tg, "telegram", fail})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{}, 2)
+	for _, i := range e.r.ifaces {
+		go func() { e.r.deliver(ctx, i); done <- struct{}{} }()
+	}
+	t.Cleanup(func() { cancel(); <-done; <-done; st.Close() })
+	return e
+}
+
+type testLog struct{ t *testing.T }
+
+func (l testLog) Write(p []byte) (int, error) {
+	l.t.Log(strings.TrimSpace(string(p)))
+	return len(p), nil
+}
+
+// put stores out and waits until nothing is left to deliver.
+func (e *failoverEnv) put(out core.Outbound) store.Receipt {
+	e.t.Helper()
+	id, err := e.st.Enqueue(out)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.r.wake(out.Conv.Interface)
+	eventuallyTrue(e.t, "delivery settled", func() bool { n, err := e.st.Undelivered(); return err == nil && n == 0 })
+	rc, _, err := e.st.OutboundReceipt(id)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return rc
+}
+
+func drain(ch chan core.Outbound) (out []core.Outbound) {
+	for {
+		select {
+		case o := <-ch:
+			out = append(out, o)
+		default:
+			return out
+		}
+	}
+}
+
+func ownerRow() core.Outbound {
+	return core.Outbound{Conv: core.ConvKey{Interface: "slack", Chat: "Dcolleague", Thread: "2.2"}, ReplyTo: "2.3", TurnID: 7, SlackOwnerTag: true,
+		Reactions: []core.Reaction{{MsgID: "2.3", Emoji: "eyes"}}, Text: "MEL-1 done: shipped", Failover: bossSlack.Key()}
+}
+
+func TestFailoverToOwnersSlackDM(t *testing.T) {
+	e := newFailover(t, failing("slack/Dcolleague"))
+	if rc := e.put(ownerRow()); rc.State != store.OutSent {
+		t.Fatalf("receipt %+v", rc)
+	}
+	got := drain(e.slack.out)
+	if len(got) != 1 || len(drain(e.tg.out)) != 0 {
+		t.Fatalf("deliveries %+v", got)
+	}
+	out := got[0]
+	want(t, out, "Could not deliver this to slack Dcolleague: slack: channel_not_found.", "— heimdall", "MEL-1 done: shipped")
+	if out.Conv != (core.ConvKey{Interface: "slack", Chat: "Downer"}) || out.ReplyTo != "" || out.SlackOwnerTag || out.TurnID != 0 || out.Reactions != nil {
+		t.Fatalf("the copy carries the original conversation: %+v", out)
+	}
+}
+
+// Slack itself is down for the owner: the second hop is Telegram.
+func TestFailoverSecondHopIsTelegram(t *testing.T) {
+	e := newFailover(t, failing("slack/Dcolleague", "slack/Downer"))
+	if rc := e.put(ownerRow()); rc.State != store.OutSent {
+		t.Fatalf("receipt %+v", rc)
+	}
+	got := drain(e.tg.out)
+	if len(got) != 1 || len(drain(e.slack.out)) != 0 {
+		t.Fatalf("deliveries %+v", got)
+	}
+	want(t, got[0], "slack Downer", "MEL-1 done: shipped")
+}
+
+// Each private chat is tried once: when all fail, the receipt fails.
+func TestFailoverNeverLoops(t *testing.T) {
+	tries := map[string]int{}
+	e := newFailover(t, failing("slack/Dcolleague", "slack/Downer", "telegram/1"))
+	if rc := e.put(ownerRow()); rc.State != store.OutFailed || !strings.Contains(rc.Error, "channel_not_found") {
+		t.Fatalf("receipt %+v", rc)
+	}
+	for id := int64(1); id <= 4; id++ {
+		if rc, ok, _ := e.st.OutboundReceipt(id); ok {
+			tries[rc.State]++
+		}
+	}
+	if tries[store.OutFailed] != 3 || len(tries) != 1 {
+		t.Fatalf("rows %v, want 3 failed", tries)
+	}
+}
+
+// A notice already going to the owner's Slack DM, in any thread, does not
+// go there again.
+func TestFailoverSkipsItsOwnChat(t *testing.T) {
+	e := newFailover(t, failing("slack/Downer"))
+	row := ownerRow()
+	row.Conv = core.ConvKey{Interface: "slack", Chat: "Downer", Thread: "9.9"}
+	if rc := e.put(row); rc.State != store.OutSent {
+		t.Fatalf("receipt %+v", rc)
+	}
+	if got := drain(e.tg.out); len(got) != 1 || len(drain(e.slack.out)) != 0 {
+		t.Fatalf("deliveries %+v", got)
+	}
+}
+
+// Transient failures fail over only once the attempts are used up.
+func TestFailoverAfterExhaustedAttempts(t *testing.T) {
+	e := newFailover(t, func(out core.Outbound) error {
+		if out.Conv.Chat == "Dcolleague" {
+			return errors.New("timeout")
+		}
+		return nil
+	})
+	if rc := e.put(ownerRow()); rc.State != store.OutSent {
+		t.Fatalf("receipt %+v", rc)
+	}
+	if got := drain(e.slack.out); len(got) != 1 || got[0].Conv.Chat != "Downer" {
+		t.Fatalf("deliveries %+v", got)
+	}
+}
+
+// The file lives until its copy is sent, or until no copy is left to try.
+func TestFailoverKeepsTheFile(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fails []string
+		state string
+	}{
+		{"copy sent", []string{"slack/Dcolleague"}, store.OutSent},
+		{"second copy sent", []string{"slack/Dcolleague", "slack/Downer"}, store.OutSent},
+		{"all failed", []string{"slack/Dcolleague", "slack/Downer", "telegram/1"}, store.OutFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "r.txt")
+			if err := os.WriteFile(path, []byte("report"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			e := newFailover(t, func(out core.Outbound) error {
+				if _, err := os.Stat(path); out.File != nil && err != nil {
+					t.Errorf("file gone before %s: %v", out.Conv, err)
+				}
+				return failing(tc.fails...)(out)
+			})
+			row := ownerRow()
+			row.Text, row.Reactions, row.File = "", nil, &core.File{Path: path, Name: "r.txt", Caption: "the *report*"}
+			if rc := e.put(row); rc.State != tc.state {
+				t.Fatalf("receipt %+v", rc)
+			}
+			sent := append(drain(e.slack.out), drain(e.tg.out)...)
+			if tc.state == store.OutSent {
+				if len(sent) != 1 || sent[0].File == nil || !strings.Contains(sent[0].File.Caption, "Could not deliver") || !strings.HasSuffix(sent[0].File.Caption, "the *report*") {
+					t.Fatalf("sent %+v", sent)
+				}
+			} else if len(sent) != 0 {
+				t.Fatalf("sent %+v", sent)
+			}
+			eventuallyTrue(t, "file removed at the end", func() bool { _, err := os.Stat(path); return os.IsNotExist(err) })
+		})
+	}
+}
+
+func TestNeverFailsOver(t *testing.T) {
+	for name, tc := range map[string]struct {
+		row   func(*core.Outbound)
+		cause error
+	}{
+		"unmarked (employee)":  {row: func(o *core.Outbound) { o.Failover = "" }},
+		"marked non-owner":     {row: func(o *core.Outbound) { o.Failover = "slack:emp@example.test" }},
+		"Slack watch row":      {row: func(o *core.Outbound) { o.SlackOwnerMention, o.SlackWatch = "U1", core.SlackWatchRef{Revision: 3} }},
+		"Slack watch ref only": {row: func(o *core.Outbound) { o.SlackWatch = core.SlackWatchRef{Revision: 3} }},
+		"watch revoked":        {cause: PermanentError{core.ErrSlackWatchRevoked}},
+		"owner replied":        {cause: PermanentError{fmt.Errorf("thread: %w", core.ErrSlackOwnerReplied)}},
+		"reaction only":        {row: func(o *core.Outbound) { o.Text = "" }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cause := error(errGone)
+			if tc.cause != nil {
+				cause = tc.cause
+			}
+			e := newFailover(t, func(out core.Outbound) error {
+				if out.Conv.Chat == "Dcolleague" {
+					return cause
+				}
+				return nil
+			})
+			row := ownerRow()
+			if tc.row != nil {
+				tc.row(&row)
+			}
+			if rc := e.put(row); rc.State != store.OutFailed {
+				t.Fatalf("receipt %+v", rc)
+			}
+			if got := append(drain(e.slack.out), drain(e.tg.out)...); len(got) != 0 {
+				t.Fatalf("failed over: %+v", got)
+			}
+		})
+	}
+}
+
+// With the access files unreadable nobody is known to be an owner: the row
+// waits, its file kept, instead of failing without a copy.
+func TestFailoverWaitsForTheAccessFiles(t *testing.T) {
+	e := newFailover(t, nil)
+	if err := os.Remove(filepath.Join(e.access, "identities.json")); err != nil {
+		t.Fatal(err)
+	}
+	row := ownerRow()
+	row.Conv.Interface = "elsewhere" // not delivered here: the outcome is recorded directly
+	path := filepath.Join(t.TempDir(), "r.txt")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	row.File = &core.File{Path: path}
+	id, err := e.st.Enqueue(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.r.failed(store.OutboundRow{ID: id, Outbound: row}, errGone, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	if rc, _, _ := e.st.OutboundReceipt(id); rc.State != store.OutPending || rc.Error != "gone" {
+		t.Fatalf("receipt %+v", rc)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An owner's turn marks its reply and files; an employee's marks nothing.
+func TestTurnRepliesAreMarked(t *testing.T) {
+	e := setup(t, core.ModeCorporate, []string{"omp"}, "omp")
+	e.stop()
+	stopOnce.Delete(e.st)
+	e.wrap = func(f *fakeIface) Interface { f.files.Store(true); return f }
+	e.start()
+	for who, key := range map[string]string{owner: owner, employee: ""} {
+		e.send(who, "c-"+who, "FINISH WRITE=a.txt:hello")
+		text, file := e.reply(), e.reply()
+		if text.Failover != key || file.File == nil || file.Failover != key {
+			t.Fatalf("%s: reply %q, file %q", who, text.Failover, file.Failover)
+		}
+	}
+}
+
+// A scheduled owner run's reply and files are an owner turn's too.
+func TestScheduledRepliesAreMarked(t *testing.T) {
+	e := schedEnv(t, []string{"omp"}, "omp")
+	e.f.files.Store(true)
+	id := e.addJob(`{"name":"files","schedule":{"every":"1h"},"to":"tg:-100","prompt":"report WRITE=a.txt:hello","expect":{"files":1}}`)
+	e.ask(ownerDM, "!job run "+id)
+	text, file := e.reply(), e.reply()
+	if text.Conv != group || text.Failover != tgOwner.Key() || file.File == nil || file.Failover != tgOwner.Key() {
+		t.Fatalf("%+v %+v", text, file)
+	}
+}

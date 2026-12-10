@@ -366,6 +366,14 @@ func TestReactionErrorAndExternalUpload(t *testing.T) {
 	if len(calls) != 1 || calls[0].Body["thread_ts"] != conv.Thread || calls[0].Body["channel_id"] != "C1" {
 		t.Fatal("wrong external upload destination")
 	}
+	// The top level of a DM (a private copy): no thread at all.
+	if err := s.Send(ctx, core.Outbound{ID: 9, Conv: core.ConvKey{Interface: "slack", Chat: "Downer"}, File: &core.File{Path: path, Name: "artifact.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	calls = f.all("files.completeUploadExternal")
+	if _, threaded := calls[1].Body["thread_ts"]; len(calls) != 2 || threaded || calls[1].Body["channel_id"] != "Downer" {
+		t.Fatalf("top-level upload %v", calls[1].Body)
+	}
 	f.mu.Lock()
 	f.hook = func(w http.ResponseWriter, r *http.Request, args map[string]any) bool {
 		if r.URL.Path == "/reactions.add" {

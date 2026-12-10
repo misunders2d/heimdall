@@ -412,6 +412,13 @@ type Outbound struct {
 	Reactions []Reaction
 	// File is a file to send instead of text.
 	File *File
+
+	// Failover is the principal key of the owner this reply is for: when its
+	// destination fails for good, a copy goes to that owner's own private
+	// chats. Empty (employees, Slack watches): the failure stands. Tried
+	// names the chats (interface/chat) that already failed.
+	Failover string
+	Tried    []string
 }
 
 // File is a file a harness left for the chat: Heimdall's own copy, which

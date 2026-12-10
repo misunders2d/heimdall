@@ -19,6 +19,14 @@ import (
 	"github.com/misunders2d/heimdall/internal/store"
 )
 
+// workOutbox is the real store, with a private chat for the fake platform's
+// owner (the real one reads Slack and Telegram ingress only).
+type workOutbox struct{ *store.Store }
+
+func (workOutbox) OwnerDM(string) (core.ConvKey, error) {
+	return core.ConvKey{Interface: "fake", Chat: "dm-owner"}, nil
+}
+
 // workEnv is the router with durable commitments and supervisor review on.
 // flags: [0] T3 dispatch, [1] assistant wakes, [2] T3 tracking.
 func workEnv(t *testing.T, dispatch ...bool) (*env, *durable.Runtime) {
@@ -34,7 +42,7 @@ func workEnvWithInterface(t *testing.T, wrap func(*fakeIface) Interface, dispatc
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt, err := durable.Open(durable.Options{Path: filepath.Join(t.TempDir(), "durable.db"), Outbox: st, Silence: -1, T3Tracking: len(dispatch) > 2 && dispatch[2]})
+	rt, err := durable.Open(durable.Options{Path: filepath.Join(t.TempDir(), "durable.db"), Outbox: workOutbox{st}, Silence: -1, T3Tracking: len(dispatch) > 2 && dispatch[2]})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +205,7 @@ func TestCommitmentReviewAccepts(t *testing.T) {
 	e.replyIn("c1", "MEL-40")
 	phase(t, rt, "MEL-40", durable.PhaseWorking)
 	e.send(owner, "c1", "!work report MEL-40 pushed abc "+say("**ACCEPT**\nchecked abc on main"))
-	if out := e.replyIn("c1", "MEL-40 done: pushed abc"); strings.Contains(out.Text, "supervisor (turn") || strings.Contains(out.Text, "checked abc on main") {
+	if out := e.replyIn("dm-owner", "MEL-40 done: pushed abc"); strings.Contains(out.Text, "supervisor (turn") || strings.Contains(out.Text, "checked abc on main") {
 		t.Fatalf("verdict reached the chat: %q", out.Text)
 	}
 	st := phase(t, rt, "MEL-40", durable.PhaseClosed)
@@ -245,7 +253,7 @@ func TestCommitmentReviewMalformedHolds(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	e.send(owner, "c2", "!work accept MEL-41")
-	e.replyIn("c2", "MEL-41 done: done")
+	e.replyIn("dm-owner", "MEL-41 done: done")
 	phase(t, rt, "MEL-41", durable.PhaseClosed)
 }
 
@@ -470,7 +478,7 @@ func TestCommitmentDispatchReceipt(t *testing.T) {
 		t.Fatalf("wait prompt not bound: %d", n)
 	}
 	// The stop is told to the owner once, in one plain line.
-	e.replyIn("c8", "(MEL-80) needs you: it could not check on its worker.")
+	e.replyIn("dm-owner", "(MEL-80) needs you: it could not check on its worker.")
 	e.noReply(300 * time.Millisecond)
 }
 
@@ -501,7 +509,7 @@ func TestCommitmentDispatchHeld(t *testing.T) {
 		if n := count(t, e.dbPath, `SELECT count(*) FROM turns WHERE chat=?`, core.ReviewChat(issue)); n != 1 {
 			t.Fatalf("%s: dispatch turns %d", issue, n)
 		}
-		e.replyIn(chat, "("+issue+") needs you: it could not hand the work to its worker.")
+		e.replyIn("dm-owner", "("+issue+") needs you: it could not hand the work to its worker.")
 	}
 	e.noReply(300 * time.Millisecond)
 }

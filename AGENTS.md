@@ -76,6 +76,13 @@ the `heimdall-live` unit.
   intakes follow later runs and children, an active one yields to a newer
   request with one line, and requests missed while Heimdall was down are
   reconciled at startup, only under the trusted T3 owner as bound now.
+  Owner, 2026-12-10: notices of a task added anywhere but the owner's
+  private chat (`!work add` or `task_add`, the `@bezos` tag included) go
+  only to the owner's private chat, bound at admission, never to the chat
+  it was added in and never with its owner tag (superseding PR #64 for task
+  notices); without a private chat the task is refused visibly. A held
+  Slack watch task alerts the owner there, at most one line per channel and
+  UTC day.
 - **Identity comes from the interface, never from text.** Callers never log
   in. Each interface supplies a platform-verified principal: the numeric
   Telegram user ID; for Slack the verified email, which is the Slack
@@ -295,6 +302,11 @@ the `heimdall-live` unit.
   no engine/session notes in chat). Outbound delivery is at-least-once: a crash
   between a successful platform send and its local acknowledgement can repeat
   that one message. Say so; never claim exactly-once.
+  An owner's reply, its files and durable task notices (scheduled owner
+  runs included) whose delivery failed for good are copied, with a note, to
+  the owner's private Slack DM, then Telegram, each at most once; the
+  failure and its copy are one transaction and the receipt follows the copy
+  (owner, 2026-12-10). Employee and Slack watch replies never are.
   A failed turn-end write is retried 5 times (backoff from 250 ms); if it
   never succeeds the turn is left for restart recovery and, except for an
   owner run (which recovery continues), the answer text is sent once

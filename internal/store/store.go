@@ -247,14 +247,20 @@ type outExtra struct {
 	// JobID is the scheduler job a turnless row (notify text, watch
 	// output, run notice) belongs to, so startup fences can find it.
 	JobID string `json:"job_id,omitempty"`
+	// Failover and Tried are core.Outbound's; Fallback is the row holding
+	// this failed row's private copy (FailOver). All live here, not in
+	// columns, so an older Heimdall still opens the database.
+	Failover string   `json:"failover,omitempty"`
+	Tried    []string `json:"tried,omitempty"`
+	Fallback int64    `json:"fallback,omitempty"`
 }
 
 func outExtraOf(out core.Outbound, job string) (string, error) {
-	x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, SlackOwnerMention: out.SlackOwnerMention, SlackOwnerTag: out.SlackOwnerTag, SlackWatch: out.SlackWatch}
+	x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, SlackOwnerMention: out.SlackOwnerMention, SlackOwnerTag: out.SlackOwnerTag, SlackWatch: out.SlackWatch, Failover: out.Failover, Tried: out.Tried}
 	if x.TurnID == 0 {
 		x.JobID = job
 	}
-	if x.Window == nil && x.TurnID == 0 && !x.Formatted && len(x.Reactions) == 0 && x.File == nil && x.SlackOwnerMention == "" && !x.SlackOwnerTag && x.JobID == "" {
+	if x.Window == nil && x.TurnID == 0 && !x.Formatted && len(x.Reactions) == 0 && x.File == nil && x.SlackOwnerMention == "" && !x.SlackOwnerTag && x.JobID == "" && x.Failover == "" {
 		return "", nil
 	}
 	b, err := json.Marshal(x)
@@ -265,6 +271,7 @@ func (x outExtra) apply(out *core.Outbound) {
 	out.Window = x.Window
 	out.SlackOwnerMention, out.SlackOwnerTag = x.SlackOwnerMention, x.SlackOwnerTag
 	out.SlackWatch = x.SlackWatch
+	out.Failover, out.Tried = x.Failover, x.Tried
 	out.Formatted, out.Reactions, out.File, out.TurnID = x.Formatted, x.Reactions, x.File, x.TurnID
 }
 
@@ -929,10 +936,35 @@ func (s *Store) Retry(id int64, next time.Time, why string) error {
 }
 
 // Failed records a permanent delivery failure.
-func (s *Store) Failed(id int64, why string) error {
+func (s *Store) Failed(id int64, why string) error { return s.FailOver(id, why, nil) }
+
+// FailOver records reply id's permanent failure and, in the same
+// transaction, queues copies (its private copy for the owner) and links it
+// to the first: OutboundReceipt then follows the copy. A repeat, after a
+// commit whose outcome the caller could not see, changes nothing.
+func (s *Store) FailOver(id int64, why string, copies []core.Outbound) error {
 	return s.tx(func(tx *sql.Tx) error {
+		var linked int64
+		if err := tx.QueryRow(`SELECT `+fallbackID+` FROM outbound WHERE id=?`, id).Scan(&linked); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if linked != 0 {
+			return nil
+		}
 		if _, err := tx.Exec(`UPDATE outbound SET state=?,error=? WHERE id=?`, OutFailed, clip(why), id); err != nil {
 			return err
+		}
+		for i, out := range copies {
+			n, err := enqueue(tx, out)
+			if err != nil {
+				return err
+			}
+			if i > 0 {
+				continue
+			}
+			if _, err := tx.Exec(`UPDATE outbound SET extra=json_set(CASE WHEN json_valid(extra) THEN extra ELSE '{}' END,'$.fallback',?) WHERE id=?`, n, id); err != nil {
+				return err
+			}
 		}
 		var job, creator, extra string
 		var k core.ConvKey

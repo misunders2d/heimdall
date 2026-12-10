@@ -1,0 +1,119 @@
+package router
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/misunders2d/heimdall/internal/core"
+	"github.com/misunders2d/heimdall/internal/store"
+)
+
+// Delivery failover (owner, 2026-12-10): an owner's reply whose destination
+// failed for good is copied, with a note saying so, to the owner's own
+// private chats: their Slack DM with the bot first (so !work answers as the
+// Slack creator), then their Telegram one. Rows are marked when they are
+// stored (core.Outbound.Failover): durable task notices, an owner turn's
+// reply and its files. Employee and Slack watch rows never are.
+
+// failoverOrder is the platforms a copy is tried on, in order.
+var failoverOrder = []string{core.PlatformSlack, core.PlatformTelegram}
+
+// failoverRetry is how soon a failed row is tried again when its owner
+// cannot be checked (access files unreadable).
+const failoverRetry = time.Minute
+
+// failover is the owner a turn's replies may fail over to; "" for an
+// employee's turn and for one that writes to no chat of its own (a review).
+func (t *turn) failover() string {
+	if t.role != core.RoleOwner || t.review != nil {
+		return ""
+	}
+	return t.who
+}
+
+// failed records row's permanent failure, with its private copy if there is
+// somewhere left to send one, in one transaction. The row's file goes only
+// when no copy needs it.
+func (r *Router) failed(row store.OutboundRow, cause error, msg string) error {
+	copies, err := r.privateCopy(row, cause)
+	if err != nil {
+		r.log.Printf("reply %d to %s: no private copy yet: %v", row.ID, row.Conv, err)
+		return r.store.Retry(row.ID, time.Now().Add(failoverRetry), msg)
+	}
+	if err := r.store.FailOver(row.ID, msg, copies); err != nil {
+		return err
+	}
+	if len(copies) == 0 {
+		if row.File != nil {
+			os.Remove(row.File.Path)
+		}
+		return nil
+	}
+	r.log.Printf("reply %d to %s: private copy queued for %s", row.ID, row.Conv, copies[0].Conv)
+	r.wake(copies[0].Conv.Interface)
+	return nil
+}
+
+// privateCopy builds row's copy for the next private chat of its owner that
+// has not failed yet; none when row is not eligible or every chat was
+// tried. The error means the owner cannot be checked now.
+func (r *Router) privateCopy(row store.OutboundRow, cause error) ([]core.Outbound, error) {
+	if row.Failover == "" || row.SlackOwnerMention != "" || row.SlackWatch != (core.SlackWatchRef{}) ||
+		errors.Is(cause, core.ErrSlackWatchRevoked) || errors.Is(cause, core.ErrSlackOwnerReplied) ||
+		row.Text == "" && row.File == nil { // reactions belong to their own chat
+		return nil, nil
+	}
+	keys, err := r.opt.Access.OwnerIdentities(row.Failover)
+	if err != nil {
+		return nil, err
+	}
+	tried := append(slices.Clone(row.Tried), place(row.Conv))
+	for _, platform := range failoverOrder {
+		for _, key := range keys {
+			if !strings.HasPrefix(key, platform+":") || r.ifaces[platform] == nil {
+				continue
+			}
+			to, err := r.store.OwnerDM(key)
+			if err != nil || slices.Contains(tried, place(to)) {
+				continue
+			}
+			return r.splitCaptions([]core.Outbound{r.copyTo(to, row, tried, cause)}), nil
+		}
+	}
+	return nil, nil
+}
+
+// copyTo is row rewritten for the private chat to. Nothing that belongs to
+// the original conversation goes along: no thread, reply target, reactions,
+// owner tag, or turn (its status message there stays the turn's own).
+func (r *Router) copyTo(to core.ConvKey, row store.OutboundRow, tried []string, cause error) core.Outbound {
+	where, why := row.Conv.Interface+" "+row.Conv.Chat, strings.Join(strings.Fields(r.scrub(cause.Error())), " ")
+	if c := []rune(why); len(c) > 200 {
+		why = string(c[:200]) + "…"
+	}
+	out := core.Outbound{Conv: to, Window: row.Window, Formatted: row.Formatted, Failover: row.Failover, Tried: tried}
+	if row.Formatted || row.File != nil { // markup: ids and errors stay literal
+		where, why = code(where), code(why)
+	}
+	note := fmt.Sprintf("⚠ Could not deliver this to %s: %s. Private copy. — heimdall", where, why)
+	if row.File != nil {
+		f := *row.File
+		f.Caption = strings.TrimSpace(note + "\n\n" + f.Caption)
+		out.File = &f
+		return out
+	}
+	out.Text = note + "\n\n" + row.Text
+	return out
+}
+
+func code(s string) string { return "`" + strings.ReplaceAll(s, "`", "'") + "`" }
+
+// place is a conversation's chat, whatever the thread: a chat that failed
+// is not tried again under another thread.
+func place(k core.ConvKey) string {
+	return core.ConvKey{Interface: k.Interface, Chat: k.Chat}.String()
+}

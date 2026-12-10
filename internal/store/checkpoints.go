@@ -285,6 +285,19 @@ func (s *Store) ControlBinding(key string, source ...*core.ConvKey) (core.Princi
 	return p, k, nil
 }
 
+// OwnerDM is where Heimdall writes to the person behind key privately:
+// their own chat with the bot (ControlBinding), at the top level on Slack.
+func (s *Store) OwnerDM(key string) (core.ConvKey, error) {
+	_, k, err := s.ControlBinding(key)
+	if err != nil {
+		return core.ConvKey{}, err
+	}
+	if k.Interface == core.PlatformSlack {
+		k.Thread = ""
+	}
+	return k, nil
+}
+
 // ControlCommit applies a canonical JobChange, reply and content-free operator
 // provenance atomically. Request IDs make lost control replies safely retryable.
 func (s *Store) ControlCommit(creator, requestID, digest, action, job, response string, uid uint32, ch *JobChange, outs []core.Outbound) error {

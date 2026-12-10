@@ -218,7 +218,10 @@ func (s *Slack) upload(ctx context.Context, out core.Outbound) error {
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("slack: file upload rejected")
 	}
-	complete := map[string]any{"files": []map[string]string{{"id": grant.ID, "title": out.File.Name}}, "channel_id": out.Conv.Chat, "thread_ts": out.Conv.Thread}
+	complete := map[string]any{"files": []map[string]string{{"id": grant.ID, "title": out.File.Name}}, "channel_id": out.Conv.Chat}
+	if out.Conv.Thread != "" {
+		complete["thread_ts"] = out.Conv.Thread
+	}
 	if c := slackCaption(out.File.Caption); c != "" {
 		complete["initial_comment"] = c
 	}
