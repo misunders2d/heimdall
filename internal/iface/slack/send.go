@@ -77,7 +77,12 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 		return err
 	}
 	if out.File != nil {
-		err := s.upload(ctx, out)
+		var err error
+		if out.File.MaybeSent {
+			err = uploadUncertainError{errors.New("slack: file upload completion uncertain")}
+		} else {
+			err = s.upload(ctx, out)
+		}
 		// Nothing was posted and a later try may work: the row and its file
 		// stay queued.
 		var retry uploadRetryError
@@ -88,8 +93,14 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 			warning := out
 			warning.File = nil
 			warning.Text = "File upload failed: " + safeFilename(out.File.Name) + ": " + uploadReason(err)
-			var ae *apiError
-			if errors.As(err, &ae) && ae.Ambiguous {
+			// The file may be posted: marked before the warning is tried, so
+			// that a retry, even after a restart, only warns.
+			uncertain := errors.As(err, new(uploadUncertainError))
+			var markErr error
+			if uncertain {
+				if !out.File.MaybeSent {
+					markErr = s.opt.Store.FileMaybeSent(out.ID)
+				}
 				warning.Text = "File upload completion uncertain: " + safeFilename(out.File.Name) + ": " + uploadReason(err)
 			}
 			warning.Formatted = false
@@ -97,6 +108,12 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 			sent := s.sendText(ctx, warning)
 			if sent == nil {
 				return nil
+			}
+			if uncertain {
+				if markErr != nil {
+					return router.PermanentError{Err: errors.Join(sent, markErr)}
+				}
+				return sent
 			}
 			if errors.As(err, new(router.PermanentError)) && !errors.As(sent, new(router.PermanentError)) {
 				return sent
@@ -218,6 +235,12 @@ func (s *Slack) workOwnerLive(ctx context.Context) (bool, error) {
 type uploadRetryError struct{ error }
 
 func (e uploadRetryError) Unwrap() error { return e.error }
+
+// uploadUncertainError marks an upload whose completion call was sent but not
+// clearly answered: Slack may have posted the file, so it is never redone.
+type uploadUncertainError struct{ error }
+
+func (e uploadUncertainError) Unwrap() error { return e.error }
 
 // sendTextVia posts parts from index from on; earlier parts are delivered.
 func (s *Slack) sendTextVia(ctx context.Context, out core.Outbound, asOwner bool, from int) error {

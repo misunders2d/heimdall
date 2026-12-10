@@ -424,6 +424,9 @@ type File struct {
 	// reply markup (as a Formatted reply), sent with the file as one
 	// message. Scrubbed like the reply.
 	Caption string `json:"caption,omitempty"`
+	// MaybeSent: an earlier try may have posted the file, so a later one
+	// only says so and never sends it again (store.FileMaybeSent).
+	MaybeSent bool `json:"maybe_sent,omitempty"`
 }
 
 // Reaction is an emoji reaction on one interface message.

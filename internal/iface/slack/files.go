@@ -249,7 +249,15 @@ func (s *Slack) uploadVia(ctx context.Context, client *apiClient, out core.Outbo
 	if comment := s.fileComment(out.File.Caption, asOwner); comment != "" {
 		complete["initial_comment"] = comment
 	}
-	return api.call(ctx, "files.completeUploadExternal", complete, nil)
+	issued := false
+	err = api.call(ctx, "files.completeUploadExternal", complete, nil, func() error { issued = true; return nil })
+	switch {
+	case err == nil || errors.As(err, new(router.PermanentError)):
+		return err
+	case !issued:
+		return uploadRetryError{err}
+	}
+	return uploadUncertainError{err}
 }
 
 // fileComment is a file's initial comment: its caption as a Slack reply
@@ -275,11 +283,11 @@ func (s *Slack) CaptionFits(caption string) bool {
 }
 
 func uploadReason(err error) string {
+	if errors.As(err, new(uploadUncertainError)) {
+		return "completion uncertain; check thread before retrying"
+	}
 	var ae *apiError
 	if errors.As(err, &ae) {
-		if ae.Ambiguous {
-			return "completion uncertain; check thread before retrying"
-		}
 		return ae.Error()
 	}
 	switch err.Error() {
