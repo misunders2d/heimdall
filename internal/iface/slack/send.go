@@ -78,10 +78,11 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 	}
 	if out.File != nil {
 		err := s.upload(ctx, out)
-		// The owner check may succeed later: the file row stays pending.
-		var pending ownerCheckError
-		if errors.As(err, &pending) {
-			return pending.error
+		// Nothing was posted and a later try may work: the row and its file
+		// stay queued.
+		var retry uploadRetryError
+		if errors.As(err, &retry) {
+			return retry.error
 		}
 		if err != nil {
 			warning := out
@@ -212,11 +213,11 @@ func (s *Slack) workOwnerLive(ctx context.Context) (bool, error) {
 	return s.ownerCheck(p)
 }
 
-// ownerCheckError marks an upload held back by an owner check that may
-// succeed later, apart from Slack's own upload failures.
-type ownerCheckError struct{ error }
+// uploadRetryError marks an upload that stopped before its completion call,
+// so nothing was posted, for a reason that may pass: the router retries it.
+type uploadRetryError struct{ error }
 
-func (e ownerCheckError) Unwrap() error { return e.error }
+func (e uploadRetryError) Unwrap() error { return e.error }
 
 // sendTextVia posts parts from index from on; earlier parts are delivered.
 func (s *Slack) sendTextVia(ctx context.Context, out core.Outbound, asOwner bool, from int) error {

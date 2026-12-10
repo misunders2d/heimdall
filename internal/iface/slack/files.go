@@ -190,7 +190,7 @@ func (s *Slack) upload(ctx context.Context, out core.Outbound) error {
 	}
 	owner, checkErr := s.workOwnerLive(ctx)
 	if checkErr != nil {
-		return ownerCheckError{checkErr}
+		return uploadRetryError{checkErr}
 	}
 	if !owner {
 		return err
@@ -217,7 +217,10 @@ func (s *Slack) uploadVia(ctx context.Context, client *apiClient, out core.Outbo
 	api := *client
 	api.timeout = 60 * time.Second
 	if err = api.call(ctx, "files.getUploadURLExternal", map[string]any{"filename": out.File.Name, "length": stat.Size()}, &grant); err != nil {
-		return err
+		if errors.As(err, new(router.PermanentError)) {
+			return err
+		}
+		return uploadRetryError{err}
 	}
 	if !s.fileHost(grant.URL) || grant.ID == "" {
 		return errors.New("slack: untrusted file upload endpoint")
@@ -233,37 +236,42 @@ func (s *Slack) uploadVia(ctx context.Context, client *apiClient, out core.Outbo
 	req = req.WithContext(uploadCtx)
 	response, err := api.http.Do(req)
 	if err != nil {
-		return errors.New("slack: file upload failed")
+		return uploadRetryError{errors.New("slack: file upload failed")}
 	}
 	response.Body.Close()
+	if c := response.StatusCode; c == 408 || c == 429 || c >= 500 {
+		return uploadRetryError{fmt.Errorf("slack: file upload unavailable (HTTP %d)", c)}
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return errors.New("slack: file upload rejected")
 	}
 	complete := map[string]any{"files": []map[string]string{{"id": grant.ID, "title": out.File.Name}}, "channel_id": out.Conv.Chat, "thread_ts": out.Conv.Thread}
-	comment := slackCaption(out.File.Caption)
-	if asOwner {
-		// The prefix also keeps the post from reading back as the owner's own.
-		comment = strings.TrimSpace(mentionAttribution(s.opt.WorkOwnerID) + "\n\n" + comment)
-	}
-	if comment != "" {
+	if comment := s.fileComment(out.File.Caption, asOwner); comment != "" {
 		complete["initial_comment"] = comment
 	}
 	return api.call(ctx, "files.completeUploadExternal", complete, nil)
 }
 
-// slackCaption is a file's caption as a Slack reply formats a harness's
-// answer.
-func slackCaption(caption string) string {
-	if caption == "" {
-		return ""
+// fileComment is a file's initial comment: its caption as a Slack reply
+// formats a harness's answer, attributed when the owner's token posts it.
+func (s *Slack) fileComment(caption string, asOwner bool) string {
+	if caption != "" {
+		caption = mrkdwn(router.Scrub(caption))
 	}
-	return mrkdwn(router.Scrub(caption))
+	if asOwner {
+		// The prefix also keeps the post from reading back as the owner's own.
+		caption = strings.TrimSpace(mentionAttribution(s.opt.WorkOwnerID) + "\n\n" + caption)
+	}
+	return caption
 }
 
 // CaptionFits reports whether a caption fits in its upload's initial
 // comment: one reply part, as splitReply cuts them (router.CaptionFitter).
+// With a work owner configured the attribution counts too: which token will
+// post the file is known only at delivery. It reads the configuration, not
+// workUser, as the router may ask before start-up sets that.
 func (s *Slack) CaptionFits(caption string) bool {
-	return len(splitReply(slackCaption(caption))) <= 1
+	return len(splitReply(s.fileComment(caption, s.opt.WorkOwnerID != ""))) <= 1
 }
 
 func uploadReason(err error) string {
