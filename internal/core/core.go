@@ -279,6 +279,10 @@ func (w SlackWatch) Delay() time.Duration {
 var ErrSlackWatchRevoked = errors.New("slack: watch is no longer authorized")
 var ErrSlackOwnerReplied = errors.New("slack: the owner replied")
 
+// ErrFileMaybeSent marks a delivery failure of a row whose file may already
+// be in the chat (File.MaybeSent): it is never copied elsewhere.
+var ErrFileMaybeSent = errors.New("file may already be sent")
+
 // SlackWatchRef is enough to fence a queued delivery after an owner edit.
 type SlackWatchRef struct {
 	Thread   string `json:"thread,omitempty"`
@@ -426,9 +430,10 @@ type Outbound struct {
 }
 
 // FailsOver reports whether the reply, once it failed for good, may be copied
-// to its owner's private chats. Slack watch replies never are.
+// to its owner's private chats. Slack watch replies, and files that may
+// already be in their chat, never are.
 func (o Outbound) FailsOver() bool {
-	return o.Failover != "" && o.SlackOwnerMention == "" && o.SlackWatch == (SlackWatchRef{})
+	return o.Failover != "" && o.SlackOwnerMention == "" && o.SlackWatch == (SlackWatchRef{}) && (o.File == nil || !o.File.MaybeSent)
 }
 
 // File is a file a harness left for the chat: Heimdall's own copy, which
@@ -441,6 +446,9 @@ type File struct {
 	// reply markup (as a Formatted reply), sent with the file as one
 	// message. Scrubbed like the reply.
 	Caption string `json:"caption,omitempty"`
+	// MaybeSent: an earlier try may have posted the file, so a later one
+	// only says so and never sends it again (store.FileMaybeSent).
+	MaybeSent bool `json:"maybe_sent,omitempty"`
 }
 
 // Reaction is an emoji reaction on one interface message.

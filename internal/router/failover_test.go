@@ -445,13 +445,18 @@ func TestNeverFailsOver(t *testing.T) {
 		row   func(*core.Outbound)
 		cause error
 	}{
-		"unmarked (employee)":  {row: func(o *core.Outbound) { o.Failover = "" }},
-		"marked non-owner":     {row: func(o *core.Outbound) { o.Failover = "slack:emp@example.test" }},
-		"Slack watch row":      {row: func(o *core.Outbound) { o.SlackOwnerMention, o.SlackWatch = "U1", core.SlackWatchRef{Revision: 3} }},
-		"Slack watch ref only": {row: func(o *core.Outbound) { o.SlackWatch = core.SlackWatchRef{Revision: 3} }},
-		"watch revoked":        {cause: PermanentError{core.ErrSlackWatchRevoked}},
-		"owner replied":        {cause: PermanentError{fmt.Errorf("thread: %w", core.ErrSlackOwnerReplied)}},
-		"reaction only":        {row: func(o *core.Outbound) { o.Text = "" }},
+		"unmarked (employee)":                {row: func(o *core.Outbound) { o.Failover = "" }},
+		"marked non-owner":                   {row: func(o *core.Outbound) { o.Failover = "slack:emp@example.test" }},
+		"Slack watch row":                    {row: func(o *core.Outbound) { o.SlackOwnerMention, o.SlackWatch = "U1", core.SlackWatchRef{Revision: 3} }},
+		"Slack watch ref only":               {row: func(o *core.Outbound) { o.SlackWatch = core.SlackWatchRef{Revision: 3} }},
+		"watch revoked":                      {cause: PermanentError{core.ErrSlackWatchRevoked}},
+		"owner replied":                      {cause: PermanentError{fmt.Errorf("thread: %w", core.ErrSlackOwnerReplied)}},
+		"reaction only":                      {row: func(o *core.Outbound) { o.Text = "" }},
+		"file may be sent":                   {row: func(o *core.Outbound) { o.Text, o.File = "", &core.File{Path: "/nonexistent/r.txt", Name: "r.txt"} }, cause: PermanentError{fmt.Errorf("%w: gone", core.ErrFileMaybeSent)}},
+		"file may be sent, attempts used up": {row: func(o *core.Outbound) { o.Text, o.File = "", &core.File{Path: "/nonexistent/r.txt", Name: "r.txt"} }, cause: fmt.Errorf("%w: timeout", core.ErrFileMaybeSent)},
+		"file may be sent, stored": {row: func(o *core.Outbound) {
+			o.Text, o.File = "", &core.File{Path: "/nonexistent/r.txt", Name: "r.txt", MaybeSent: true}
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cause := error(errGone)

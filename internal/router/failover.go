@@ -51,7 +51,7 @@ func (r *Router) failed(row store.OutboundRow, cause error, msg string) error {
 	if len(copies) == 0 {
 		if row.File != nil {
 			os.Remove(row.File.Path)
-			if row.FailsOver() { // visible where it was last tried
+			if row.FailsOver() && !errors.Is(cause, core.ErrFileMaybeSent) { // visible where it was last tried
 				r.enqueue(core.Outbound{Conv: row.Conv, ReplyTo: row.ReplyTo, SlackOwnerTag: row.SlackOwnerTag, PrivateTo: row.PrivateTo,
 					Text: "⚠ A file could not be delivered. — heimdall"})
 			}
@@ -68,7 +68,7 @@ func (r *Router) failed(row store.OutboundRow, cause error, msg string) error {
 // tried. The error means the owner cannot be checked now.
 func (r *Router) privateCopy(row store.OutboundRow, cause error) ([]core.Outbound, error) {
 	if !row.FailsOver() ||
-		errors.Is(cause, core.ErrSlackWatchRevoked) || errors.Is(cause, core.ErrSlackOwnerReplied) ||
+		errors.Is(cause, core.ErrSlackWatchRevoked) || errors.Is(cause, core.ErrSlackOwnerReplied) || errors.Is(cause, core.ErrFileMaybeSent) ||
 		row.Text == "" && row.File == nil { // reactions belong to their own chat
 		return nil, nil
 	}
