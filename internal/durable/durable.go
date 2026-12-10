@@ -1698,10 +1698,10 @@ func (r *Runtime) tell(ctx dbos.Context, w *run, reason string) error {
 }
 
 // alertHeld tells the owner, in their private chat, that a Slack watch task
-// is held: at most one line per channel and UTC day. The outbox's effect key
-// is that limit, so it survives restarts and covers every task of the
-// channel. It waits for no receipt; without a private chat it is only
-// logged. One step, run only by tasks admitted with HoldAlert.
+// is held: at most one line per owner, channel and UTC day. The outbox's
+// effect key is that limit, so it survives restarts and covers every task
+// of the channel. It waits for no receipt; without a private chat it is
+// only logged. One step, run only by tasks admitted with HoldAlert.
 func (r *Runtime) alertHeld(ctx dbos.Context, w *run, reason string) error {
 	c := w.c
 	if !c.HoldAlert {
@@ -1712,7 +1712,7 @@ func (r *Runtime) alertHeld(ctx dbos.Context, w *run, reason string) error {
 		if err != nil {
 			return 0, Permanent{err}
 		}
-		id, err := r.opt.Outbox.EnqueueEffect("slack-hold/"+c.Route.Chat+"/"+time.Now().UTC().Format(time.DateOnly), core.Outbound{Conv: to, Failover: c.Creator,
+		id, err := r.opt.Outbox.EnqueueEffect("slack-hold/"+c.Creator+"/"+c.Route.Chat+"/"+time.Now().UTC().Format(time.DateOnly), core.Outbound{Conv: to, Failover: c.Creator,
 			Text: fmt.Sprintf("Slack watch task %s in %s is held and needs you: %s. Reply \"!work retry %s\" or \"!work close %s\"; \"!work list\" shows any others (one alert per channel a day). — heimdall", c.Issue, c.Route.Chat, reason, c.Issue, c.Issue)})
 		if errors.Is(err, store.ErrEffectConflict) {
 			return 0, nil // told today, in another private chat

@@ -206,7 +206,8 @@ the `heimdall-live` unit.
 - **Slack**: Socket Mode only; `auth.test` must match `slack.team_id` before
   connecting. Tokens only from `HEIMDALL_SLACK_BOT_TOKEN` and
   `HEIMDALL_SLACK_APP_TOKEN`. One data-directory lock; no live connection
-  during development. Every reply uses the root thread, DMs included. A
+  during development. Every reply uses the root thread, DMs included
+  (except private notices and failover copies, at the DM's top level). A
   shared message needs a bot mention unless the shared command policy
   admits it; replying in a bot thread alone does not count. Persist the raw
   event before ack; verify callers and fetch history/files after ack. Only

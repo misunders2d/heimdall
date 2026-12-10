@@ -153,7 +153,7 @@ One that is held (an approval request, repeated failures, a reply that
 could not be delivered; not an owner's stop) now alerts the owner in their
 private chat: at most one line per channel and UTC day, whatever the number
 of tasks, retries and restarts. The alert's effect key
-(`slack-hold/<channel>/<date>`) is the limit. Only tasks admitted with
+(`slack-hold/<owner>/<channel>/<date>`) is the limit. Only tasks admitted with
 `Commitment.HoldAlert` do; earlier ones keep their recorded steps.
 
 **Not exactly once.** Steps run at least once. Effects are reconciled by key

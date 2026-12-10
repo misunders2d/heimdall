@@ -366,7 +366,14 @@ func TestReactionErrorAndExternalUpload(t *testing.T) {
 	if len(calls) != 1 || calls[0].Body["thread_ts"] != conv.Thread || calls[0].Body["channel_id"] != "C1" {
 		t.Fatal("wrong external upload destination")
 	}
-	// The top level of a DM (a private copy): no thread at all.
+	// The top level of a DM (a private notice or copy): no thread at all.
+	if err := s.Send(ctx, core.Outbound{ID: 8, Conv: core.ConvKey{Interface: "slack", Chat: "Downer"}, Text: "private notice"}); err != nil {
+		t.Fatal(err)
+	}
+	posts := f.all("chat.postMessage")
+	if last := posts[len(posts)-1].Body; last["channel"] != "Downer" || last["thread_ts"] != nil {
+		t.Fatalf("top-level post %v", last)
+	}
 	if err := s.Send(ctx, core.Outbound{ID: 9, Conv: core.ConvKey{Interface: "slack", Chat: "Downer"}, File: &core.File{Path: path, Name: "artifact.txt"}}); err != nil {
 		t.Fatal(err)
 	}
