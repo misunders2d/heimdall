@@ -8,6 +8,8 @@ import (
 	"github.com/misunders2d/heimdall/internal/harness"
 	"github.com/misunders2d/heimdall/internal/router"
 	"github.com/misunders2d/heimdall/internal/store"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -324,4 +326,117 @@ func TestReviewHarnessOverridesKeepNormalContext(t *testing.T) {
 			return nil
 		})
 	}
+}
+
+// Once the completion call may have posted the file, a failed warning is
+// retried on its own: the file is never uploaded again, with a fresh ID, as
+// a second message.
+func TestReviewUncertainUploadRetriesOnlyTheWarning(t *testing.T) {
+	const warning = "File upload completion uncertain: out.txt"
+	setup := func(t *testing.T, f *slackFake, st *store.Store, dir string) string {
+		path := dir + "/out.txt"
+		if err := os.WriteFile(path, []byte("ok"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Enqueue(core.Outbound{Conv: core.ConvKey{Interface: "slack", Chat: "C1", Thread: "990.000001"}, File: &core.File{Path: path, Name: "out.txt"}}); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	once := func(t *testing.T, f *slackFake) {
+		t.Helper()
+		f.mu.Lock()
+		bodies := len(f.uploads)
+		f.mu.Unlock()
+		if g, c := len(f.all("files.getUploadURLExternal")), len(f.all("files.completeUploadExternal")); g != 1 || bodies != 1 || c != 1 {
+			t.Fatalf("file uploaded again: %d grants, %d transfers, %d completions", g, bodies, c)
+		}
+	}
+	for _, tc := range []struct {
+		name, code    string
+		posts, landed int
+	}{
+		{"transient warning failure", "internal_error", 2, 1},
+		{"permanent warning failure", "msg_too_long", 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSlackFake(t)
+			s, st := testSlack(t, f)
+			var posts atomic.Int32
+			f.setHook(func(w http.ResponseWriter, r *http.Request, _ map[string]any) bool {
+				switch r.URL.Path {
+				case "/files.completeUploadExternal":
+					panic(http.ErrAbortHandler) // accepted, response lost
+				case "/chat.postMessage":
+					if posts.Add(1) == 1 {
+						_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": tc.code})
+						return true
+					}
+				}
+				return false
+			})
+			path := setup(t, f, st, s.opt.DataDir)
+			r := router.New(router.Options{Order: []string{"claude"}, MaxParallel: 1, Log: log.New(io.Discard, "", 0)}, st, s)
+			cancel, done := startRouter(t, r)
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			waitFor(t, "row settled", func() bool { _, err := os.Stat(path); return os.IsNotExist(err) && r.Idle() })
+			once(t, f)
+			landed := 0
+			f.mu.Lock()
+			for _, m := range f.messages {
+				if strings.HasPrefix(str(m["text"]), warning) {
+					landed++
+				}
+			}
+			f.mu.Unlock()
+			if int(posts.Load()) != tc.posts || landed != tc.landed {
+				t.Fatalf("%d warning posts, %d landed", posts.Load(), landed)
+			}
+		})
+	}
+	// A shutdown cuts off the completion call, and the warning with it.
+	t.Run("shutdown", func(t *testing.T) {
+		f := newSlackFake(t)
+		s, st := readySlack(t, f)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f.setHook(func(w http.ResponseWriter, r *http.Request, _ map[string]any) bool {
+			if r.URL.Path == "/files.completeUploadExternal" {
+				cancel()
+				panic(http.ErrAbortHandler)
+			}
+			return false
+		})
+		setup(t, f, st, s.opt.DataDir)
+		next := func() core.Outbound {
+			row, ok, err := st.NextOutbound("slack")
+			if err != nil || !ok {
+				t.Fatal("row not queued", err)
+			}
+			if err := st.Sending(row.ID); err != nil {
+				t.Fatal(err)
+			}
+			row.Outbound.ID, row.Outbound.Attempt = row.ID, row.Attempts
+			return row.Outbound
+		}
+		out := next()
+		if err := s.Send(ctx, out); err == nil {
+			t.Fatal("interrupted warning reported as sent")
+		}
+		if err := st.Retry(out.ID, time.Now().Add(-time.Second), "interrupted"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Send(context.Background(), next()); err != nil {
+			t.Fatal(err)
+		}
+		once(t, f)
+		if !f.hasText(warning) {
+			t.Fatal("no warning after the restart")
+		}
+	})
 }

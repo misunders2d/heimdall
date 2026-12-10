@@ -77,13 +77,30 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 		return err
 	}
 	if out.File != nil {
-		err := s.upload(ctx, out)
+		var err error
+		if out.File.MaybeSent {
+			err = uploadUncertainError{errors.New("slack: file upload completion uncertain")}
+		} else {
+			err = s.upload(ctx, out)
+		}
+		// Nothing was posted and a later try may work: the row and its file
+		// stay queued.
+		var retry uploadRetryError
+		if errors.As(err, &retry) {
+			return retry.error
+		}
 		if err != nil {
 			warning := out
 			warning.File = nil
 			warning.Text = "File upload failed: " + safeFilename(out.File.Name) + ": " + uploadReason(err)
-			var ae *apiError
-			if errors.As(err, &ae) && ae.Ambiguous {
+			// The file may be posted: marked before the warning is tried, so
+			// that a retry, even after a restart, only warns.
+			uncertain := errors.As(err, new(uploadUncertainError))
+			var markErr error
+			if uncertain {
+				if !out.File.MaybeSent {
+					markErr = s.opt.Store.FileMaybeSent(out.ID)
+				}
 				warning.Text = "File upload completion uncertain: " + safeFilename(out.File.Name) + ": " + uploadReason(err)
 			}
 			warning.Formatted = false
@@ -91,6 +108,12 @@ func (s *Slack) Send(ctx context.Context, out core.Outbound) error {
 			sent := s.sendText(ctx, warning)
 			if sent == nil {
 				return nil
+			}
+			if uncertain {
+				if markErr != nil {
+					return router.PermanentError{Err: errors.Join(sent, markErr)}
+				}
+				return sent
 			}
 			if errors.As(err, new(router.PermanentError)) && !errors.As(sent, new(router.PermanentError)) {
 				return sent
@@ -183,27 +206,41 @@ func (s *Slack) ownerReroute(ctx context.Context, out core.Outbound, asOwner boo
 	if asOwner || !s.ownerTagRoute(out) || !botAbsent(err) {
 		return false, nil
 	}
-	// Only a definite answer that he is not the owner keeps the bot error;
-	// a lookup or access read that may succeed later keeps the reply retryable.
-	user, lookupErr := s.liveUser(ctx, s.opt.WorkOwnerID)
-	if lookupErr != nil {
-		if errors.As(lookupErr, new(router.PermanentError)) {
+	if owner, checkErr := s.workOwnerLive(ctx); checkErr != nil || !owner {
+		return checkErr != nil, checkErr
+	}
+	return true, s.sendTextVia(ctx, out, true, from)
+}
+
+// workOwnerLive re-reads the work owner's identity and role with the bot
+// token. false is a definite answer that he is not the owner; an error is a
+// lookup or access read that may succeed later.
+func (s *Slack) workOwnerLive(ctx context.Context) (bool, error) {
+	user, err := s.liveUser(ctx, s.opt.WorkOwnerID)
+	if err != nil {
+		if errors.As(err, new(router.PermanentError)) {
 			return false, nil
 		}
-		return true, lookupErr
-	}
-	if user == nil {
-		return false, nil
+		return false, err
 	}
 	p, ok := Verify(user, s.opt.TeamID)
 	if !ok {
 		return false, nil
 	}
-	if owner, accessErr := s.ownerCheck(p); accessErr != nil || !owner {
-		return accessErr != nil, accessErr
-	}
-	return true, s.sendTextVia(ctx, out, true, from)
+	return s.ownerCheck(p)
 }
+
+// uploadRetryError marks an upload that stopped before its completion call,
+// so nothing was posted, for a reason that may pass: the router retries it.
+type uploadRetryError struct{ error }
+
+func (e uploadRetryError) Unwrap() error { return e.error }
+
+// uploadUncertainError marks an upload whose completion call was sent but not
+// clearly answered: Slack may have posted the file, so it is never redone.
+type uploadUncertainError struct{ error }
+
+func (e uploadUncertainError) Unwrap() error { return e.error }
 
 // sendTextVia posts parts from index from on; earlier parts are delivered.
 func (s *Slack) sendTextVia(ctx context.Context, out core.Outbound, asOwner bool, from int) error {

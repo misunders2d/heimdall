@@ -928,6 +928,13 @@ func (s *Store) Retry(id int64, next time.Time, why string) error {
 	return err
 }
 
+// FileMaybeSent marks a row whose file may already be in the chat
+// (core.File.MaybeSent), across retries and restarts.
+func (s *Store) FileMaybeSent(id int64) error {
+	_, err := s.db.Exec(`UPDATE outbound SET extra=json_set(extra,'$.file.maybe_sent',json('true')) WHERE id=? AND json_type(nullif(extra,''),'$.file')='object'`, id)
+	return err
+}
+
 // Failed records a permanent delivery failure.
 func (s *Store) Failed(id int64, why string) error {
 	return s.tx(func(tx *sql.Tx) error {

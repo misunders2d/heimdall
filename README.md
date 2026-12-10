@@ -271,8 +271,8 @@ Token Scopes**:
 | Group DM | `message.mpim` | `mpim:history`, `mpim:read` |
 | One-to-one DM | `message.im` | `im:history`, `im:read` |
 
-Add user scope `chat:write` for attributed replies. Reinstall or authorize the
-app as the configured owner and supply the resulting **User OAuth Token** to
+Add user scopes `chat:write` and `files:write` for attributed replies and their
+files. Reinstall or authorize the app as the configured owner and supply the resulting **User OAuth Token** to
 the service as `HEIMDALL_SLACK_WORK_USER_TOKEN`. The listener preserves the
 owner's verified direct conversation with the bot and discards other
 user-authorized events outside active watches before persistence.
