@@ -36,7 +36,13 @@ func workEnv(t *testing.T, dispatch ...bool) (*env, *durable.Runtime) {
 
 func workEnvWithInterface(t *testing.T, wrap func(*fakeIface) Interface, dispatch ...bool) (*env, *durable.Runtime) {
 	t.Helper()
-	e := setup(t, core.ModeCorporate, []string{"claude"}, "claude")
+	return workEnvOn(t, []string{"claude"}, wrap, dispatch...)
+}
+
+// workEnvOn is workEnvWithInterface with every engine of order installed.
+func workEnvOn(t *testing.T, order []string, wrap func(*fakeIface) Interface, dispatch ...bool) (*env, *durable.Runtime) {
+	t.Helper()
+	e := setup(t, core.ModeCorporate, order, order...)
 	e.stop()
 	st, err := store.Open(e.dbPath)
 	if err != nil {
@@ -689,4 +695,27 @@ func TestParseWork(t *testing.T) {
 			t.Fatalf("%q: want %q, got %q", in, want, got)
 		}
 	}
+}
+
+// An engine whose provider sign-in expired fails a commitment review before
+// any tool runs; the review moves once to the next engine instead of
+// failing (and failing every other commitment the same way).
+func TestCommitmentReviewSignInExpiredFallsBack(t *testing.T) {
+	e, rt := workEnvOn(t, []string{"pi", "claude"}, nil)
+	e.send(owner, "c9", "!work add MEL-49 Review me")
+	e.replyIn("c9", "MEL-49")
+	phase(t, rt, "MEL-49", durable.PhaseWorking)
+	e.send(owner, "c9", "!work report MEL-49 pushed abc AUTHERR=pi "+say("**ACCEPT**\nchecked abc on main"))
+	e.replyIn("dm-owner", "MEL-49 done: pushed abc")
+	st := phase(t, rt, "MEL-49", durable.PhaseClosed)
+	if !strings.HasPrefix(st.Verdict, "accepted by supervisor (turn ") {
+		t.Fatalf("verdict %q", st.Verdict)
+	}
+	if n := count(t, e.dbPath, `SELECT count(*) FROM turns WHERE chat=?`, core.ReviewChat("MEL-49")); n != 1 {
+		t.Fatalf("review turns %d", n)
+	}
+	if n := count(t, e.dbPath, `SELECT count(*) FROM turns WHERE chat=? AND state='failed'`, core.ReviewChat("MEL-49")); n != 0 {
+		t.Fatalf("failed review turns %d", n)
+	}
+	e.noReply(300 * time.Millisecond)
 }

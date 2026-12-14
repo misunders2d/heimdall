@@ -16,6 +16,12 @@ import (
 // it (OMP: "The socket connection was closed unexpectedly").
 var connectionLost = regexp.MustCompile(`(?i)socket|econnreset|econnrefused|connection (?:was )?(?:closed|reset|refused|lost|dropped)|network error|fetch failed|stream (?:error|closed|disconnected)`)
 
+// signInExpired matches an engine whose provider sign-in expired or was
+// refused, as engines report it (Pi: "Your authentication token has
+// expired"). Every turn on that engine fails the same way until the owner
+// signs in again.
+var signInExpired = regexp.MustCompile(`(?i)authentication token has expired|(?:access|auth|oauth|refresh) token (?:has )?expired|not (?:logged|signed) in|please (?:log|sign) ?in|invalid[ _]api[ _]key|\b401\b|unauthori[sz]ed`)
+
 // telemetry: engines whose adapters report native tool starts, so "no tool
 // started" is evidence (AGY: ACP tool_call updates).
 var telemetry = map[string]bool{"pi": true, "omp": true, "claude": true, "codex": true, "agy": true}
@@ -30,6 +36,9 @@ var telemetry = map[string]bool{"pi": true, "omp": true, "claude": true, "codex"
 // usual.
 func (c *conv) fallback(t *turn, d *doneEvent) (next, line, note string) {
 	res := d.res
+	if t.review != nil {
+		return c.reviewFallback(t, d)
+	}
 	if t.role != core.RoleEmployee || t.job != nil || t.review != nil || t.detached || t.explicit || t.fellBack || t.reset ||
 		t.stopped.Load() || d.panicked || d.harness == "" || res.Cancelled || t.steered > 0 {
 		return "", "", ""
@@ -73,6 +82,33 @@ func (c *conv) fallback(t *turn, d *doneEvent) (next, line, note string) {
 	return next, line, note
 }
 
+// reviewFallback moves a commitment (review) turn, once, to the next
+// engine when its engine's provider sign-in expired before any native tool
+// started: nothing ran, and the same engine would fail every commitment
+// turn until the owner signs in again (2026-12-09: 60 failed turns on one
+// expired Pi sign-in). Nothing is sent to a chat; any other failure ends
+// the turn as before.
+func (c *conv) reviewFallback(t *turn, d *doneEvent) (next, line, note string) {
+	res := d.res
+	if t.fellBack || t.stopped.Load() || d.panicked || d.harness == "" || res.Cancelled || t.steered > 0 ||
+		res.Failure == "" || res.Answer != "" || !telemetry[d.harness] || !signInExpired.MatchString(res.Failure) {
+		return "", "", ""
+	}
+	t.mu.Lock()
+	tool := t.toolStarted
+	t.mu.Unlock()
+	if tool {
+		return "", "", ""
+	}
+	i := slices.Index(t.candidates, d.harness)
+	if i < 0 || i+1 >= len(t.candidates) {
+		return "", "", ""
+	}
+	next = t.candidates[i+1]
+	note = "Note from Heimdall: the previous engine (" + d.harness + ") could not sign in to its AI provider and ran no tools. Handle this request from the start."
+	return next, "", note
+}
+
 // fallBack hands the turn to next: the first engine's answer and files are
 // dropped, the caller gets one plain line, and the turn runs again from
 // next on, with note. The first engine's native session stays marked in
@@ -95,7 +131,9 @@ func (c *conv) fallBack(ctx context.Context, t *turn, d *doneEvent, next, line, 
 	t.fellBack, t.fallbackNote = true, note
 	t.done, t.ready, t.harness = nil, false, ""
 	t.doneSent.Store(int64(t.attempt - 1)) // the same attempt runs again
-	c.reply(t.batch[0].row, line)
+	if line != "" {                        // review turns send nothing
+		c.reply(t.batch[0].row, line)
+	}
 	go func() {
 		if run != nil && !run.Warm() {
 			select {
