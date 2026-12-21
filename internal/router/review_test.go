@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/misunders2d/heimdall/internal/core"
 	"github.com/misunders2d/heimdall/internal/durable"
+	"github.com/misunders2d/heimdall/internal/fakeharness"
 	"github.com/misunders2d/heimdall/internal/harness"
 	"github.com/misunders2d/heimdall/internal/scheduler"
 	"github.com/misunders2d/heimdall/internal/store"
@@ -718,4 +720,153 @@ func TestCommitmentReviewSignInExpiredFallsBack(t *testing.T) {
 		t.Fatalf("failed review turns %d", n)
 	}
 	e.noReply(300 * time.Millisecond)
+}
+
+// enginesRun are the engines that took a prompt, in order.
+func enginesRun(e *env) []string {
+	var out []string
+	for _, in := range fakeharness.Inputs(e.state) {
+		if in.Kind == "prompt" {
+			out = append(out, in.Harness)
+		}
+	}
+	return out
+}
+
+// A review whose source conversation is pinned still starts on the pinned
+// engine; when that engine's sign-in expired, it moves once to the first
+// other engine of the configured order, and the pin stays.
+func TestCommitmentReviewPinnedSignInExpiredFallsBack(t *testing.T) {
+	e, rt := workEnvOn(t, []string{"codex", "pi", "claude"}, nil)
+	chat := core.ConvKey{Interface: "fake", Chat: "c10"}
+	e.send(owner, "c10", "!use pi")
+	e.replyIn("c10", "This conversation now starts with pi")
+	e.send(owner, "c10", "!work add MEL-50 Review me")
+	e.replyIn("c10", "MEL-50")
+	phase(t, rt, "MEL-50", durable.PhaseWorking)
+	e.send(owner, "c10", "!work report MEL-50 pushed abc AUTHERR=pi "+say("**ACCEPT**\nchecked abc on main"))
+	end := time.Now().Add(30 * time.Second)
+	for {
+		st, _ := rt.State("MEL-50")
+		if st.Phase == durable.PhaseClosed {
+			if !strings.HasPrefix(st.Verdict, "accepted by supervisor (turn ") {
+				t.Fatalf("verdict %q", st.Verdict)
+			}
+			break
+		}
+		if strings.Contains(st.Note, "failed") || time.Now().After(end) {
+			t.Fatalf("review did not finish on another engine: ran %v, phase %s, note %q", enginesRun(e), st.Phase, st.Note)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	e.replyIn("dm-owner", "MEL-50 done: pushed abc")
+	if got := enginesRun(e); !slices.Equal(got, []string{"pi", "codex"}) {
+		t.Fatalf("engines run %v", got)
+	}
+	review := core.ReviewChat("MEL-50")
+	if n := count(t, e.dbPath, `SELECT count(*) FROM turns WHERE chat=?`, review); n != 1 {
+		t.Fatalf("review turns %d", n)
+	}
+	if n := count(t, e.dbPath, `SELECT count(*) FROM turns WHERE chat=? AND state='done' AND harness='codex'`, review); n != 1 {
+		t.Fatalf("review turns done on codex %d", n)
+	}
+	if n := count(t, e.dbPath, `SELECT count(*) FROM turns WHERE chat=? AND state='failed'`, review); n != 0 {
+		t.Fatalf("failed review turns %d", n)
+	}
+	if h, err := e.st.ChatHarness(chat); err != nil || h != "pi" {
+		t.Fatalf("pin %q %v", h, err)
+	}
+	e.noReply(300 * time.Millisecond)
+}
+
+// A pinned review never reaches an engine it should not: a third one after
+// its alternate also cannot sign in or start, or any other one when the
+// pinned engine fails before its turn started.
+func TestCommitmentReviewPinnedFallbackLimits(t *testing.T) {
+	for _, c := range []struct {
+		name, words string
+		ran         []string
+	}{
+		{"alternate_sign_in_expired_too", "AUTHERR=pi AUTHERR=omp", []string{"pi", "omp"}},
+		{"alternate_cannot_start", "AUTHERR=pi FAILPRE=omp", []string{"pi", "omp"}},
+		{"pinned_cannot_start", "FAILPRE=pi", []string{"pi"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e, rt := workEnvOn(t, []string{"omp", "pi", "claude"}, nil)
+			e.send(owner, "c11", "!use pi")
+			e.replyIn("c11", "This conversation now starts with pi")
+			e.send(owner, "c11", "!work add MEL-51 Review me")
+			e.replyIn("c11", "MEL-51")
+			phase(t, rt, "MEL-51", durable.PhaseWorking)
+			e.send(owner, "c11", "!work report MEL-51 pushed abc "+c.words+" "+say("ACCEPT\nchecked"))
+			end := time.Now().Add(30 * time.Second)
+			for {
+				// The note is set once the review turn ended; its retry waits.
+				st, _ := rt.State("MEL-51")
+				if strings.Contains(st.Note, "supervisor review MEL-51/1/review failed") {
+					break
+				}
+				if st.Phase == durable.PhaseClosed || time.Now().After(end) {
+					t.Fatalf("ran %v, state %+v", enginesRun(e), st)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if got := enginesRun(e); !slices.Equal(got, c.ran) {
+				t.Fatalf("engines run %v, want %v", got, c.ran)
+			}
+			if n := count(t, e.dbPath, `SELECT count(*) FROM turns WHERE chat=? AND state='failed'`, core.ReviewChat("MEL-51")); n != 1 {
+				t.Fatalf("failed review turns %d", n)
+			}
+			if h, _ := e.st.ChatHarness(core.ConvKey{Interface: "fake", Chat: "c11"}); h != "pi" {
+				t.Fatalf("pin %q", h)
+			}
+		})
+	}
+}
+
+// When a review may move to another engine, and to which one.
+func TestReviewFallback(t *testing.T) {
+	const expired = "Your authentication token has expired. Please try signing in again."
+	for _, c := range []struct {
+		name  string
+		order []string
+		edit  func(*turn, *doneEvent)
+		want  string
+	}{
+		{"pinned", []string{"codex", "pi", "claude"}, nil, "codex"},
+		{"pinned_first_in_order", []string{"pi", "codex", "claude"}, nil, "codex"},
+		{"pinned_not_in_order", []string{"codex", "claude"}, nil, "codex"},
+		{"pinned_no_alternate", []string{"pi"}, nil, ""},
+		{"unpinned_next", []string{"codex", "pi", "claude"}, func(t *turn, _ *doneEvent) {
+			t.explicit, t.candidates = false, []string{"codex", "pi", "claude"}
+		}, "claude"},
+		{"unpinned_last_does_not_wrap", []string{"codex", "pi"}, func(t *turn, _ *doneEvent) {
+			t.explicit, t.candidates = false, []string{"codex", "pi"}
+		}, ""},
+		{"tool_started", []string{"codex", "pi"}, func(t *turn, _ *doneEvent) { t.toolStarted = true }, ""},
+		{"answered", []string{"codex", "pi"}, func(_ *turn, d *doneEvent) { d.res.Answer = "partial" }, ""},
+		{"steered", []string{"codex", "pi"}, func(t *turn, _ *doneEvent) { t.steered = 1 }, ""},
+		{"stopped", []string{"codex", "pi"}, func(t *turn, _ *doneEvent) { t.stopped.Store(true) }, ""},
+		{"cancelled", []string{"codex", "pi"}, func(_ *turn, d *doneEvent) { d.res.Cancelled = true }, ""},
+		{"already_fell_back", []string{"codex", "pi"}, func(t *turn, _ *doneEvent) { t.fellBack = true }, ""},
+		{"not_ready", []string{"codex", "pi"}, func(_ *turn, d *doneEvent) { d.harness = "" }, ""},
+		{"other_failure", []string{"codex", "pi"}, func(_ *turn, d *doneEvent) { d.res.Failure = "the socket connection was closed" }, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cv := &conv{r: New(Options{Order: c.order}, nil)}
+			tr := &turn{review: &core.Review{Issue: "MEL-52"}, role: core.RoleOwner, candidates: []string{"pi"}, explicit: true}
+			d := &doneEvent{t: tr, harness: "pi", res: harness.Result{Failure: expired}}
+			if c.edit != nil {
+				c.edit(tr, d)
+			}
+			before := slices.Clone(tr.candidates)
+			next, line, note := cv.fallback(tr, d)
+			if next != c.want || line != "" || (note != "") != (c.want != "") {
+				t.Fatalf("next %q (want %q), line %q, note %q", next, c.want, line, note)
+			}
+			if !slices.Equal(tr.candidates, before) {
+				t.Fatalf("candidates changed to %v", tr.candidates)
+			}
+		})
+	}
 }

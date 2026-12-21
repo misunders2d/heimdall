@@ -86,8 +86,10 @@ func (c *conv) fallback(t *turn, d *doneEvent) (next, line, note string) {
 // engine when its engine's provider sign-in expired before any native tool
 // started: nothing ran, and the same engine would fail every commitment
 // turn until the owner signs in again (2026-12-09: 60 failed turns on one
-// expired Pi sign-in). Nothing is sent to a chat; any other failure ends
-// the turn as before.
+// expired Pi sign-in). A pin (t.explicit) only picks a review's first
+// engine here: the alternate is the first other engine of the configured
+// order, and the only one tried. Nothing is sent to a chat; any other
+// failure ends the turn as before.
 func (c *conv) reviewFallback(t *turn, d *doneEvent) (next, line, note string) {
 	res := d.res
 	if t.fellBack || t.stopped.Load() || d.panicked || d.harness == "" || res.Cancelled || t.steered > 0 ||
@@ -100,11 +102,16 @@ func (c *conv) reviewFallback(t *turn, d *doneEvent) (next, line, note string) {
 	if tool {
 		return "", "", ""
 	}
-	i := slices.Index(t.candidates, d.harness)
-	if i < 0 || i+1 >= len(t.candidates) {
+	if t.explicit {
+		if i := slices.IndexFunc(c.r.opt.Order, func(h string) bool { return h != d.harness }); i >= 0 {
+			next = c.r.opt.Order[i]
+		}
+	} else if i := slices.Index(t.candidates, d.harness); i >= 0 && i+1 < len(t.candidates) {
+		next = t.candidates[i+1]
+	}
+	if next == "" {
 		return "", "", ""
 	}
-	next = t.candidates[i+1]
 	note = "Note from Heimdall: the previous engine (" + d.harness + ") could not sign in to its AI provider and ran no tools. Handle this request from the start."
 	return next, "", note
 }
@@ -127,7 +134,11 @@ func (c *conv) fallBack(ctx context.Context, t *turn, d *doneEvent, next, line, 
 		}
 	}
 	c.r.log.Printf("turn %d in %s: %s did not finish; the turn moves to %s", t.id, c.key, d.harness, next)
-	t.candidates = t.candidates[slices.Index(t.candidates, next):]
+	if i := slices.Index(t.candidates, next); i >= 0 {
+		t.candidates = t.candidates[i:]
+	} else {
+		t.candidates = []string{next} // a pinned review's alternate, never one of its candidates
+	}
 	t.fellBack, t.fallbackNote = true, note
 	t.done, t.ready, t.harness = nil, false, ""
 	t.doneSent.Store(int64(t.attempt - 1)) // the same attempt runs again
