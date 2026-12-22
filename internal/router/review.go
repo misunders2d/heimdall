@@ -655,14 +655,23 @@ func nativeReceipt(calls []harness.NativeCall, b *core.Review) string {
 }
 
 // toolJSON is an MCP tool result's JSON object: structuredContent, or the
-// JSON text of its first text block (Claude content, Pi/Codex result).
+// JSON text of its first text block (Claude content, Pi/Codex result). Pi's
+// structuredContent is itself the server's whole MCP result, so that one is
+// unwrapped too. A result that says it is an error has no object: nil.
 func toolJSON(raw json.RawMessage) json.RawMessage {
 	var r struct {
 		StructuredContent json.RawMessage `json:"structuredContent"`
 		Content           json.RawMessage `json:"content"`
+		IsError           bool            `json:"isError"`
 	}
 	if json.Unmarshal(raw, &r) == nil {
+		if r.IsError {
+			return nil
+		}
 		if len(r.StructuredContent) > 0 && string(r.StructuredContent) != "null" {
+			if isMCPResult(r.StructuredContent) {
+				return toolJSON(r.StructuredContent)
+			}
 			return r.StructuredContent
 		}
 		if len(r.Content) > 0 {
@@ -850,6 +859,28 @@ func parseVerdict(answer string) string {
 	return "malformed answer: no verdict"
 }
 
+// isMCPResult reports whether raw is a whole MCP tool result: a list of
+// typed content blocks and no field but MCP's own. A tool's own object that
+// merely has a content field is not one.
+func isMCPResult(raw json.RawMessage) bool {
+	var fields map[string]json.RawMessage
+	var blocks []struct{ Type string }
+	if json.Unmarshal(raw, &fields) != nil || json.Unmarshal(fields["content"], &blocks) != nil || blocks == nil {
+		return false
+	}
+	for k := range fields {
+		if k != "content" && k != "structuredContent" && k != "isError" && k != "_meta" {
+			return false
+		}
+	}
+	for _, b := range blocks {
+		if b.Type == "" {
+			return false
+		}
+	}
+	return len(blocks) > 0 || len(fields) > 1
+}
+
 // T3 tools whose native results name a child a wake started (hub T3
 // tracking). The MCP server's alias differs between installs (t3, t3-code),
 // so a tool is matched by its own name after the last "__".
@@ -901,7 +932,11 @@ func childOf(n harness.NativeCall) (durable.Child, bool) {
 		TaskID     string `json:"taskId"`
 		Status     string `json:"status"`
 	}
-	_ = json.Unmarshal(toolJSON(n.Result), &v)
+	res := toolJSON(n.Result)
+	if res == nil && len(n.Result) > 0 {
+		return durable.Child{}, false // the result itself says it failed
+	}
+	_ = json.Unmarshal(res, &v)
 	c := durable.Child{Kind: kind, Thread: v.ThreadID, Env: a.EnvironmentID, Run: v.RunID, Task: v.TaskID, Call: n.ID}
 	if kind == "delegate" {
 		c.Thread, c.Run, c.Env, c.Status = v.ChildThreadID, v.ChildRunID, a.Target.EnvironmentID, v.Status

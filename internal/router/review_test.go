@@ -714,6 +714,53 @@ func TestChildOfSendThread(t *testing.T) {
 	}
 }
 
+// piResult is Pi's tool_execution_end result for an MCP call: its
+// structuredContent is the server's whole MCP result. The shape was captured
+// from a live t3_thread_wait nested in codemode (ids replaced); launch and
+// send results built with it are derived from that, not captured.
+func piResult(payload string) string {
+	text, _ := json.Marshal(payload)
+	content := `[{"type":"text","text":` + string(text) + `}]`
+	return `{"content":` + content + `,"details":{"server":"t3","tool":"t3_thread_wait"},"structuredContent":{"content":` + content + `,"structuredContent":` + payload + `,"isError":false}}`
+}
+
+// A T3 call made through Pi is read exactly like the same call made directly.
+func TestPiToolResults(t *testing.T) {
+	child := func(tool, args, result string) string {
+		c, ok := childOf(harness.NativeCall{ID: "call_x|ctc_x/1", Tool: "mcp__t3__" + tool, Args: json.RawMessage(args), Result: json.RawMessage(result)})
+		return fmt.Sprintf("%v %s %s@%s %s", ok, c.Kind, c.Thread, c.Env, c.Run)
+	}
+	wait := func(result string) []harness.NativeCall {
+		return []harness.NativeCall{{Tool: t3WaitTool, Args: json.RawMessage(`{"threadId":"T","environmentId":"E","runId":"run:T:1"}`), Result: json.RawMessage(result)}}
+	}
+	send := `{"threadId":"T","messageId":"message:mcp:c:thread-send:k","runId":"run:T:2","status":"starting","delivery":"queued"}`
+	dispatch := []harness.NativeCall{{Tool: t3SendTool, Args: json.RawMessage(`{"threadId":"T","environmentId":"E","clientRequestId":"k","mode":"queue","message":"m"}`), Result: json.RawMessage(piResult(send))}}
+	b := &core.Review{Worker: "t3:T@E", Run: "run:T:1", Request: "k", Message: "m"}
+	const running = `{"threadId":"T","runId":"run:T:1","status":"running","timedOut":true}`
+	textOnly := `{"content":[],"structuredContent":{"content":[{"type":"text","text":"{\"threadId\":\"T\",\"runId\":\"run:T:2\"}"}]}}`
+	failed := `{"content":[{"type":"text","text":"denied"}],"structuredContent":{"content":[{"type":"text","text":"denied"}],"isError":true}}`
+	for name, c := range map[string][2]string{
+		"launch":           {child("t3_thread_launch", `{}`, piResult(`{"threadId":"T","projectId":"p","runId":"run:T:1"}`)), "true launch T@ run:T:1"},
+		"send":             {child("t3_thread_send", `{"threadId":"T","environmentId":"E"}`, piResult(send)), "true send T@E run:T:2"},
+		"text only":        {child("t3_thread_launch", `{}`, textOnly), "true launch T@ run:T:2"},
+		"failed launch":    {child("t3_thread_launch", `{}`, failed), "false  @ "},
+		"failed send":      {child("t3_thread_send", `{"threadId":"T"}`, failed), "false  @ "},
+		"wait":             {nativeWait(wait(piResult(running)), b), `wait: {"finished":false,"status":"running"}`},
+		"child wait":       {nativeChildWait(wait(piResult(running)), b), `wait: {"run":"run:T:1","status":"running"}`},
+		"dispatch receipt": {nativeReceipt(dispatch, b), dispatchReceipt},
+	} {
+		if !strings.HasPrefix(c[0], c[1]) {
+			t.Errorf("%s: got %q, want %q", name, c[0], c[1])
+		}
+	}
+	// A tool's own object with a content field is not an envelope.
+	for _, own := range []string{`{"content":"text","threadId":"T"}`, `{"content":"text"}`, `{"content":[{"type":"text","text":"{}"}],"threadId":"T"}`, `{"content":[{"id":1}]}`, `{"content":["a"]}`, `{"content":[]}`, `{"content":null,"isError":false}`} {
+		if got := string(toolJSON(json.RawMessage(`{"content":[],"structuredContent":` + own + `}`))); got != own {
+			t.Errorf("own payload %s became %s", own, got)
+		}
+	}
+}
+
 func TestParseWork(t *testing.T) {
 	for in, want := range map[string]string{
 		"REPORT\nDone: invoice sent.":   "work report: Done: invoice sent.",
