@@ -868,7 +868,8 @@ func isT3ChildTool(name string) bool {
 // t3_thread_launch {threadId, projectId, runId|null},
 // delegate_task {taskId, childThreadId|null, remoteChild?{environmentId,
 // threadId}, childRunId|null, status}, t3_thread_send {threadId, runId,
-// taskId?, status}. A failed or denied call started nothing and is skipped;
+// taskId?, status}. A send whose result names no thread went to the thread
+// its own arguments name. A failed or denied call started nothing and is skipped;
 // a result that names no thread is still recorded (unbound, visible).
 // Only ids and statuses are taken; the message is never read.
 func childOf(n harness.NativeCall) (durable.Child, bool) {
@@ -881,6 +882,7 @@ func childOf(n harness.NativeCall) (durable.Child, bool) {
 		return durable.Child{}, false
 	}
 	var a struct {
+		ThreadID      string `json:"threadId"`
 		EnvironmentID string `json:"environmentId"`
 		Target        struct {
 			EnvironmentID string `json:"environmentId"`
@@ -906,6 +908,9 @@ func childOf(n harness.NativeCall) (durable.Child, bool) {
 		if v.RemoteChild != nil {
 			c.Thread, c.Env = v.RemoteChild.ThreadID, v.RemoteChild.EnvironmentID
 		}
+	}
+	if kind == "send" && c.Thread == "" {
+		c.Thread = a.ThreadID
 	}
 	if len(c.Thread) > 512 || strings.ContainsAny(c.Thread+c.Env+c.Run+c.Task, " \t\r\n") {
 		c = durable.Child{Kind: kind, Call: n.ID} // not a T3 id: unbound

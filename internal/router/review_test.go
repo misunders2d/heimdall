@@ -685,6 +685,35 @@ func TestWakeRecordsT3Children(t *testing.T) {
 	}
 }
 
+// A send whose result names no thread is bound to the thread in its own
+// arguments, in the environment they name; the result's thread wins, other
+// kinds never fall back, and an id that is not a T3 id stays unbound.
+func TestChildOfSendThread(t *testing.T) {
+	long, _ := json.Marshal(map[string]string{"threadId": strings.Repeat("x", 513)})
+	for name, c := range map[string]struct {
+		tool, args, result string
+		failed             bool
+		want               durable.Child
+		skip               bool
+	}{
+		"run only":          {tool: "t3_thread_send", args: `{"threadId":"T"}`, result: `{"runId":"r"}`, want: durable.Child{Kind: "send", Thread: "T", Run: "r", Call: "c1"}},
+		"run only, remote":  {tool: "t3_thread_send", args: `{"threadId":"T","environmentId":"env-R"}`, result: `{"runId":"r"}`, want: durable.Child{Kind: "send", Thread: "T", Env: "env-R", Run: "r", Call: "c1"}},
+		"result wins":       {tool: "t3_thread_send", args: `{"threadId":"T","environmentId":"env-R"}`, result: `{"threadId":"T2","runId":"r"}`, want: durable.Child{Kind: "send", Thread: "T2", Env: "env-R", Run: "r", Call: "c1"}},
+		"space in argument": {tool: "t3_thread_send", args: `{"threadId":"not an id"}`, result: `{"runId":"r"}`, want: durable.Child{Kind: "send", Call: "c1"}},
+		"long argument":     {tool: "t3_thread_send", args: string(long), result: `{"runId":"r"}`, want: durable.Child{Kind: "send", Call: "c1"}},
+		"launch":            {tool: "t3_thread_launch", args: `{"threadId":"T"}`, result: `{"runId":"r"}`, want: durable.Child{Kind: "launch", Run: "r", Call: "c1"}},
+		"delegate":          {tool: "delegate_task", args: `{"threadId":"T"}`, result: `{"taskId":"k"}`, want: durable.Child{Kind: "delegate", Task: "k", Call: "c1"}},
+		"failed":            {tool: "t3_thread_send", args: `{"threadId":"T"}`, result: `"denied"`, failed: true, skip: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, ok := childOf(harness.NativeCall{ID: "c1", Tool: "mcp__t3__" + c.tool, Args: json.RawMessage(c.args), Result: json.RawMessage(c.result), Error: c.failed})
+			if ok == c.skip || got != c.want {
+				t.Fatalf("got %+v %v, want %+v", got, ok, c.want)
+			}
+		})
+	}
+}
+
 func TestParseWork(t *testing.T) {
 	for in, want := range map[string]string{
 		"REPORT\nDone: invoice sent.":   "work report: Done: invoice sent.",
