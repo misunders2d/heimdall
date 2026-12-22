@@ -395,8 +395,9 @@ live only in model text. With `durable.t3_tracking`:
   message (the watcher's recorded reads too). A child with a thread and a
   run is one row per (thread, environment, run); any other (no run, or no
   thread) is one row per delegated task id, else per native call id. A failed or denied call started
-  nothing and is skipped; a result naming no thread is recorded as
-  *unbound* (visible, with its delegated task id).
+  nothing and is skipped; a send whose result names no thread is bound to
+  the `threadId` of its own arguments; any other result naming no thread is
+  recorded as *unbound* (visible, with its delegated task id).
 - **Shown.** Every later wake prompt and `!work show` list the newest 50,
   oldest first, saying how many older ones are left out.
 - **Watched.** A child on this host (no `environmentId`, `t3_command` set)

@@ -173,6 +173,9 @@ func TestPiToolResultSignIn(t *testing.T) {
 // and nothing is decoded when the sink is off.
 func TestNativeCallsDecoded(t *testing.T) {
 	const name = "mcp__t3__t3_thread_send"
+	// Pi's shape for an MCP call: structuredContent is the server's whole MCP
+	// result. Derived from a captured nested t3_thread_wait, with a send's payload.
+	const piResult = `{"content":[{"type":"text","text":"{\"threadId\":\"T\",\"runId\":\"r\"}"}],"details":{"server":"t3","tool":"t3_thread_send"},"structuredContent":{"content":[{"type":"text","text":"{\"threadId\":\"T\",\"runId\":\"r\"}"}],"structuredContent":{"threadId":"T","runId":"r"},"isError":false}}`
 	var got []NativeCall
 	sink := &NativeCalls{Tools: []string{name}, Done: func(n NativeCall) { got = append(got, n) }}
 	streams := map[string][]string{
@@ -180,7 +183,7 @@ func TestNativeCallsDecoded(t *testing.T) {
 			`{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"ls"}}`,
 			`{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","result":{"content":[{"type":"text","text":"x"}]},"isError":false}`,
 			`{"type":"tool_execution_start","toolCallId":"c2/1","parentToolCallId":"c2","toolName":"` + name + `","args":{"threadId":"T"}}`,
-			`{"type":"tool_execution_end","toolCallId":"c2/1","parentToolCallId":"c2","toolName":"` + name + `","result":{"content":[{"type":"text","text":"{\"runId\":\"r\"}"}]},"isError":false}`,
+			`{"type":"tool_execution_end","toolCallId":"c2/1","parentToolCallId":"c2","toolName":"` + name + `","result":` + piResult + `,"isError":false}`,
 			`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"` + name + ` {\"runId\":\"fake\"}"}}`,
 		},
 		"claude": {
@@ -204,6 +207,9 @@ func TestNativeCallsDecoded(t *testing.T) {
 	for _, n := range got {
 		if n.Tool != name || string(n.Args) != `{"threadId":"T"}` {
 			t.Fatalf("%+v", n)
+		}
+		if n.ID == "c2/1" && string(n.Result) != piResult {
+			t.Fatalf("pi result %s", n.Result)
 		}
 	}
 	var off progressTracker
