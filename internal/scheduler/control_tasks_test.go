@@ -14,6 +14,17 @@ import (
 	"github.com/misunders2d/heimdall/internal/durable"
 )
 
+// askAssistant asks on the first wake, then reports.
+type askAssistant struct{ wakeAssistant }
+
+func (a *askAssistant) Work(ctx context.Context, q durable.WorkRequest) (durable.WorkResult, error) {
+	res, err := a.wakeAssistant.Work(ctx, q)
+	if res.Wait > 0 {
+		res = durable.WorkResult{Turn: 1, Ask: "Blue or red?"}
+	}
+	return res, err
+}
+
 // tasksAssistant answers each wake by key: WAIT, then REPORT.
 type tasksAssistant struct {
 	mu   sync.Mutex
@@ -238,5 +249,97 @@ func TestControlTaskWake(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "action task_wake refused"); n != 5 || strings.Contains(logs.String(), boss.Key()) {
 		t.Fatalf("refusal log %q", logs.String())
+	}
+}
+
+// task_answer takes an issue id and request_id only, and only from the
+// owner's own live private chat turn: no scheduled, employee, group, T3,
+// external or worker-made caller, and none whose message cannot be read.
+// The words are the caller's stored message, once per request.
+func TestControlTaskAnswer(t *testing.T) {
+	r, c := controlRig(t)
+	var logs bytes.Buffer
+	r.s.log = log.New(&logs, "", 0)
+	ctx := context.Background()
+	a := &askAssistant{}
+	work, err := durable.Open(durable.Options{Path: filepath.Join(t.TempDir(), "durable.db"), Outbox: r.st, Assistant: a, Silence: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := work.Launch(); err != nil {
+		t.Fatal(err)
+	}
+	defer work.Close()
+	r.s.Tasks = func(who Caller, action, issue, title, requestID string) (string, bool) {
+		return work.Task(durable.Caller{Principal: who.Principal, Role: who.Role, Conv: who.Conv, Live: who.Job == "", Private: who.Private, Origin: who.Registered, Answer: who.Answer}, action, issue, title, requestID)
+	}
+	words := func(time.Time) (string, string, error) { return "telegram:1:m1", "blue, matte", nil }
+	live := Caller{Principal: boss, Role: core.RoleOwner, Conv: bossDM, Private: true, Answer: words}
+	if got := c.execute(ctx, 1234, ControlRequest{Action: "task_add", ID: "MEL-420", Title: "Pick a color", RequestID: "add"}, live); !got.Changed {
+		t.Fatalf("%+v", got)
+	}
+	phase := func(want string) {
+		t.Helper()
+		for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			st, err := work.State("MEL-420")
+			if err == nil && st.Phase == want {
+				return
+			}
+			// The question is delivered by the test: nothing else sends here.
+			for _, out := range r.sent() {
+				_ = r.st.Sent(out.ID)
+			}
+			if time.Now().After(end) {
+				t.Fatalf("never %s: %+v %v", want, st, err)
+			}
+		}
+	}
+	phase(durable.PhaseAsking)
+	for _, action := range []string{"task_list", "task_show"} {
+		req := ControlRequest{Action: action}
+		if action == "task_show" {
+			req.ID = "MEL-420"
+		}
+		if got := c.execute(ctx, 1234, req, live); !strings.Contains(got.Reply, "Blue or red?") {
+			t.Fatalf("%s: %+v", action, got)
+		}
+	}
+	answer := ControlRequest{Action: "task_answer", ID: "MEL-420", RequestID: "a1"}
+	change := func(f func(*Caller)) Caller { who := live; f(&who); return who }
+	logs.Reset()
+	for name, tc := range map[string]struct {
+		req ControlRequest
+		who Caller
+	}{
+		"scheduled": {answer, Caller{Principal: boss, Role: core.RoleOwner, Conv: team, Job: "j1", Run: 1, Answer: words}},
+		"employee":  {answer, change(func(w *Caller) { w.Role = core.RoleEmployee })},
+		"group":     {answer, change(func(w *Caller) { w.Private = false })},
+		"T3":        {answer, change(func(w *Caller) { w.External, w.Registered = trustedT3, trustedT3 })},
+		"external":  {answer, change(func(w *Caller) { w.External = "launcher" })},
+		"no turn":   {answer, change(func(w *Caller) { w.Answer = nil })},
+		"text":      {ControlRequest{Action: "task_answer", ID: "MEL-420", Title: "red", RequestID: "a2"}, live},
+		"no id":     {ControlRequest{Action: "task_answer", RequestID: "a3"}, live},
+		"no req":    {ControlRequest{Action: "task_answer", ID: "MEL-420"}, live},
+		"unknown":   {ControlRequest{Action: "task_answer", ID: "MEL-999", RequestID: "a4"}, live},
+	} {
+		if res := c.execute(ctx, 1234, tc.req, tc.who); res.Changed || res.Error+res.Reply == "" {
+			t.Fatalf("%s: %+v", name, res)
+		}
+	}
+	if s := logs.String(); strings.Contains(s, "matte") || strings.Contains(s, boss.Key()) {
+		t.Fatalf("refusal log %q", s)
+	}
+	phase(durable.PhaseAsking)
+
+	got := c.execute(ctx, 1234, answer, live)
+	if !got.Changed || got.Reply != "Got it, passed to MEL-420." {
+		t.Fatalf("%+v", got)
+	}
+	phase(durable.PhaseReported)
+	if again := c.execute(ctx, 1234, answer, live); again != got || a.count("MEL-420") != 2 {
+		t.Fatalf("repeated request %+v, wakes %d", again, a.count("MEL-420"))
+	}
+	if late := c.execute(ctx, 1234, ControlRequest{Action: "task_answer", ID: "MEL-420", RequestID: "a5"}, live); late.Changed || !strings.Contains(late.Reply+late.Error, "no open question") {
+		t.Fatalf("no question open: %+v", late)
 	}
 }

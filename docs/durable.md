@@ -184,7 +184,7 @@ before any repeat. Platform delivery is at least once.
 !work [list] | !work show ISSUE | !work help
 !work add ISSUE [worker=REF] [resource=NAME] [gate=git:/repo]... title [| next: …]
 !work report ISSUE evidence… | !work accept ISSUE | !work reject ISSUE reason…
-!work retry ISSUE | !work pause ISSUE | !work resume ISSUE | !work close ISSUE [note]
+!work retry ISSUE [text for the next wake] | !work pause ISSUE | !work resume ISSUE | !work close ISSUE [note]
 ```
 
 The caller is the router's verified ingress caller, the same one `!job`
@@ -261,7 +261,8 @@ attempt are revalidated as the turn starts and ends.
 The answer is either `REPORT` then the evidence, which goes through the
 gates, the supervisor review or the owner verdict (never accepted by the
 wake), or `WAIT <1m..168h>` then the next action: DBOS waits durably,
-holding no compute, and a restart resumes the wait.
+holding no compute, and a restart resumes the wait; or `ASK` then one
+question for the owner ("Asking the owner").
 
 **Wake rules** (patch `wake-rules-v2`; tasks started before it keep the old
 path, holding until `!work retry`, which moves them onto these rules). A wake
@@ -284,7 +285,41 @@ Task "<title>" (<id>) needs you: <reason>. Reply "!work retry <id>" or "!work cl
 
 sent once per stop under a fixed key; a failed send never stops the task
 again. A stopped wake may have acted: the owner checks its effects before
-`!work retry`.
+`!work retry`. Text after `!work retry ISSUE` goes to the next wake as
+written.
+
+**Asking the owner (`ASK`).** For a decision or fact only the owner has, an
+OK before a risky step included. Not for Slack watch tasks or reviews: there
+it is a malformed answer, as is an empty question or one over 1500
+characters. The owner gets one message in the private chat (effect key
+`ISSUE/ask/<attempt>/<wake>`, failover as any notice; on Slack at the DM's
+top level, so it has its own thread) and no reminder. The task waits in phase
+`waiting_for_owner`, without a timer and across restarts.
+- *Answer by reply:* a Telegram reply to that message or a Slack message in
+  its thread, or the same at a failover copy: plain text from the task's
+  verified creator, still an owner, in that private chat. It goes to the task
+  as written, starts no turn and is acknowledged. Anything else there keeps
+  its usual meaning: `!` commands, stop words, a message with a file, a
+  forward, a reply to a question already answered or closed.
+- *Answer in ordinary chat:* the control action `task_answer` (issue id and
+  `request_id`, no text) from the creator's live private turn. Heimdall reads
+  the owner's stored messages of that turn sent since the question; an engine
+  cannot supply the words. Scheduled, wake, review, employee, external and T3
+  callers are refused.
+- *Once:* the first answer to a question is committed with its DBOS event in
+  one transaction, under the question's ID; a redelivery changes nothing and
+  an answer never reaches another question. Every wake until the next valid
+  `REPORT` or `WAIT` gets the question and the answer; it allows only what it
+  says.
+- *Meanwhile:* `!work show`, `!work list`, `task_show` and `task_list` show
+  the question (its text in the private chat only). Close, pause and resume work as usual; a paused task gets the
+  answer after resume; `!work retry` goes on without one (its text is passed
+  on). `task_wake` answers "waiting for the owner's answer" and a finished
+  T3 child's wake waits.
+- *Cap:* 10 questions per attempt, then the task stops like at the other caps.
+- *Limit:* the platform's message ID is stored right after the send. A crash
+  between the two leaves a message whose reply is ordinary chat; use
+  `task_answer` there.
 
 **Wake now (`task_wake`, MEL-785).** A `WAIT` no longer has to run out
 when the work it waits for is done: the scheduler control action
@@ -597,6 +632,15 @@ version.
     no longer matches its history and DBOS marks it failed
     (`UnexpectedStep`). Before rolling back, close the held watch tasks
     (`!work list`, `!work close`).
+- `ASK` and retry text need no patch: no recorded history holds an `ASK`
+  result, and retry text only changes a later wake's input, which DBOS does
+  not compare on replay (checked by opening a database recorded by 15ddf47).
+  No table changed: the claim is a row in `heimdall_dispatch_claims`,
+  message IDs are in the outbound row's `extra`. Rollback limit to 15ddf47:
+  a task that has asked a question, answered or not, no longer matches its
+  history there and DBOS marks it failed (`UnexpectedStep`). Before rolling
+  back, let those tasks finish or `!work close` them. Tasks that never asked
+  are unaffected.
 - `wake-rules-v2` is such a patch: workflows started before it keep the old
   hold-until-retry path until `!work retry` moves them onto the wake rules.
 
