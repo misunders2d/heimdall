@@ -67,9 +67,10 @@ empty for a new request. Unknown fields are refused. The reply is
 | Result | Status | Meaning |
 |---|---|---|
 | `ready` | 200 | `GET` only |
-| `received` | 200 | stored; for a request, its row was found in the inbox |
+| `received` | 200 | stored, and its copy is queued; for a request, its row was found in the inbox |
 | `refused` | 422 | his to change: empty, too long, a chat command, a bare yes or no, a sign-in link |
 | `closed` | 409 | the question takes no answer any more |
+| `unfinished` | 503 | taken, but its copy could not be queued; sending again adds the copy and runs nothing twice |
 | `denied` | 403 | one of the checks 1–4 failed |
 | `unavailable` | 503 | starting, no private chat, not an owner now, or not stored |
 

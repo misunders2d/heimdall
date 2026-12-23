@@ -225,6 +225,14 @@ func TestPageRefusals(t *testing.T) {
 	}
 	code, got := pageCall(p.socket, http.MethodPut, pageBodyOf(id, "x", ""), nil)
 	p.want(422, "refused", "", code, got)
+	// A sign-in code is stored nowhere, in an answer neither.
+	const callback = "http://localhost:1455/callback?code=SECRETCODE&state=abc"
+	for _, text := range []string{callback, "here it is: " + callback} {
+		for _, question := range []string{"", "MEL-1/ask/1/1"} {
+			code, got := p.post(id, text, question)
+			p.want(422, "refused", "Sign-in links", code, got)
+		}
+	}
 	// No durable tasks here: an answer is unavailable, never "sent".
 	code, got = p.post(id, "blue", "MEL-1/ask/1/1")
 	p.want(503, "unavailable", "", code, got)
@@ -266,6 +274,11 @@ func TestPageReceivedMeansStored(t *testing.T) {
 	if _, _, err := e.st.AddInbound(row); err != nil { // stored, then the process died
 		t.Fatal(err)
 	}
+	// Without its copy it is not called received; the retry adds the copy.
+	exec(t, db, `CREATE TRIGGER full BEFORE INSERT ON outbound BEGIN SELECT RAISE(ABORT,'disk full'); END`)
+	code, got = p.post(id, text, "")
+	p.want(503, "unfinished", "it will not run twice", code, got)
+	exec(t, db, `DROP TRIGGER full`)
 	for range 2 {
 		code, got = p.post(id, text, "")
 		p.want(200, "received", "The answer comes in Telegram", code, got)

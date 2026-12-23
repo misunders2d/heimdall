@@ -60,7 +60,8 @@ type pageRequest struct {
 }
 
 // pageReply: Result is ready, received, refused (his to change), closed (the
-// question takes no answer), denied or unavailable; Message is for him.
+// question takes no answer), unfinished (taken, its copy is not), denied or
+// unavailable; Message is for him.
 type pageReply struct {
 	Result  string `json:"result"`
 	Message string `json:"message,omitempty"`
@@ -195,6 +196,9 @@ func (p *page) serve(w http.ResponseWriter, req *http.Request) (int, pageReply) 
 		return refuse("Write something first.")
 	case utf8.RuneCountInString(in.Text) > pageText:
 		return refuse(fmt.Sprintf("That is too long: up to %d characters fit.", pageText))
+	case core.RedactMCPCallbacks(in.Text) != in.Text:
+		// Its code is never stored or shown to a model, in an answer either.
+		return refuse("Sign-in links work only in Telegram. Send it to Bezos there.")
 	}
 	// The text is part of the key: other words are never taken for a repeat.
 	sum := sha256.Sum256([]byte(in.ID + "\x00" + in.Text))
@@ -218,8 +222,7 @@ func (p *page) serve(w http.ResponseWriter, req *http.Request) (int, pageReply) 
 	if err != nil || !ok {
 		return down("request not stored", err)
 	}
-	p.show(who, id, "From your command center:\n\n"+in.Text)
-	return http.StatusOK, pageReply{Result: "received", Message: "Received. The answer comes in Telegram."}
+	return p.show(who, id, "From your command center:\n\n"+in.Text, "Received. The answer comes in Telegram.")
 }
 
 var pageID = regexp.MustCompile(`^[A-Za-z0-9-]{16,64}$`)
@@ -240,7 +243,7 @@ func (p *page) owner() (store.PrivateChat, error) {
 }
 
 // chatOnly says why text is no new request: alone in the chat it would
-// control Heimdall, answer a waiting draft or finish a sign-in.
+// control Heimdall or answer a waiting draft.
 func chatOnly(text string) string {
 	cmd, bare := parseCommand(text), strings.TrimPrefix(strings.TrimSpace(text), "/")
 	switch {
@@ -248,8 +251,6 @@ func chatOnly(text string) string {
 		return "That is a chat command. Send it to Bezos in Telegram, or say here in a sentence what you want."
 	case scheduler.IsBareAnswer(text):
 		return "Too short to know what it answers. Use the question's own card, reply in Telegram, or write a full sentence here."
-	case core.MCPCallback(text) || core.GoogleCallback(text) || core.RedactMCPCallbacks(text) != text:
-		return "Sign-in links work only in Telegram. Send it to Bezos there."
 	}
 	return ""
 }
@@ -275,17 +276,17 @@ func (p *page) answer(who store.PrivateChat, in pageRequest, id string, down fun
 		}
 		return http.StatusConflict, pageReply{Result: "closed", Message: why}
 	}
-	p.show(who, id, "Your answer to "+issue+" from your command center:\n\n"+in.Text)
-	return http.StatusOK, pageReply{Result: "received", Message: reply}
+	return p.show(who, id, "Your answer to "+issue+" from your command center:\n\n"+in.Text, reply)
 }
 
 // show puts a copy of what was taken in his own chat, once per message, so
-// nothing can be sent as him unseen. After a crash in between, the page's
-// retry adds it.
-func (p *page) show(who store.PrivateChat, id, text string) {
+// nothing can be sent as him unseen, and only then says received. After a
+// failure or a crash in between, the page's retry adds it.
+func (p *page) show(who store.PrivateChat, id, text, received string) (int, pageReply) {
 	if _, err := p.r.store.EnqueueEffect(id, core.Outbound{Conv: who.Conv, Text: p.r.scrub(text), PrivateTo: who.Principal.Key()}); err != nil {
 		p.r.log.Printf("owner page: copy not queued: %v", err)
-		return
+		return http.StatusServiceUnavailable, pageReply{Result: "unfinished", Message: "Heimdall has your text but could not put its copy in Telegram. Send it again; it will not run twice."}
 	}
 	p.r.wake(who.Conv.Interface)
+	return http.StatusOK, pageReply{Result: "received", Message: received}
 }
