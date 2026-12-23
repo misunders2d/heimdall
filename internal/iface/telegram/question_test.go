@@ -40,6 +40,13 @@ func TestReplyToBotNamed(t *testing.T) {
 			m["forward_origin"] = map[string]any{"type": "user", "date": 1700000000, "sender_user": map[string]any{"id": 9, "first_name": "S"}}
 		}), ""},
 		{"with a picture", reply(7, 42, "private", botID, func(m map[string]any) { delete(m, "text"); m["caption"], m["photo"] = "Blue", photo }), ""},
+		{"with a URL", reply(8, 42, "private", botID, func(m map[string]any) {
+			m["text"], m["entities"] = "Like https://example.com/blue", []any{map[string]any{"type": "url", "offset": 5, "length": 24}}
+			m["link_preview_options"] = map[string]any{"url": "https://example.com/blue"}
+		}), "500"},
+		{"with a hidden link", reply(9, 42, "private", botID, func(m map[string]any) {
+			m["entities"] = []any{map[string]any{"type": "text_link", "offset": 0, "length": 4, "url": "https://example.com/blue"}}
+		}), ""},
 	}
 	var logs syncBuffer
 	i := newIface(t, api.srv.URL, botName, &logs)

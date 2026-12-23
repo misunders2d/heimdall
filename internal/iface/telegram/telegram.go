@@ -472,7 +472,7 @@ func (t *Interface) admit(u update) (core.Inbound, *message, bool, error) {
 	if m.IsTopicMessage && m.MessageThreadID != 0 {
 		in.Conv.Thread = strconv.FormatInt(m.MessageThreadID, 10)
 	}
-	if private && m.ForwardOrigin == nil && own == "" && m.MediaGroupID == "" && replied != nil && replied.From != nil && replied.From.ID == t.botID {
+	if private && m.ForwardOrigin == nil && plainText(m) && replied != nil && replied.From != nil && replied.From.ID == t.botID {
 		in.ReplyToBot = strconv.FormatInt(replied.MessageID, 10)
 	}
 	if err := in.Validate(); err != nil {

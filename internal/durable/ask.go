@@ -156,8 +156,9 @@ func (r *Runtime) answerOpen(c Caller, issue string) (string, bool) {
 	if err != nil || st.Phase != PhaseAsking {
 		return issue + ": no open question.", false
 	}
-	// Chat platforms stamp messages in whole seconds.
-	from, text, err := c.Answer(st.Since.Truncate(time.Second))
+	// Never rounded down: words from before the question are no answer. A
+	// platform that stamps whole seconds can only make a message look older.
+	from, text, err := c.Answer(st.Since)
 	if err != nil {
 		return issue + ": " + err.Error(), false
 	}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -313,6 +314,13 @@ func contentContext(m *message) string {
 		lines = append(lines, "[Media spoiler]")
 	}
 	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// plainText reports whether m's text is all there is to m: no attachment and
+// no link hidden behind other words. A URL written out is text.
+func plainText(m *message) bool {
+	return m.Text != "" && m.MediaGroupID == "" && len(allMedia(&m.media)) == 0 &&
+		!slices.ContainsFunc(m.Entities, func(e entity) bool { return e.Type == "text_link" })
 }
 
 func or(s, fallback string) string {

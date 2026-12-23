@@ -21,10 +21,17 @@ func TestThreadReplyNamesItsRoot(t *testing.T) {
 		want                        string
 	}{
 		"thread reply": {"D1", "im", "Blue", "999.000001", nil, "999.000001"},
-		"top level":    {"D1", "im", "Blue", "", nil, ""},
-		"thread root":  {"D1", "im", "Blue", "", func(m *eventMessage) { m.ThreadTS = m.TS }, ""},
-		"channel":      {"C1", "channel", "<@Ubot> Blue", "999.000001", nil, ""},
-		"a file":       {"D1", "im", "Blue", "999.000001", func(m *eventMessage) { m.Subtype, m.Files = "file_share", []slackFile{{ID: "F1", Name: "a.txt"}} }, ""},
+		"formatted, with a URL": {"D1", "im", "*Blue* &amp; like <https://example.com/blue>", "999.000001", func(m *eventMessage) {
+			m.Blocks = []any{map[string]any{"type": "rich_text", "elements": []any{map[string]any{"type": "rich_text_section", "elements": []any{
+				map[string]any{"type": "text", "text": "Blue", "style": map[string]any{"bold": true}},
+				map[string]any{"type": "text", "text": " & like "},
+				map[string]any{"type": "link", "url": "https://example.com/blue"},
+			}}}}}
+		}, "999.000001"},
+		"top level":   {"D1", "im", "Blue", "", nil, ""},
+		"thread root": {"D1", "im", "Blue", "", func(m *eventMessage) { m.ThreadTS = m.TS }, ""},
+		"channel":     {"C1", "channel", "<@Ubot> Blue", "999.000001", nil, ""},
+		"a file":      {"D1", "im", "Blue", "999.000001", func(m *eventMessage) { m.Subtype, m.Files = "file_share", []slackFile{{ID: "F1", Name: "a.txt"}} }, ""},
 		"a shared message": {"D1", "im", "Blue", "999.000001", func(m *eventMessage) {
 			m.Attachments = []any{map[string]any{"is_msg_unfurl": true, "is_share": true, "text": "someone else's words", "author_name": "S"}}
 		}, ""},

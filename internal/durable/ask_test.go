@@ -403,7 +403,7 @@ func TestTaskAnswer(t *testing.T) {
 		t.Fatal(got)
 	}
 	c.Answer = func(since time.Time) (string, string, error) {
-		if since.After(asked) || asked.Sub(since) >= time.Second {
+		if !since.Equal(asked) { // not even earlier in the same second
 			t.Errorf("since %s, asked %s", since, asked)
 		}
 		return "", "", errors.New("nothing written")

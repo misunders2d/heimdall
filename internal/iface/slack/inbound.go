@@ -191,7 +191,9 @@ func (s *Slack) process(ctx context.Context, e store.InterfaceEvent, accept func
 		in.SlackPrivateOwnerVerified = s.privateOwner(ctx, m, principal)
 		in.SlackReadVerified = in.SlackPrivateOwnerVerified && s.opt.OwnerSlackEnabled
 	}
-	if private && !conversationWork && m.ThreadTS != "" && m.ThreadTS != m.TS && embedded == "" && len(m.Files) == 0 {
+	// Blocks repeat the person's own text (links, bold): only an attachment
+	// or a file is more than their words.
+	if private && !conversationWork && m.ThreadTS != "" && m.ThreadTS != m.TS && text != "" && len(m.Attachments) == 0 && len(m.Files) == 0 {
 		in.ReplyToBot = m.ThreadTS
 	}
 	in.Text = hideOAuth(commandText)
