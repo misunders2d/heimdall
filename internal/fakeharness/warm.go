@@ -175,6 +175,10 @@ func (f *fake) warm() {
 			}
 		}
 		answer := fmt.Sprintf("pid=%d turn=%d %s", os.Getpid(), turn, text)
+		if os.Getenv("FAKE_WARM_SAY") == "1" && (strings.Contains(text, "CONTROL=") || strings.Contains(text, "SAY=")) {
+			f.prompt = text // CONTROL= and SAY= as in one-shot mode
+			answer = f.answer()
+		}
 		if strings.Contains(text, "DUPLICATE_TAG") {
 			answer += "\n\n— " + f.name
 		}

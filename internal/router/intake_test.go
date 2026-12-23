@@ -48,7 +48,7 @@ func intakeStart(t *testing.T, e *env, durablePath, ctlDir string) (rt *durable.
 	e.st, e.f = st, newFakeIface()
 	jobs := scheduler.New(*e.sched, st, e.opt.Access, e.opt.Log)
 	jobs.Tasks = func(who scheduler.Caller, action, issue, title, requestID string) (string, bool) {
-		return rt.Task(durable.Caller{Principal: who.Principal, Role: who.Role, Conv: who.Conv, Live: who.Job == "", Private: who.Private, OAuthActor: who.OAuthActor, OAuthInstallation: who.OAuthInstallation}, action, issue, title, requestID)
+		return rt.Task(durable.Caller{Principal: who.Principal, Role: who.Role, Conv: who.Conv, Live: who.Job == "", Private: who.Private, OAuthActor: who.OAuthActor, OAuthInstallation: who.OAuthInstallation, Answer: who.Answer}, action, issue, title, requestID)
 	}
 	jobs.TaskIntake = true
 	e.opt.Jobs, e.opt.Work = jobs, rt

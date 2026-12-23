@@ -214,11 +214,12 @@ type inExtra struct {
 	Group             string             `json:"group,omitempty"`
 	Run               *core.ScheduledRun `json:"run,omitempty"`
 	Review            *core.Review       `json:"review,omitempty"`
+	ReplyToBot        string             `json:"reply_to_bot,omitempty"`
 }
 
 func inExtraOf(in core.Inbound) (string, error) {
-	x := inExtra{MCPControl: in.MCPControl, SlackReadVerified: in.SlackReadVerified, SlackOwnerTag: in.SlackOwnerTag, OAuthActor: in.OAuthActor, OAuthInstallation: in.OAuthInstallation, ControlIngress: in.ControlIngress, InterfaceReply: in.InterfaceReply, Context: in.Context, Attachments: in.Attachments, Group: in.Group, Run: in.Run, Review: in.Review}
-	if !x.MCPControl && !x.SlackReadVerified && !x.SlackOwnerTag && x.OAuthActor == "" && x.OAuthInstallation == "" && x.ControlIngress == 0 && x.InterfaceReply == "" && x.Context == "" && len(x.Attachments) == 0 && x.Group == "" && x.Run == nil && x.Review == nil {
+	x := inExtra{MCPControl: in.MCPControl, SlackReadVerified: in.SlackReadVerified, SlackOwnerTag: in.SlackOwnerTag, OAuthActor: in.OAuthActor, OAuthInstallation: in.OAuthInstallation, ControlIngress: in.ControlIngress, InterfaceReply: in.InterfaceReply, Context: in.Context, Attachments: in.Attachments, Group: in.Group, Run: in.Run, Review: in.Review, ReplyToBot: in.ReplyToBot}
+	if !x.MCPControl && !x.SlackReadVerified && !x.SlackOwnerTag && x.OAuthActor == "" && x.OAuthInstallation == "" && x.ControlIngress == 0 && x.InterfaceReply == "" && x.Context == "" && len(x.Attachments) == 0 && x.Group == "" && x.Run == nil && x.Review == nil && x.ReplyToBot == "" {
 		return "", nil
 	}
 	b, err := json.Marshal(x)
@@ -230,7 +231,7 @@ func (x inExtra) apply(in *core.Inbound) {
 	in.OAuthActor, in.OAuthInstallation = x.OAuthActor, x.OAuthInstallation
 	in.ControlIngress = x.ControlIngress
 	in.Context, in.Attachments, in.Group, in.InterfaceReply = x.Context, x.Attachments, x.Group, x.InterfaceReply
-	in.Run, in.Review = x.Run, x.Review
+	in.Run, in.Review, in.ReplyToBot = x.Run, x.Review, x.ReplyToBot
 	if in.From.Platform == core.PlatformSlack {
 		in.From.SlackUserID = slackMember(x.OAuthActor)
 	}
@@ -265,14 +266,15 @@ type outExtra struct {
 	FailoverTeam   string   `json:"failover_team,omitempty"`
 	Tried          []string `json:"tried,omitempty"`
 	PrivateTo      string   `json:"private_to,omitempty"` // core.Outbound's
+	Question       string   `json:"question,omitempty"`   // core.Outbound's; its messages' IDs are "sent_ids", in SQL only (SentAs)
 }
 
 func outExtraOf(out core.Outbound, job string) (string, error) {
-	x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, SlackOwnerMention: out.SlackOwnerMention, SlackOwnerTag: out.SlackOwnerTag, SlackWatch: out.SlackWatch, Failover: out.Failover, FailoverMember: out.FailoverMember, FailoverTeam: out.FailoverTeam, Tried: out.Tried, PrivateTo: out.PrivateTo}
+	x := outExtra{Window: out.Window, TurnID: out.TurnID, Formatted: out.Formatted, Reactions: out.Reactions, File: out.File, SlackOwnerMention: out.SlackOwnerMention, SlackOwnerTag: out.SlackOwnerTag, SlackWatch: out.SlackWatch, Failover: out.Failover, FailoverMember: out.FailoverMember, FailoverTeam: out.FailoverTeam, Tried: out.Tried, PrivateTo: out.PrivateTo, Question: out.Question}
 	if x.TurnID == 0 {
 		x.JobID = job
 	}
-	if x.Window == nil && x.TurnID == 0 && !x.Formatted && len(x.Reactions) == 0 && x.File == nil && x.SlackOwnerMention == "" && !x.SlackOwnerTag && x.JobID == "" && x.Failover == "" && x.PrivateTo == "" {
+	if x.Window == nil && x.TurnID == 0 && !x.Formatted && len(x.Reactions) == 0 && x.File == nil && x.SlackOwnerMention == "" && !x.SlackOwnerTag && x.JobID == "" && x.Failover == "" && x.PrivateTo == "" && x.Question == "" {
 		return "", nil
 	}
 	b, err := json.Marshal(x)
@@ -284,7 +286,7 @@ func (x outExtra) apply(out *core.Outbound) {
 	out.SlackOwnerMention, out.SlackOwnerTag = x.SlackOwnerMention, x.SlackOwnerTag
 	out.SlackWatch = x.SlackWatch
 	out.FailoverMember, out.FailoverTeam = x.FailoverMember, x.FailoverTeam
-	out.Failover, out.Tried, out.PrivateTo = x.Failover, x.Tried, x.PrivateTo
+	out.Failover, out.Tried, out.PrivateTo, out.Question = x.Failover, x.Tried, x.PrivateTo, x.Question
 	out.Formatted, out.Reactions, out.File, out.TurnID = x.Formatted, x.Reactions, x.File, x.TurnID
 }
 

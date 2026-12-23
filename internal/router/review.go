@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/misunders2d/heimdall/internal/core"
 	"github.com/misunders2d/heimdall/internal/durable"
@@ -52,8 +53,8 @@ func (r *Router) Review(ctx context.Context, q durable.ReviewRequest) (durable.R
 // conversation, with the creator's verified native OAuth actor from
 // admission, so the assistant has its normal native tools and permissions,
 // unchanged (business tools, AgentNet, T3 when coding). Keyed by q.Key like
-// Review. Its answer is a report (verified later, never accepted here) or
-// a wait with the next action; anything else is a failure, a native
+// Review. Its answer is a report (verified later, never accepted here), a
+// question for the owner or a wait with the next action; anything else is a failure, a native
 // approval request or a refused creator holds.
 func (r *Router) Work(ctx context.Context, q durable.WorkRequest) (durable.WorkResult, error) {
 	select {
@@ -83,6 +84,8 @@ func (r *Router) Work(ctx context.Context, q durable.WorkRequest) (durable.WorkR
 		dur, next, _ := strings.Cut(strings.TrimPrefix(d, workWait), ": ")
 		res.Wait, _ = time.ParseDuration(dur)
 		res.Next = next
+	case o.TurnState == store.TurnDone && strings.HasPrefix(d, workAsk):
+		res.Ask = strings.TrimPrefix(d, workAsk)
 	case strings.HasPrefix(d, reviewHeld):
 		res.Held = strings.TrimPrefix(d, reviewHeld)
 	case o.TurnState == "" && strings.HasPrefix(o.Detail, reviewHeld):
@@ -90,7 +93,7 @@ func (r *Router) Work(ctx context.Context, q durable.WorkRequest) (durable.WorkR
 	default:
 		res.Failure = o.State + ": " + or(d, o.Detail)
 	}
-	if res.Report == "" && res.Next == "" && !res.Silent {
+	if res.Report == "" && res.Next == "" && res.Ask == "" && !res.Silent {
 		res.Class = turnClass(o)
 	}
 	return res, nil
@@ -100,18 +103,25 @@ const (
 	workReport = "work report: "
 	workSilent = "work stayed silent"
 	workWait   = "work wait "
+	workAsk    = "work ask: "
+	maxAsk     = 1500 // a question's length in characters: one chat message
 )
 
 // parseWork reads a wake's whole answer: REPORT then evidence, or
-// WAIT <duration> (1m to 168h) then the next action. Anything else, or an
-// empty body, is not an outcome.
+// ASK then one question for the owner, or WAIT <duration> (1m to 168h) then
+// the next action. Anything else, or an empty body, is not an outcome.
 func parseWork(answer string) string {
 	first, rest, _ := strings.Cut(strings.TrimSpace(answer), "\n")
 	word, arg, _ := strings.Cut(strings.Trim(first, " \t*_`#"), " ")
 	rest = strings.TrimSpace(rest)
 	switch {
 	case rest == "":
-		return "malformed answer: no report or next action"
+		return "malformed answer: no report, question or next action"
+	case word == "ASK" && arg == "":
+		if utf8.RuneCountInString(rest) > maxAsk {
+			return fmt.Sprintf("malformed answer: the question is longer than %d characters", maxAsk)
+		}
+		return workAsk + rest
 	case word == "REPORT" && arg == "":
 		return workReport + clipText(rest, 8000)
 	case word == "WAIT":
@@ -121,7 +131,7 @@ func parseWork(answer string) string {
 		}
 		return workWait + d.String() + ": " + clipText(strings.Join(strings.Fields(rest), " "), 1000)
 	}
-	return "malformed answer: no report or next action"
+	return "malformed answer: no report, question or next action"
 }
 
 func clipText(s string, n int) string {
@@ -811,6 +821,9 @@ func (c *conv) reviewEnd(t *turn, d *doneEvent, res harness.Result) store.TurnEn
 				e.Detail = workSilent
 			} else {
 				e.Detail = parseWork(answer)
+				if t.review.SlackWork != nil && strings.HasPrefix(e.Detail, workAsk) {
+					e.Detail = "malformed answer: a Slack watch task cannot ask the owner"
+				}
 			}
 		} else if t.review.Worker != "" {
 			t.mu.Lock()

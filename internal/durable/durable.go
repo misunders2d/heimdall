@@ -189,7 +189,7 @@ type WorkRequest struct {
 }
 
 // WorkResult is a finished wake's persisted outcome: Report (evidence for
-// the verifier), or Wait plus Next (the owned next action). Held and
+// the verifier), Wait plus Next (the owned next action), or Ask. Held and
 // Failure are as in ReviewResult.
 type WorkResult struct {
 	Silent  bool          `json:"silent,omitempty"`
@@ -197,6 +197,7 @@ type WorkResult struct {
 	Report  string        `json:"report,omitempty"`
 	Wait    time.Duration `json:"wait,omitempty"`
 	Next    string        `json:"next,omitempty"`
+	Ask     string        `json:"ask,omitempty"` // one question for the owner (ask.go)
 	Held    string        `json:"held,omitempty"`
 	Failure string        `json:"failure,omitempty"`
 	// Class is how a wake without a report or a valid WAIT ended, set by
@@ -541,7 +542,7 @@ func (c Commitment) notices() core.ConvKey {
 // Event is an attributed signal to a commitment. By is the verified
 // principal; Attempt binds reports and verdicts to one attempt.
 type Event struct {
-	Kind     string `json:"kind"` // report | accept | reject | close
+	Kind     string `json:"kind"` // report | accept | reject | close | retry | answer
 	Attempt  int    `json:"attempt"`
 	By       string `json:"by"`
 	Evidence string `json:"evidence,omitempty"`
@@ -550,7 +551,10 @@ type Event struct {
 	// b99e44d included, reads it as a timeout: it ends a wake pause early
 	// and nothing else. Newer code skips it in every other wait.
 	Wake bool `json:"wake,omitempty"`
-	auto bool // built here (worker report, supervisor verdict), never a live owner's
+	// Question binds an answer, and a retry sent while a question is open,
+	// to that question (State.QuestionID): never to a later one.
+	Question string `json:"question,omitempty"`
+	auto     bool   // built here (worker report, supervisor verdict), never a live owner's
 }
 
 // State is the commitment's published execution state.
@@ -570,6 +574,9 @@ type State struct {
 	// names; its report is that run's result, never another run's.
 	Dispatched string `json:"dispatched,omitempty"`
 	Stage      string `json:"stage,omitempty"` // "next": the pre-authorized next step is the work
+	// The question an asking task waits on (PhaseAsking) and its ID.
+	Question   string `json:"question,omitempty"`
+	QuestionID string `json:"question_id,omitempty"`
 }
 
 // Phases. Only closed is terminal.
@@ -577,7 +584,8 @@ const (
 	PhaseTracking    = "tracking" // a T3 request's run is followed; nothing is woken or sent
 	PhaseDispatching = "dispatching"
 	PhaseWorking     = "working"
-	PhaseWaiting     = "worker_waiting" // the worker asked a question in its own host
+	PhaseWaiting     = "worker_waiting"    // the worker asked a question in its own host
+	PhaseAsking      = "waiting_for_owner" // the assistant asked the owner a question (ask.go)
 	PhaseReported    = "reported"
 	PhaseAccepted    = "accepted"
 	PhaseOpen        = "open"
@@ -603,6 +611,9 @@ type run struct {
 	v2      bool
 	rejects int // automatic rejections in a row of this stage (v2)
 	stops   int // stops told to the owner (v2): the line's effect key
+	// said is what the owner told the task since its last wake that
+	// finished: answered questions and !work retry texts, for the next wake.
+	said []string
 }
 
 // closed carries the owner's close event out of any wait.
@@ -1108,7 +1119,7 @@ func (r *Runtime) awaitRun(ctx dbos.Context, w *run, wt Waiter) (Event, error) {
 // action is persisted and DBOS waits durably, holding no capacity, taking
 // owner events; a restart resumes the wait.
 //
-// A wake that ended without a REPORT or a valid WAIT is never replayed
+// A wake that ended without a REPORT, an ASK or a valid WAIT is never replayed
 // blindly. With the wake rules (v2), by its Class:
 //   - not started (no harness took it): nothing happened; the next wake
 //     runs under a new key after a pause (wakeRetryPause, doubling to 1 h);
@@ -1120,14 +1131,15 @@ func (r *Runtime) awaitRun(ctx dbos.Context, w *run, wt Waiter) (Event, error) {
 //     line to the owner; an owner stop stops it without one.
 //
 // maxFailedWakes failed wakes (or maxMalformed malformed answers) in a
-// row, or maxWaits WAIT wakes in one attempt, stop the task with one line.
+// row, maxWaits WAIT wakes in one attempt, or a question after maxQuestions
+// of them, stop the task with one line. An ASK waits for the owner (ask).
 // !work retry wakes a stopped task again, as a continuation when the last
 // wake may have acted. On the old path every such wake held until
 // !work retry.
 func (r *Runtime) work(ctx dbos.Context, w *run) (Event, error) {
 	c := w.c
 	action, resume := "", ""
-	failed, malformed, waits := 0, 0, 0
+	failed, malformed, waits, asked := 0, 0, 0, 0
 	for n := 1; ; n++ {
 		req := WorkRequest{Key: effectKey(c.Issue, w.st.Attempt, fmt.Sprintf("work/%d", n)), Issue: c.Issue, Attempt: w.st.Attempt, Owner: c.Owner, Route: c.Route,
 			Private: c.Private, OAuthActor: c.OAuthActor, OAuthInstallation: c.OAuthInstallation, Prompt: workPrompt(w, action, resume), SlackWork: c.SlackWork}
@@ -1153,8 +1165,26 @@ func (r *Runtime) work(ctx dbos.Context, w *run) (Event, error) {
 			}
 		}
 		if strings.TrimSpace(res.Report) != "" && res.Held == "" && res.Failure == "" {
-			w.st.Note = ""
+			w.st.Note, w.said = "", nil
 			return Event{Kind: "report", Attempt: w.st.Attempt, By: fmt.Sprintf("assistant (turn %d)", res.Turn), Evidence: res.Report, auto: true}, nil
+		}
+		if res.Ask != "" && c.SlackWork == nil && res.Held == "" && res.Failure == "" {
+			// No history from before questions has such a result, so these
+			// steps need no patch.
+			w.st.Note, resume = "", ""
+			failed, malformed = 0, 0
+			if asked++; asked > maxQuestions {
+				if err := r.stop(ctx, w, fmt.Sprintf("attempt %d asked %d questions without a report", w.st.Attempt, maxQuestions), fmt.Sprintf("it asked %d questions without finishing", maxQuestions)); err != nil {
+					return Event{}, err
+				}
+				asked, waits = 0, 0
+				resume = "Your last question never reached the owner: " + res.Ask
+				continue
+			}
+			if ev, err := r.ask(ctx, w, n, res.Ask); err != nil || ev != nil {
+				return deref(ev), err
+			}
+			continue
 		}
 		valid := res.Held == "" && res.Failure == "" && res.Next != "" && res.Wait > 0
 		why := clip(or(res.Held, or(res.Failure, "no report and no valid WAIT")), 300)
@@ -1219,20 +1249,20 @@ func (r *Runtime) work(ctx dbos.Context, w *run) (Event, error) {
 			if err := r.stop(ctx, w, turn+"; it may have acted: check its effects before !work retry", reason); err != nil {
 				return Event{}, err
 			}
-			failed, malformed, waits = 0, 0, 0
+			failed, malformed, waits, asked = 0, 0, 0, 0
 			if class != WakeNotStarted {
 				resume = continuation(req.Key, false)
 			}
 			continue
 		}
-		w.st.Note, action = "", clip(res.Next, 500)
+		w.st.Note, action, w.said = "", clip(res.Next, 500), nil
 		if w.v2 {
 			failed, malformed, resume = 0, 0, ""
 			if waits++; waits >= maxWaits {
 				if err := r.stop(ctx, w, fmt.Sprintf("%d wakes of attempt %d ended in WAIT without a report", waits, w.st.Attempt), fmt.Sprintf("it checked back %d times without finishing", waits)); err != nil {
 					return Event{}, err
 				}
-				waits = 0
+				waits, asked = 0, 0
 				continue
 			}
 		}
@@ -1262,6 +1292,8 @@ func (r *Runtime) pause(ctx dbos.Context, w *run, d time.Duration) (*Event, erro
 			return &ev, closed{ev}
 		case ev.Kind == "report" && ev.Attempt == w.st.Attempt:
 			return &ev, nil
+		case ev.Kind == "retry":
+			w.retried(ev) // the wait goes on; the next wake gets its text
 		}
 	}
 }
@@ -1278,7 +1310,7 @@ func deref(ev *Event) Event {
 func continuation(key string, malformed bool) string {
 	s := fmt.Sprintf("Your previous wake (%s) was cut off or did not finish cleanly, and it may already have acted. First check what it already did (messages sent, changes made, purchases, posts); do not repeat any of it. Then continue from where it stopped.", key)
 	if malformed {
-		s += " Its answer was in neither form below; answer exactly in one of them."
+		s += " Its answer was in none of the forms below; answer exactly in one of them."
 	}
 	return s
 }
@@ -1324,14 +1356,18 @@ func workPrompt(w *run, action, resume string) string {
 	if resume != "" {
 		fmt.Fprintf(&b, "%s\n", resume)
 	}
+	for _, s := range w.said {
+		b.WriteString(s + "\n")
+	}
 	if st.Note != "" {
 		fmt.Fprintf(&b, "State note: %s\n", st.Note)
 	}
 	if c.SlackWork != nil {
 		b.WriteString("Answer in one of these forms only:\nSILENT on its own if the Slack post needs no reply or action.\nREPORT on the first line followed by the complete, audience-safe reply for the Slack thread, including its evidence or deliverable links. Heimdall adds the attribution.\n")
 	} else {
-		b.WriteString("Do the next step now with your normal tools, within your own permissions. Then answer in one of two forms only:\n")
+		b.WriteString("Do the next step now with your normal tools, within your own permissions. Then answer in one of three forms only:\n")
 		b.WriteString("REPORT on the first line, then the evidence that the goal is done (it will be verified; it is not accepted by you). The owner sees only the evidence's first line: make it one plain caveman-terse sentence with the result and anything the owner must do; put the proof below it. Or\n")
+		b.WriteString("ASK on the first line, then one question to the owner in plain words, only for a decision or fact only the owner has, including an OK before a risky or irreversible step; the answer comes in your next wake. Or\n")
 	}
 	b.WriteString("WAIT <duration> on the first line (e.g. WAIT 30m, between 1m and 168h), then the next action you will take when woken.")
 	return b.String()
@@ -1432,6 +1468,7 @@ func (r *Runtime) review(ctx dbos.Context, w *run) (Event, error) {
 				return ev, nil
 			case ev.Kind == "retry" && res.Held != "":
 				again, failed = true, 0 // explicit authorized recovery: a new review
+				w.retried(ev)
 			}
 		}
 		if res.Held != "" {
@@ -1546,11 +1583,13 @@ func (r *Runtime) close(ctx dbos.Context, w *run, ev Event) (State, error) {
 // until an explicit !work retry (re-enqueued under a new key) or close. A
 // non-blocking delivery (notices) records the failure and moves on.
 func (r *Runtime) deliver(ctx dbos.Context, w *run, effect, text string, blocking bool) error {
-	return r.send(ctx, w, effect, text+"\n— heimdall", blocking)
+	return r.send(ctx, w, effect, text+"\n— heimdall", "", blocking)
 }
 
-// send is deliver with the final text, signature included.
-func (r *Runtime) send(ctx dbos.Context, w *run, effect, text string, blocking bool) error {
+// send is deliver with the final text, signature included. A question (its
+// ID) goes only to the owner's private chat, marked so a reply to it is the
+// answer.
+func (r *Runtime) send(ctx dbos.Context, w *run, effect, text, question string, blocking bool) error {
 	c := w.c
 	for n := 0; ; n++ {
 		key := c.Issue + "/" + effect
@@ -1571,6 +1610,12 @@ func (r *Runtime) send(ctx dbos.Context, w *run, effect, text string, blocking b
 				out.SlackOwnerMention, out.Formatted = c.Owner.SlackUserID, true
 				out.SlackWatch = c.SlackWork.Watch.Ref()
 				out.SlackWatch.Via = c.SlackWork.Via
+			}
+			if question != "" {
+				if err := r.address(c, &out); err != nil {
+					return 0, Permanent{err}
+				}
+				out.Question = question
 			}
 			id, err := r.opt.Outbox.EnqueueEffect(key, out)
 			if errors.Is(err, store.ErrEffectConflict) {
@@ -1653,6 +1698,7 @@ func (r *Runtime) stop(ctx dbos.Context, w *run, why, reason string) error {
 			return superseded{}
 		}
 		if ev.Kind == "retry" {
+			w.retried(ev)
 			break
 		}
 		w.buf = append(w.buf, ev)
@@ -1691,7 +1737,7 @@ func (r *Runtime) tell(ctx dbos.Context, w *run, reason string) error {
 	title := clip(strings.Join(strings.Fields(w.c.Title), " "), 80)
 	text := fmt.Sprintf("Task \"%s\" (%s) needs you: %s. Reply \"!work retry %s\" or \"!work close %s\". — heimdall", title, w.c.Issue, reason, w.c.Issue, w.c.Issue)
 	note := w.st.Note
-	if err := r.send(ctx, w, fmt.Sprintf("needs-you/%d", w.stops), text, false); err != nil {
+	if err := r.send(ctx, w, fmt.Sprintf("needs-you/%d", w.stops), text, "", false); err != nil {
 		return err
 	}
 	if w.st.Note != note { // the line failed: visible, never another stop

@@ -472,6 +472,9 @@ func (t *Interface) admit(u update) (core.Inbound, *message, bool, error) {
 	if m.IsTopicMessage && m.MessageThreadID != 0 {
 		in.Conv.Thread = strconv.FormatInt(m.MessageThreadID, 10)
 	}
+	if private && m.ForwardOrigin == nil && plainText(m) && replied != nil && replied.From != nil && replied.From.ID == t.botID {
+		in.ReplyToBot = strconv.FormatInt(replied.MessageID, 10)
+	}
 	if err := in.Validate(); err != nil {
 		t.logf("update %d in chat %d ignored: %v", u.UpdateID, m.Chat.ID, err)
 		return core.Inbound{}, nil, false, nil
@@ -701,7 +704,8 @@ func (t *Interface) Send(ctx context.Context, out core.Outbound) error {
 		case out.Formatted:
 			body["parse_mode"] = "Markdown"
 		}
-		send := func() error { return t.call(ctx, "sendMessage", body, nil, 30*time.Second) }
+		var sent json.RawMessage
+		send := func() error { return t.call(ctx, "sendMessage", body, &sent, 30*time.Second) }
 		err := t.sendRetrying(ctx, send)
 		var api *apiError
 		if out.Formatted && errors.As(err, &api) && api.status == http.StatusBadRequest {
@@ -716,6 +720,10 @@ func (t *Interface) Send(ctx context.Context, out core.Outbound) error {
 		}
 		if err != nil {
 			return t.sendError(err)
+		}
+		var m message
+		if json.Unmarshal(sent, &m) == nil && m.MessageID != 0 {
+			out.SentAs(strconv.FormatInt(m.MessageID, 10))
 		}
 	}
 	return t.react(ctx, out)

@@ -625,7 +625,7 @@ func (r *Runtime) yield(ctx dbos.Context, w *run) (State, error) {
 	w.st.Verdict, w.st.Note = "superseded by a newer request in the same T3 thread", ""
 	title := clip(strings.Join(strings.Fields(w.c.Title), " "), 80)
 	text := fmt.Sprintf("Task \"%s\" (%s) stopped: a newer request in the same T3 thread replaced it. — heimdall", title, w.c.Issue)
-	if err := r.send(ctx, w, "superseded", text, false); err != nil {
+	if err := r.send(ctx, w, "superseded", text, "", false); err != nil {
 		return w.st, err
 	}
 	return w.st, r.publish(ctx, w, PhaseClosed, "none: superseded by a newer T3 request")

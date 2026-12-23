@@ -35,8 +35,11 @@ type Caller struct {
 	// (the owner-trusted T3 launcher); empty for messages and person turns.
 	Origin string
 	// Same reports whether a creator is this caller's own person (identity
-	// aliases); only task_wake uses it. Nil: exact creator only.
+	// aliases); only task_wake and answers use it. Nil: exact creator only.
 	Same func(core.Principal) bool
+	// Answer reads the caller's own words behind a task_answer, written since
+	// a time, and the message they came in. Set only for a live chat turn.
+	Answer func(since time.Time) (from, text string, err error)
 }
 
 // sees reports whether c may see cm. As for !job: in the creator's private
@@ -60,12 +63,12 @@ Slice 1 is PARTIAL: a configured T3 observer turns finished worker runs into rep
 !work add ISSUE [worker=REF] [resource=NAME] [gate=git:/repo]... title [| next: authorized work left after acceptance]
 !work report ISSUE evidence…   (worker result for the current attempt; unaccepted until verified)
 !work accept ISSUE | !work reject ISSUE reason…
-!work retry ISSUE   (after reconciling a permanently failed delivery)
+!work retry ISSUE [text for its next wake]   (a held task, or go on without answering its question)
 !work pause ISSUE | !work resume ISSUE   (owner pause never expires)
 !work close ISSUE [note…]`
 
 // Task is the durable-task surface of the scheduler control for a bound
-// live owner turn: "add" (a plain title only: no worker, resource, gate or
+// live owner turn: "answer" (ask.go), "add" (a plain title only: no worker, resource, gate or
 // next step can come from a tool call), "list", "show", and the creator's
 // own "pause", "resume" and "close" (no note). It is the same path as !work,
 // with the same live-owner and creator rules; changed reports a new
@@ -98,6 +101,11 @@ func (r *Runtime) Task(c Caller, action, issue, title, requestID string) (reply 
 		}
 		reply = r.Wake(c, strings.ToUpper(issue))
 		return reply, reply == "Sent wake to "+strings.ToUpper(issue)+"."
+	case "answer":
+		if strings.ContainsAny(issue, " \t\r\n") || c.Answer == nil {
+			return "Unsupported task action.", false
+		}
+		return r.answerOpen(c, strings.ToUpper(issue))
 	case "add":
 		f := strings.Fields(title)
 		// Checked as Command re-splits it (whitespace collapsed to single
@@ -116,9 +124,9 @@ func (r *Runtime) Command(c Caller, text string) string {
 	if !c.Live || c.Role != core.RoleOwner {
 		return "!work is for the owner's live messages only."
 	}
-	f := strings.Fields(text)
+	f, words := strings.Fields(text), 2
 	if len(f) > 0 && strings.EqualFold(f[0], "work") {
-		f = f[1:]
+		f, words = f[1:], 3
 	}
 	if len(f) == 0 || strings.EqualFold(f[0], "list") {
 		return r.list(c)
@@ -147,7 +155,7 @@ func (r *Runtime) Command(c Caller, text string) string {
 	}
 	switch sub {
 	case "show":
-		return r.show(issue)
+		return r.show(issue, c.Private)
 	case "add":
 		var cm Commitment
 		if cm, err = parseAdd(c, issue, f[2:]); err == nil {
@@ -158,7 +166,7 @@ func (r *Runtime) Command(c Caller, text string) string {
 			if existing, err = r.Admit(cm); err == nil {
 				if existing {
 					if cur, ok := r.input(issue); ok && c.sees(cur) {
-						return issue + " is already tracked:\n" + r.show(issue)
+						return issue + " is already tracked:\n" + r.show(issue, c.Private)
 					}
 					return issue + " is already tracked elsewhere."
 				}
@@ -172,6 +180,9 @@ func (r *Runtime) Command(c Caller, text string) string {
 		ev := Event{Kind: sub, By: c.Principal.Key(), Note: rest}
 		if sub == "report" {
 			ev.Evidence, ev.Note = rest, ""
+		}
+		if sub == "retry" {
+			ev.Note = afterFields(text, words) // for the next wake, word for word
 		}
 		if err = r.Signal(issue, ev, c.Conv.Interface+":"+c.Conv.Chat+":"+c.MsgID); err == nil {
 			return "Sent " + sub + " to " + issue + "."
@@ -271,6 +282,9 @@ func (r *Runtime) Signal(issue string, ev Event, key string) error {
 		if err != nil || st.Attempt == 0 {
 			return errors.New("not started yet (queued)")
 		}
+		if ev.Kind == "retry" && st.Phase == PhaseAsking {
+			ev.Question = st.QuestionID
+		}
 	}
 	return dbos.Send(r.ctx, issue, ev, topic, dbos.WithIdempotencyKey(key))
 }
@@ -331,6 +345,8 @@ func (r *Runtime) wakeKey(issue string, w dbos.WorkflowStatus) (key string, atte
 		refused = issue + ": not waiting."
 	case st.Phase == PhaseHeld:
 		refused = issue + ": held: !work retry " + issue + "."
+	case st.Phase == PhaseAsking:
+		refused = issue + ": waiting for the owner's answer."
 	case st.Phase != PhaseWorking:
 		refused = issue + ": not waiting."
 	}
@@ -432,7 +448,7 @@ type TaskRow struct {
 	Phase      string `json:"phase"`  // the published phase, or paused, queued, cancelled, failed
 	Since      string `json:"since"`  // RFC3339
 	Attempt    int    `json:"attempt"`
-	NeedsOwner bool   `json:"needs_owner"` // held or failed: stopped until the owner looks
+	NeedsOwner bool   `json:"needs_owner"` // held, failed or asking: stopped until the owner looks
 	NextWake   string `json:"next_wake"`   // RFC3339 or empty; no wake time is published yet
 }
 
@@ -493,7 +509,7 @@ func exportJSON(vs []View, now time.Time) []byte {
 			title = strings.TrimSpace(string(t[:exportTitle]))
 		}
 		at[v.Issue] = since
-		rows = append(rows, TaskRow{ID: v.Issue, Title: title, Origin: origin, Phase: phase, Since: since.UTC().Format(time.RFC3339), Attempt: v.State.Attempt, NeedsOwner: phase == PhaseHeld || phase == "failed"})
+		rows = append(rows, TaskRow{ID: v.Issue, Title: title, Origin: origin, Phase: phase, Since: since.UTC().Format(time.RFC3339), Attempt: v.State.Attempt, NeedsOwner: phase == PhaseHeld || phase == PhaseAsking || phase == "failed"})
 	}
 	newest := func(rows []TaskRow) {
 		slices.SortStableFunc(rows, func(a, b TaskRow) int {
@@ -552,12 +568,13 @@ func (r *Runtime) list(c Caller) string {
 	}
 	var b strings.Builder
 	for _, v := range vs {
-		fmt.Fprintf(&b, "%s %s — %s\n", v.Issue, v.Title, v.line())
+		fmt.Fprintf(&b, "%s %s — %s\n", v.Issue, v.Title, v.line(c.Private))
 	}
 	return strings.TrimSpace(b.String())
 }
 
-func (r *Runtime) show(issue string) string {
+// show is one task in full; its open question only in a private chat.
+func (r *Runtime) show(issue string, private bool) string {
 	vs, err := r.Views()
 	if err != nil {
 		return err.Error()
@@ -569,7 +586,7 @@ func (r *Runtime) show(issue string) string {
 			if v.cm.Intake != nil {
 				link = "none (T3 thread " + v.cm.Intake.Thread + ", run " + v.cm.Intake.Run + ")"
 			}
-			out := fmt.Sprintf("%s %s\n%s\nLinear: %s\nworker: %s\nattempt: %d%s\ndispatched run: %s\nevidence: %s\nverdict: %s\nreceipts: %v", v.Issue, v.Title, v.line(), link, or(v.Worker, "owner-dispatched"), s.Attempt, map[bool]string{true: " (authorized next step)"}[s.Stage == "next"], or(s.Dispatched, "none"), or(s.Evidence, "none"), or(s.Verdict, "none"), s.Receipts)
+			out := fmt.Sprintf("%s %s\n%s\nLinear: %s\nworker: %s\nattempt: %d%s\ndispatched run: %s\nevidence: %s\nverdict: %s\nreceipts: %v", v.Issue, v.Title, v.line(private), link, or(v.Worker, "owner-dispatched"), s.Attempt, map[bool]string{true: " (authorized next step)"}[s.Stage == "next"], or(s.Dispatched, "none"), or(s.Evidence, "none"), or(s.Verdict, "none"), s.Receipts)
 			if ls := r.childLines(v.Issue); len(ls) > 0 {
 				out += "\nT3 children:\n" + strings.Join(ls, "\n")
 			}
@@ -580,18 +597,29 @@ func (r *Runtime) show(issue string) string {
 }
 
 // line is the human status: paused, queued, failed and phase are distinct.
-func (v View) line() string {
+// An open question is quoted (on one line) only in a private chat.
+func (v View) line(private bool) string {
+	question := ""
+	if v.State.Phase == PhaseAsking {
+		question = "waiting for your answer since " + v.State.Since.Format(time.RFC3339)
+		if private {
+			question += ": " + strings.Join(strings.Fields(v.State.Question), " ")
+		}
+	}
 	switch {
 	case v.State.Phase == PhaseHeld:
 		return "held: " + v.State.Blocked + "; next: reconcile, then !work retry or !work close"
 	case v.PausedBy != "":
-		return "paused by owner " + v.PausedBy + " (never expires; !work resume)"
+		return strings.TrimSuffix("paused by owner "+v.PausedBy+" (never expires; !work resume); "+question, "; ")
 	case v.Status == string(dbos.WorkflowStatusEnqueued):
 		return "queued for capacity (kept, not dropped)"
 	case v.Status == string(dbos.WorkflowStatusCancelled):
 		return "cancelled outside Heimdall; commitment still open in Linear: !work resume"
 	case v.Status == string(dbos.WorkflowStatusError) || v.Status == string(dbos.WorkflowStatusMaxRecoveryAttemptsExceeded):
 		return "execution failed (" + v.Status + "); commitment still open in Linear; recovery: !work resume"
+	}
+	if question != "" {
+		return question + " (reply to its message)"
 	}
 	line := fmt.Sprintf("%s since %s; next: %s", v.State.Phase, v.State.Since.Format(time.RFC3339), v.State.Next)
 	if v.State.Note != "" {

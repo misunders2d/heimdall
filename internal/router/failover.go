@@ -117,7 +117,7 @@ func (r *Router) copyTo(to core.ConvKey, row store.OutboundRow, tried []string, 
 	if c := []rune(why); len(c) > 200 {
 		why = string(c[:200]) + "…"
 	}
-	out := core.Outbound{Conv: to, Window: row.Window, Formatted: row.Formatted, Failover: row.Failover, FailoverMember: row.FailoverMember, FailoverTeam: row.FailoverTeam, Tried: tried}
+	out := core.Outbound{Conv: to, Window: row.Window, Formatted: row.Formatted, Failover: row.Failover, FailoverMember: row.FailoverMember, FailoverTeam: row.FailoverTeam, Tried: tried, Question: row.Question}
 	if row.Formatted || row.File != nil { // markup: ids and errors stay literal
 		where, why = code(where), code(why)
 	}
