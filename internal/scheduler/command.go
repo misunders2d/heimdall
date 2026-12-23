@@ -64,21 +64,31 @@ var (
 	no  = []string{"no", "cancel", "нет", "ні"}
 )
 
+// bareAnswer reads a whole message that could answer a waiting draft.
+func bareAnswer(text string) (confirm, discard, details bool) {
+	// A question is not consent to confirm or discard a draft.
+	if strings.HasSuffix(strings.TrimSpace(text), "?") {
+		return false, false, false
+	}
+	w := strings.ToLower(strings.TrimRightFunc(strings.TrimSpace(text), func(r rune) bool {
+		return unicode.IsPunct(r) || unicode.IsSpace(r)
+	}))
+	return slices.Contains(yes, w), slices.Contains(no, w), strings.EqualFold(strings.TrimSpace(text), "details")
+}
+
+// IsBareAnswer reports whether text could answer a waiting draft (Answer).
+func IsBareAnswer(text string) bool {
+	confirm, discard, details := bareAnswer(text)
+	return confirm || discard || details
+}
+
 // Answer handles a bare yes or no while the caller has drafts waiting in
 // this conversation; handled false otherwise (the text is then an ordinary
 // message, or cancel's usual command). With several drafts it answers every
 // one (owner, 2026-11-11: a plain yes confirms; no typing ids). The change
 // is stored with the reply.
 func (s *Scheduler) Answer(c Caller, text string) (reply string, change *store.JobChange, handled bool) {
-	// A question is not consent to confirm or discard a draft.
-	if strings.HasSuffix(strings.TrimSpace(text), "?") {
-		return "", nil, false
-	}
-	w := strings.ToLower(strings.TrimRightFunc(strings.TrimSpace(text), func(r rune) bool {
-		return unicode.IsPunct(r) || unicode.IsSpace(r)
-	}))
-	confirm, discard := slices.Contains(yes, w), slices.Contains(no, w)
-	details := strings.EqualFold(strings.TrimSpace(text), "details")
+	confirm, discard, details := bareAnswer(text)
 	if !confirm && !discard && !details {
 		return "", nil, false
 	}

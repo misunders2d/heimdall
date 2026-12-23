@@ -170,7 +170,7 @@ func askLauncher(o ExternalOrigin, pid int) (externalAnswer, error) {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(externalTimeout))
-	cred, err := peerCredentials(conn.(*net.UnixConn))
+	cred, err := PeerCredentials(conn.(*net.UnixConn))
 	if err != nil {
 		return none, fmt.Errorf("%s origin socket credentials unavailable", o.Name)
 	}

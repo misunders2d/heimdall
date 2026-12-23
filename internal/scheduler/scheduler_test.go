@@ -645,6 +645,79 @@ func TestDrainHealthExport(t *testing.T) {
 	}
 }
 
+// A failed job that never runs again needs no attention: its failure was
+// reported when it happened. A job that will run again, or that the scheduler
+// paused, does, and a run past its timeout always does.
+func TestHealthFailedJobs(t *testing.T) {
+	r := newRig(t)
+	const secret = "PROMPT-MARKER"
+	once := r.add(asBoss, `{"name":"Test once","schedule":{"at":"2026-11-03T12:30"},"prompt":"`+secret+`"}`)
+	r.now = r.now.Add(31 * time.Minute)
+	r.tick()
+	if e := r.finish("", Outcome{Harness: "pi", Result: harness.Result{Failure: secret}}); e.Run.State != store.RunFailed || e.Run.JobState != store.JobDone {
+		t.Fatalf("one-off end: %+v", e.Run)
+	}
+	r.now = time.Now() // the store stamps runs with the real time
+	weekly := r.add(asBoss, `{"name":"Morning report","schedule":{"every":"168h"},"prompt":"`+secret+`"}`)
+	r.run(weekly)
+	r.finish("", Outcome{Harness: "pi", Result: harness.Result{Failure: secret}})
+	failed := r.now
+	r.now = r.now.Add(48 * time.Hour)
+	_ = r.st.SetMeta(MetaTick, r.now.UnixMilli())
+	about := func(id string) (issues []string, trouble []TroubledJob) {
+		h := r.s.Health(20 * time.Minute)
+		if raw, _ := json.Marshal(h); strings.Contains(string(raw), secret) {
+			t.Fatalf("prompt or error text in %s", raw)
+		}
+		for _, i := range h.Issues {
+			if strings.Contains(i, id) {
+				issues = append(issues, i)
+			}
+		}
+		for _, j := range h.Trouble {
+			if j.ID == id {
+				trouble = append(trouble, j)
+			}
+		}
+		return issues, trouble
+	}
+	if issues, trouble := about(once); r.job(once).State != store.JobDone || issues != nil || trouble != nil {
+		t.Fatalf("finished job (%s): %v %+v", r.job(once).State, issues, trouble)
+	}
+	issues, trouble := about(weekly)
+	if len(issues) != 1 || !strings.Contains(issues[0], "has failed since") || len(trouble) != 1 || trouble[0].Name != "Morning report" || trouble[0].What != "failed" || trouble[0].Next == "" {
+		t.Fatalf("active job: %v %+v", issues, trouble)
+	}
+	if since, err := time.Parse(time.RFC3339, trouble[0].Since); err != nil || since.Sub(failed).Abs() > time.Minute {
+		t.Fatalf("since %q, failed %s: %v", trouble[0].Since, failed, err)
+	}
+	r.cmd(asBoss, "job pause "+weekly)
+	if issues, trouble := about(weekly); len(issues) != 1 || len(trouble) != 1 || trouble[0].What != "failed" || trouble[0].Next != "" {
+		t.Fatalf("paused job: %v %+v", issues, trouble)
+	}
+}
+
+// A run past its timeout is reported for a finished job too.
+func TestHealthStuckRunOfFinishedJob(t *testing.T) {
+	r := newRig(t)
+	id := r.add(asBoss, `{"name":"once","schedule":{"at":"2026-11-03T12:30"},"prompt":"p"}`)
+	r.now = r.now.Add(31 * time.Minute)
+	r.tick()
+	if _, ok := r.s.Begin(r.rows[0]); !ok {
+		t.Fatal("run may not begin")
+	}
+	if _, err := r.st.StartTurn(r.rows[0].Conv, core.RoleOwner, r.rows[0].From.Key(), "", []int64{r.rows[0].ID}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.st.UpdateJob(id, store.Set{"state": store.JobDone}); err != nil {
+		t.Fatal(err)
+	}
+	r.now = time.Now().Add(2 * time.Hour) // the store stamps runs with the real time
+	if h := r.s.Health(20 * time.Minute); len(h.Trouble) != 1 || h.Trouble[0].What != "stuck" || h.Trouble[0].ID != id {
+		t.Fatalf("health %+v", h)
+	}
+}
+
 // An idempotent run is re-run once after a restart cut it off after its
 // harness was ready. That one re-run is recorded apart from the run's
 // cause: a crash before ready in between does not allow a second one.

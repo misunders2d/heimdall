@@ -134,7 +134,7 @@ func TestControlPeerLifetimeRejectsExitedProcess(t *testing.T) {
 	if !peerAlive(fd) {
 		t.Fatal("live peer rejected")
 	}
-	cred, err := peerCredentials(conn)
+	cred, err := PeerCredentials(conn)
 	if err != nil || int(cred.Pid) != cmd.Process.Pid {
 		t.Fatal(cred, err)
 	}

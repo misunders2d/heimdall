@@ -36,6 +36,12 @@ func TestExportRows(t *testing.T) {
 		full("MEL-5", "Old but open", PhaseWorking, now.Add(-30*24*time.Hour)),
 		t3, queued,
 	}
+	// The one free text: the open question of a task that waits for the
+	// owner's answer. A question left in any other phase stays out.
+	asking := full("MEL-7", "Asks", PhaseAsking, now.Add(-time.Minute))
+	asking.State.Question, asking.State.QuestionID = "Blue or red?", "MEL-7/ask/1/1"
+	vs[0].State.Question, vs[0].State.QuestionID = leak, leak
+	vs = append(vs, asking)
 	raw := exportJSON(vs, now)
 	if bytes.Contains(raw, []byte(leak)) || bytes.Contains(raw, []byte("SECRET")) {
 		t.Fatalf("free text leaked: %s", raw)
@@ -57,7 +63,7 @@ func TestExportRows(t *testing.T) {
 		for k := range row {
 			keys = append(keys, k)
 		}
-		if len(row) != 8 {
+		if want := map[bool]int{false: 8, true: 10}[row["id"] == "MEL-7"]; len(row) != want {
 			t.Fatalf("row fields %v", keys)
 		}
 	}
@@ -73,11 +79,14 @@ func TestExportRows(t *testing.T) {
 		if r.NextWake != "" {
 			t.Fatalf("next_wake %q", r.NextWake)
 		}
-		if r.NeedsOwner != (r.ID == "MEL-2") {
+		if r.ID == "MEL-7" && (r.Question != "Blue or red?" || r.QuestionID != "MEL-7/ask/1/1") {
+			t.Fatalf("open question %+v", r)
+		}
+		if r.NeedsOwner != (r.ID == "MEL-2" || r.ID == "MEL-7") {
 			t.Fatalf("%s needs_owner %t", r.ID, r.NeedsOwner)
 		}
 	}
-	if got := strings.Join(ids, " "); got != "T3-4 MEL-9 MEL-2 MEL-1 MEL-3 MEL-5" {
+	if got := strings.Join(ids, " "); got != "MEL-7 T3-4 MEL-9 MEL-2 MEL-1 MEL-3 MEL-5" {
 		t.Fatalf("order %q", got)
 	}
 	rows := map[string]TaskRow{}

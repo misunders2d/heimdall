@@ -316,6 +316,14 @@ func run(args []string) error {
 			}
 		}
 	}
+	if o := cfg.OwnerPage; o != nil {
+		l, err := r.ListenPage(ctx, router.PageOptions{Dir: filepath.Join(cfg.DataDir, "owner-page"), Origin: o.Origin, Login: o.Login, Owner: o.Owner})
+		if err != nil {
+			logger.Printf("owner page unavailable (router continues): %v", err)
+		} else {
+			defer l.Close()
+		}
+	}
 	if work != nil {
 		work.SetWake(r.Wake)
 		if cfg.Durable.Assistant {

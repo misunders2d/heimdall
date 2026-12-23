@@ -276,7 +276,10 @@ func TestAskCommandsWhileOpen(t *testing.T) {
 // The list and the task show the open question; a shared chat learns only
 // that there is one.
 func TestAskShown(t *testing.T) {
-	a := &planAssistant{plan: map[string]WorkResult{"MEL-507/1/work/1": {Turn: 1, Ask: "Pay\nthe 40k?"}}}
+	a := &planAssistant{plan: map[string]WorkResult{
+		"MEL-507/1/work/1": {Turn: 1, Ask: "Pay\nthe 40k?"},
+		"MEL-507/1/work/2": {Turn: 2, Report: "ok"},
+	}}
 	e := open(t, t.TempDir(), Options{Assistant: a, Silence: -1})
 	defer e.close()
 	e.cmd("add MEL-507 Pay")
@@ -289,9 +292,18 @@ func TestAskShown(t *testing.T) {
 			t.Fatalf("shared %s: %s", cmd, got)
 		}
 	}
+	// The admin export carries the open question for the owner's page, and
+	// drops it once it is answered.
 	out, err := e.rt.Export(time.Now())
-	if err != nil || !strings.Contains(string(out), `"phase":"waiting_for_owner"`) || !strings.Contains(string(out), `"needs_owner":true`) || strings.Contains(string(out), "40k") {
+	if err != nil || !strings.Contains(string(out), `"phase":"waiting_for_owner"`) || !strings.Contains(string(out), `"needs_owner":true`) || !strings.Contains(string(out), `"question":"Pay\nthe 40k?","question_id":"MEL-507/ask/1/1"`) {
 		t.Fatalf("%s %v", out, err)
+	}
+	if !e.answer(asker(), "MEL-507/ask/1/1", "test:c1:1", "yes") {
+		t.Fatal("not taken")
+	}
+	e.phase("MEL-507", PhaseReported, 1)
+	if out, err = e.rt.Export(time.Now()); err != nil || strings.Contains(string(out), "40k") || strings.Contains(string(out), "question") {
+		t.Fatalf("answered: %s %v", out, err)
 	}
 }
 

@@ -378,7 +378,8 @@ Illustration only. Existing Pi jobs are recreated by hand after the scheduler sh
   - an active job overdue beyond `grace`;
   - paused jobs and their reasons;
   - failing checkers and stale watches;
-  - failures open longer than 24 h.
+  - failures open longer than 24 h, except of a finished job: it never runs again, and its failure was reported when it happened.
+  - `trouble`: the same per-job issues as fields (`id`, `name`, `what`, `since`, `next`), for the owner's page; no prompt, reason or error text.
 
 ### 7.4 Coexistence with the Pi hub during migration
 

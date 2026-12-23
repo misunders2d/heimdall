@@ -60,6 +60,29 @@ func (s *Scheduler) ListenControl(ctx context.Context, owner string, uid uint32,
 	if _, err := core.ParsePrincipalKey(owner); err != nil {
 		return nil, err
 	}
+	l, err := ListenPrivate(ctx, dir, "control.sock", uid)
+	if err != nil {
+		return nil, err
+	}
+	c := &Control{s: s, owner: owner, uid: uid}
+	if len(source) > 0 {
+		c.source = source[0]
+	}
+	go func() {
+		for {
+			conn, err := l.AcceptUnix()
+			if err != nil {
+				return
+			}
+			go c.serve(ctx, conn)
+		}
+	}()
+	return l, nil
+}
+
+// ListenPrivate listens on dir/name for uid only (directory 0700, socket
+// 0600) until ctx ends. A stale socket of its own is replaced, never a live one.
+func ListenPrivate(ctx context.Context, dir, name string, uid uint32) (*net.UnixListener, error) {
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, err
 	}
@@ -76,7 +99,7 @@ func (s *Scheduler) ListenControl(ctx context.Context, owner string, uid uint32,
 			return nil, err
 		}
 	}
-	path := filepath.Join(dir, "control.sock")
+	path := filepath.Join(dir, name)
 	if err := recoverControlSocket(ctx, path, uid); err != nil {
 		return nil, err
 	}
@@ -91,20 +114,7 @@ func (s *Scheduler) ListenControl(ctx context.Context, owner string, uid uint32,
 		l.Close()
 		return nil, err
 	}
-	c := &Control{s: s, owner: owner, uid: uid}
-	if len(source) > 0 {
-		c.source = source[0]
-	}
 	go func() { <-ctx.Done(); l.Close() }()
-	go func() {
-		for {
-			conn, err := l.AcceptUnix()
-			if err != nil {
-				return
-			}
-			go c.serve(ctx, conn)
-		}
-	}()
 	return l, nil
 }
 
@@ -139,7 +149,8 @@ func recoverControlSocket(ctx context.Context, path string, uid uint32) error {
 	return os.Remove(path)
 }
 
-func peerCredentials(c *net.UnixConn) (*syscall.Ucred, error) {
+// PeerCredentials are the kernel's for the other end of c.
+func PeerCredentials(c *net.UnixConn) (*syscall.Ucred, error) {
 	raw, err := c.SyscallConn()
 	if err != nil {
 		return nil, err
@@ -164,7 +175,7 @@ func peerCredentials(c *net.UnixConn) (*syscall.Ucred, error) {
 func (c *Control) serve(ctx context.Context, conn *net.UnixConn) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
-	cred, err := peerCredentials(conn)
+	cred, err := PeerCredentials(conn)
 	result := ControlResult{Error: "operator not authorized"}
 	if err == nil && (cred.Uid == 0 || cred.Uid == c.uid) {
 		// SO_PEERPIDFD binds the original connecting process, including after

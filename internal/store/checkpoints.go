@@ -298,7 +298,7 @@ type PrivateChat struct {
 // they are was verified when they wrote: admission, and for Slack the live
 // account (core.Outbound.PrivateTo), are checked again before use.
 func (s *Store) PrivateChats() (chats []PrivateChat, err error) {
-	rows, err := s.db.Query(`SELECT iface,chat,thread,platform,user_id,user_email,user_team,user_key_id,coalesce(json_extract(nullif(extra,''),'$.oauth_actor'),'') FROM inbound WHERE id IN
+	rows, err := s.db.Query(`SELECT iface,chat,thread,platform,user_id,user_name,user_email,user_team,user_key_id,coalesce(json_extract(nullif(extra,''),'$.oauth_actor'),'') FROM inbound WHERE id IN
 (SELECT max(id) FROM inbound WHERE platform IN (?,?) AND private=1 AND origin=? AND NOT (iface='telegram' AND (thread LIKE 'biz%' OR chat LIKE 'biz%')) AND coalesce(json_extract(nullif(extra,''),'$.mcp_control'),0)=0 GROUP BY platform,user_id,json_extract(nullif(extra,''),'$.oauth_actor')) ORDER BY id DESC`,
 		core.PlatformTelegram, core.PlatformSlack, core.OriginLive)
 	if err != nil {
@@ -309,7 +309,7 @@ func (s *Store) PrivateChats() (chats []PrivateChat, err error) {
 		var c PrivateChat
 		var actor string
 		p := &c.Principal
-		if err := rows.Scan(&c.Conv.Interface, &c.Conv.Chat, &c.Conv.Thread, &p.Platform, &p.ID, &p.Email, &p.Team, &p.KeyID, &actor); err != nil {
+		if err := rows.Scan(&c.Conv.Interface, &c.Conv.Chat, &c.Conv.Thread, &p.Platform, &p.ID, &p.Name, &p.Email, &p.Team, &p.KeyID, &actor); err != nil {
 			return nil, err
 		}
 		if c.Conv.Interface != p.Platform {
