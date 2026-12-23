@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -31,6 +32,11 @@ func TestMain(m *testing.M) {
 		if harness.ContextHook(os.Stdin, os.Stdout, len(os.Args) == 4 && os.Args[3] == "--strict") != nil {
 			os.Exit(1)
 		}
+		os.Exit(0)
+	}
+	if socket := os.Getenv("FAKE_PAGE_PEER"); socket != "" {
+		code, reply := pageCall(socket, http.MethodGet, nil, nil) // another process than "tailscaled"
+		fmt.Println(code, reply.Result)
 		os.Exit(0)
 	}
 	if socket := os.Getenv("FAKE_CONTROL_MCP"); socket != "" {

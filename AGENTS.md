@@ -114,6 +114,13 @@ the `heimdall-live` unit.
   only add tasks. Slack task admission requires a live-verified OAuth actor.
   External human owner job creates and edits apply at once. Removal
   requires human confirmation.
+- **Owner's page** (owner, 2026-12-23): opt-in `owner_page` takes a new
+  request or the answer to one exact open question from the owner's private
+  web page, only through [docs/owner-page.md](docs/owner-page.md):
+  `tailscale serve` to a root-only socket, the peer proven to be tailscaled by
+  the kernel, one login, one origin, never from the hub itself, ownership read
+  live. It stands for the owner in their private Telegram chat, where a copy
+  of every message appears. Never add another action to it.
 - **Roles.**
   - *Owner (root)*: `ADMIN_USER_IDS` authority only. File admins are admitted employees.
     Config owners are only an explicit non-hub fallback.

@@ -440,7 +440,7 @@ func (r *Runtime) Views() ([]View, error) {
 
 // TaskRow is one task of the admin export (heimdall sched tasks -json):
 // fixed fields only, never a brief, note, evidence, verdict, next step or
-// other free text.
+// other free text but an open question.
 type TaskRow struct {
 	ID         string `json:"id"`
 	Title      string `json:"title"`  // whitespace collapsed, at most 80 characters
@@ -450,6 +450,10 @@ type TaskRow struct {
 	Attempt    int    `json:"attempt"`
 	NeedsOwner bool   `json:"needs_owner"` // held, failed or asking: stopped until the owner looks
 	NextWake   string `json:"next_wake"`   // RFC3339 or empty; no wake time is published yet
+	// The open question, only while the task waits for the owner's answer
+	// (owner, 2026-12-23: he answers it on his page): the one free text here.
+	Question   string `json:"question,omitempty"`
+	QuestionID string `json:"question_id,omitempty"`
 }
 
 const (
@@ -510,6 +514,9 @@ func exportJSON(vs []View, now time.Time) []byte {
 		}
 		at[v.Issue] = since
 		rows = append(rows, TaskRow{ID: v.Issue, Title: title, Origin: origin, Phase: phase, Since: since.UTC().Format(time.RFC3339), Attempt: v.State.Attempt, NeedsOwner: phase == PhaseHeld || phase == PhaseAsking || phase == "failed"})
+		if phase == PhaseAsking {
+			rows[len(rows)-1].Question, rows[len(rows)-1].QuestionID = v.State.Question, v.State.QuestionID
+		}
 	}
 	newest := func(rows []TaskRow) {
 		slices.SortStableFunc(rows, func(a, b TaskRow) int {

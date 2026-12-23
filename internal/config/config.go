@@ -51,6 +51,7 @@ type Config struct {
 	PromptGuard   *PromptGuard             `json:"prompt_guard,omitempty"`
 	Scheduler     *Scheduler               `json:"scheduler,omitempty"`
 	Durable       *Durable                 `json:"durable,omitempty"`
+	OwnerPage     *OwnerPage               `json:"owner_page,omitempty"`
 	RetentionDays *int                     `json:"retention_days,omitempty"` // stored message text kept this long; default 30, 0 = forever
 }
 
@@ -66,6 +67,29 @@ func (c *Config) Retention() time.Duration {
 		days = *c.RetentionDays
 	}
 	return time.Duration(days) * 24 * time.Hour
+}
+
+// OwnerPage lets the owner send requests and answers from his private web page
+// (docs/owner-page.md). Absent: no socket exists.
+type OwnerPage struct {
+	Origin string `json:"origin"` // the page's exact browser origin, https://host[:port]
+	Login  string `json:"login"`  // his Tailscale login
+	Owner  string `json:"owner"`  // telegram:<id> it stands for; ownership itself is checked live
+}
+
+func (o *OwnerPage) validate(telegram bool) error {
+	p, err := core.ParsePrincipalKey(o.Owner)
+	if err != nil || p.Platform != core.PlatformTelegram || !telegram {
+		return errors.New("owner_page.owner must be telegram:<numeric id>, with telegram configured")
+	}
+	u, err := url.Parse(o.Origin)
+	if err != nil || u.Host == "" || u.Host != strings.ToLower(u.Host) || o.Origin != "https://"+u.Host {
+		return errors.New("owner_page.origin must be exactly https://host[:port], in lower case")
+	}
+	if !strings.Contains(o.Login, "@") || strings.ContainsAny(o.Login, " \t\r\n") {
+		return errors.New("owner_page.login must be the owner's Tailscale login")
+	}
+	return nil
 }
 
 // Durable configures durable commitments (docs/durable.md). Disabled by
@@ -414,6 +438,11 @@ func (c *Config) fill(staged bool) error {
 		c.Telegram.BotUsername = strings.TrimPrefix(strings.TrimSpace(c.Telegram.BotUsername), "@")
 		if !botUsername(c.Telegram.BotUsername) {
 			return errors.New("telegram.bot_username must be the bot's Telegram username (5-32 letters, digits or _)")
+		}
+	}
+	if c.OwnerPage != nil {
+		if err := c.OwnerPage.validate(c.Telegram != nil); err != nil {
+			return err
 		}
 	}
 	if g := c.PromptGuard; g != nil && g.LogMaxBytes != 0 && g.LogMaxBytes < 4096 {

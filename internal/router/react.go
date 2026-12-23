@@ -50,8 +50,8 @@ func (c *conv) react(t *turn, items []item) []string {
 	}
 	for i := range items {
 		row := items[i].row
-		if row.Origin != core.OriginLive {
-			continue
+		if row.Origin != core.OriginLive || strings.HasPrefix(row.MsgID, pageMessage) {
+			continue // a page request is no platform message to react to
 		}
 		ref := album[row.Group]
 		if ref == "" {

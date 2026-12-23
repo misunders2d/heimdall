@@ -153,7 +153,6 @@ func TestOwnerDM(t *testing.T) {
 	if k, err := s.OwnerDM(p); err != nil || k != dm {
 		t.Fatalf("%+v %v", k, err)
 	}
-	p.Name = "" // not read back
 	if chats, err := s.PrivateChats(); err != nil || len(chats) != 1 || chats[0] != (PrivateChat{p, dm}) {
 		t.Fatalf("%+v %v", chats, err)
 	}

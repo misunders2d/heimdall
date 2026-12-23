@@ -90,6 +90,39 @@ func TestTelegramBlock(t *testing.T) {
 	}
 }
 
+// The owner's page exists only when configured, for one Telegram owner, one
+// login and one exact origin.
+func TestOwnerPageBlock(t *testing.T) {
+	base := `{"data_dir":"/tmp/h","mode":"corporate","owners":["telegram:1"],"run_as":{"owner":{"user":"root"},"employee":{"user":"worker"}}`
+	tg := `,"telegram":{"bot_username":"heimdall_bot"}`
+	page := func(origin, login, owner string) string {
+		return `,"owner_page":{"origin":"` + origin + `","login":"` + login + `","owner":"` + owner + `"}}`
+	}
+	const origin, login = "https://hub.example.ts.net:9443", "boss@example.com"
+	if c, err := Parse([]byte(base + tg + `}`)); err != nil || c.OwnerPage != nil {
+		t.Fatalf("no block: %+v %v", c, err)
+	}
+	c, err := Parse([]byte(base + tg + page(origin, login, "telegram:1")))
+	if err != nil || *c.OwnerPage != (OwnerPage{origin, login, "telegram:1"}) {
+		t.Fatalf("%+v %v", c, err)
+	}
+	for name, doc := range map[string]string{
+		"no telegram":   base + page(origin, login, "telegram:1"),
+		"slack owner":   base + tg + page(origin, login, "slack:boss@example.com"),
+		"no owner":      base + tg + page(origin, login, ""),
+		"plain http":    base + tg + page("http://hub.example.ts.net:9443", login, "telegram:1"),
+		"path":          base + tg + page(origin+"/", login, "telegram:1"),
+		"upper case":    base + tg + page("https://Hub.example.ts.net:9443", login, "telegram:1"),
+		"no origin":     base + tg + page("", login, "telegram:1"),
+		"no login":      base + tg + page(origin, "", "telegram:1"),
+		"unknown field": base + tg + `,"owner_page":{"origin":"` + origin + `","login":"` + login + `","owner":"telegram:1","open":true}}`,
+	} {
+		if _, err := Parse([]byte(doc)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
 func TestPromptGuardBlock(t *testing.T) {
 	base := `"data_dir":"/tmp/h","mode":"corporate","owners":["telegram:1"],"run_as":{"owner":{"user":"root"},"employee":{"user":"worker"}}`
 	for doc, want := range map[string]int64{

@@ -67,6 +67,7 @@ Secrets never go in it; interfaces read their tokens from the environment.
 | `harness_order` | default order, `codex, claude, pi` |
 | `max_parallel` | conversations running a turn at once |
 | `run_as.owner`, `run_as.employee` | OS `user`, optional working `dir` and `path` for each role |
+| `owner_page` | the owner's requests and answers from his private web page: `origin`, `login`, `owner` ([docs/owner-page.md](docs/owner-page.md)); absent = off, no socket |
 | `commands.unmentioned` | shared addressing policy; default `["stop","cancel"]`, `["all"]` allows every command, `[]` requires addressing for every command |
 | `slack.team_id` | workspace the bot token must belong to; checked with `auth.test` before Socket Mode |
 | `slack.dispatch_concurrency` | normal ingress workers, default `8`, range `1`–`128`; one additional reserved control worker |
