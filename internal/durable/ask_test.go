@@ -84,7 +84,7 @@ func TestAskWaitsForTheOwnersAnswer(t *testing.T) {
 		"MEL-501/1/work/3": {Turn: 3, Wait: time.Millisecond, Next: "ship the blue ones"},
 		"MEL-501/1/work/4": {Turn: 4, Report: "shipped"},
 	}}
-	opt := Options{Assistant: a, Silence: -1}
+	opt := Options{Assistant: a, Silence: 50 * time.Millisecond} // an open question gets no silence notice
 	e := open(t, dir, opt)
 	e.cmd("add MEL-501 Order  the labels")
 	first := e.asking("MEL-501")

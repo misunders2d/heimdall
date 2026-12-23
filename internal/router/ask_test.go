@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -121,6 +122,13 @@ func TestAskAnsweredByReply(t *testing.T) {
 		t.Fatalf("wakes before the answer: %d", n)
 	}
 
+	// The owner's chat turn is running: the reply still goes to the task, at
+	// once, and never steers that turn.
+	e.put(msg(boss, dm, "SLEEP on this", ""))
+	eventuallyTrue(t, "a running chat turn", func() bool {
+		in := fakeharness.Inputs(e.state)
+		return strings.Contains(in[len(in)-1].Text, "SLEEP")
+	})
 	turns := len(fakeharness.Inputs(e.state))
 	answer := "Blue,  but *only* the lid.\n\n– no red \"ever\" 🙂"
 	id := e.put(msg(boss, dm, answer, first))
@@ -137,8 +145,10 @@ func TestAskAnsweredByReply(t *testing.T) {
 		t.Fatalf("wakes %d, last:\n%s", len(prompts), prompts[len(prompts)-1])
 	}
 	if n := len(fakeharness.Inputs(e.state)); n != turns+1 {
-		t.Fatalf("the answer started a chat turn: %d harness inputs, had %d", n, turns)
+		t.Fatalf("the answer reached the chat's engine: %d harness inputs, had %d", n, turns)
 	}
+	e.put(msg(boss, dm, "stop", ""))
+	e.replyIn("dm-owner", "Stopping current run.")
 
 	// The first question is answered: a reply to it is chat, and never
 	// answers the second one.
@@ -225,6 +235,71 @@ func TestAskFailoverCopyIsTheQuestion(t *testing.T) {
 		if q, err := e.st.QuestionAt(tc.chat, tc.id, tc.who); err != nil || q != tc.want {
 			t.Errorf("%+v %s %s: %q %v", tc.chat, tc.id, tc.who, q, err)
 		}
+	}
+}
+
+// oneQuestion is an assistant that asks on its first wake, then reports.
+type oneQuestion struct{ prompts chan string }
+
+func (a oneQuestion) Work(_ context.Context, q durable.WorkRequest) (durable.WorkResult, error) {
+	a.prompts <- q.Prompt
+	if strings.HasSuffix(q.Key, "/work/1") {
+		return durable.WorkResult{Turn: 1, Ask: "Blue or red?"}, nil
+	}
+	return durable.WorkResult{Turn: 2, Report: "done"}, nil
+}
+
+// End to end: the Telegram creator's chat is gone, the copy arrives in
+// their Slack DM, and their reply in its thread answers the task; another
+// person's there does not.
+func TestAskFailoverCopyAnswered(t *testing.T) {
+	e := newFailover(t, failing("telegram/1"))
+	a := oneQuestion{make(chan string, 4)}
+	rt, err := durable.Open(durable.Options{Path: filepath.Join(t.TempDir(), "durable.db"), Outbox: e.st, Assistant: a, Silence: -1, Wake: e.r.wake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Launch(); err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e.r.mu.Lock()
+	e.r.ctx, e.r.opt.Work = ctx, rt
+	e.r.mu.Unlock()
+	rt.Command(durable.Caller{Principal: bossTG, Role: core.RoleOwner, Conv: core.ConvKey{Interface: "telegram", Chat: "1"}, MsgID: "a1", Live: true, Private: true}, "add MEL-620 Pick a color")
+	<-a.prompts
+	var copied core.Outbound
+	select {
+	case copied = <-e.slack.out:
+	case <-time.After(20 * time.Second):
+		t.Fatal("no copy")
+	}
+	want(t, copied, "Could not deliver this to telegram 1", "Blue or red?", "Just reply to this message.")
+	phase(t, rt, "MEL-620", durable.PhaseAsking)
+	id := fmt.Sprint("p", copied.ID)
+	reply := core.Inbound{Conv: core.ConvKey{Interface: "slack", Chat: "Downer", Thread: id}, From: bossSlack, MsgID: "s1", Origin: core.OriginLive, Private: true, ReplyToBot: id, Text: "blue, please"}
+	stranger := reply
+	stranger.From, stranger.MsgID, stranger.Text = core.SlackPrincipal("other@example.test", "T", "Other"), "s0", "red"
+	for _, in := range []core.Inbound{stranger, reply} {
+		if err := e.r.accept(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case p := <-a.prompts:
+		if !strings.Contains(p, "blue, please") || strings.Contains(p, "red\n") && !strings.Contains(p, "Blue or red?") {
+			t.Fatalf("prompt:\n%s", p)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the reply to the copy did not answer")
+	}
+	select {
+	case out := <-e.slack.out:
+		want(t, out, "Got it, passed to MEL-620.")
+	case <-time.After(20 * time.Second):
+		t.Fatal("no acknowledgement")
 	}
 }
 
