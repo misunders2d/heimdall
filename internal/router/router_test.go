@@ -153,6 +153,7 @@ func (f *fakeIface) Send(_ context.Context, out core.Outbound) error {
 		f.sent[out.File.Path] = string(b)
 		f.mu.Unlock()
 	}
+	out.SentAs(fmt.Sprint("p", out.ID)) // as Telegram and Slack name their messages
 	f.out <- out
 	return nil
 }
