@@ -518,6 +518,14 @@ func (r *Router) deliver(ctx context.Context, i Interface) {
 			continue
 		}
 		row.Outbound.ID, row.Outbound.Attempt = row.ID, row.Attempts
+		if row.Question != "" {
+			// Kept at once: a reply may arrive before Sent is recorded.
+			row.Outbound.Sent = func(id string) {
+				if err := r.store.SentAs(row.ID, id); err != nil {
+					r.log.Printf("outbound %d: question's message not recorded; a reply to it is ordinary chat: %v", row.ID, err)
+				}
+			}
+		}
 		err = r.sendSafely(ctx, i, row.Outbound)
 		var perm PermanentError
 		var record func() error
@@ -1099,6 +1107,9 @@ func (c *conv) routeRow(row store.InboundRow, choice *command) bool {
 	}
 	if row.InterfaceReply != "" {
 		c.answer(row, store.CommandEnd{Detail: "interface warning"}, row.InterfaceReply)
+		return false
+	}
+	if c.answerQuestion(row, role) {
 		return false
 	}
 	if j := c.r.opt.Jobs; j != nil && row.Origin == core.OriginLive {
@@ -2172,6 +2183,7 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 			spec.ScheduledJob, spec.ScheduledRun = t.job.Job, t.job.Run
 			spec.OneShot, spec.Timeout = true, t.job.Timeout
 		}
+		spec.Turn = t.id
 		if t.review != nil && t.review.SlackWork != nil {
 			live, err := c.r.store.SlackWatch(target.Chat, target.Thread)
 			if err != nil || !live.Matches(t.review.SlackWork.Watch.Ref()) {

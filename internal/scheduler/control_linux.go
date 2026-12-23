@@ -248,7 +248,7 @@ func (c *Control) caller(ctx context.Context, origin []Caller) (Caller, error) {
 	if !ok || r != core.RoleOwner {
 		return Caller{}, errors.New("bound caller is not a current owner")
 	}
-	return Caller{Principal: p, Role: r, Conv: k, Private: who.Private, OAuthActor: actor, OAuthInstallation: installation, External: who.External, Registered: who.Registered}, nil
+	return Caller{Principal: p, Role: r, Conv: k, Private: who.Private, OAuthActor: actor, OAuthInstallation: installation, External: who.External, Registered: who.Registered, Answer: who.Answer}, nil
 }
 
 // scheduledCaller binds a router-started scheduled run. The router already
@@ -428,7 +428,7 @@ func (c *Control) executeLocked(ctx context.Context, uid uint32, req ControlRequ
 		return fail(errors.New("receipt fields require acknowledge"))
 	}
 	if req.Action == "discover" {
-		return ControlResult{Reply: "list, show, history, checkpoint, create, edit, run, pause, resume, stop, remove, acknowledge; task_add, task_list, task_show, task_wake, task_pause, task_resume, task_close for durable tasks (task_add: id = Linear issue, title, request_id; worked by your own assistant until verified; no worker, resource, gate or next step; task_wake: id + request_id, wakes it now). acknowledge requires the exact failed receipt key/revision/outbound_id, retains history and never replays. create/edit/remove prepare a draft in the originating conversation; only its real human can confirm there (an external or trusted T3 owner origin's create/edit apply at once; removal still asks). Other operations use existing job commands. Identity is bound by OS peer credentials and the active verified ingress turn."}
+		return ControlResult{Reply: "list, show, history, checkpoint, create, edit, run, pause, resume, stop, remove, acknowledge; task_add, task_list, task_show, task_wake, task_answer, task_pause, task_resume, task_close for durable tasks (task_add: id = Linear issue, title, request_id; worked by your own assistant until verified; no worker, resource, gate or next step; task_wake: id + request_id, wakes it now; task_answer: id + request_id, gives the task's open question the owner's own message of this turn). acknowledge requires the exact failed receipt key/revision/outbound_id, retains history and never replays. create/edit/remove prepare a draft in the originating conversation; only its real human can confirm there (an external or trusted T3 owner origin's create/edit apply at once; removal still asks). Other operations use existing job commands. Identity is bound by OS peer credentials and the active verified ingress turn."}
 	}
 	var job store.Job
 	if req.ID != "" {
@@ -621,6 +621,15 @@ func (c *Control) task(uid uint32, req ControlRequest, who Caller, valid []func(
 		if req.ID == "" || bad(req.ID, 64) || strings.ContainsAny(req.ID, " \t") || req.Title != "" {
 			return fail("task_wake takes only an issue id and request_id")
 		}
+	case "task_answer":
+		// The answer is the owner's own stored message of this live turn:
+		// the request carries no text.
+		if who.Answer == nil || who.External != "" || who.Registered != "" || !who.Private {
+			return fail("task_answer needs the owner's own live message in their private chat")
+		}
+		if req.ID == "" || bad(req.ID, 64) || strings.ContainsAny(req.ID, " \t") || req.Title != "" {
+			return fail("task_answer takes only an issue id and request_id: the answer is the owner's own message")
+		}
 	case "task_pause", "task_resume", "task_close":
 		if who.Registered != "" && !c.manages(who, req.Action) {
 			return fail(who.Registered + " may only task_add, task_list and task_show" + c.managed())
@@ -629,7 +638,7 @@ func (c *Control) task(uid uint32, req ControlRequest, who Caller, valid []func(
 			return fail(req.Action + " takes only an issue id and request_id")
 		}
 	default:
-		return fail("unsupported task action (task_add, task_list, task_show, task_wake, task_pause, task_resume, task_close)")
+		return fail("unsupported task action (task_add, task_list, task_show, task_wake, task_answer, task_pause, task_resume, task_close)")
 	}
 	if req.RequestID == "" || bad(req.RequestID, 128) {
 		return fail("mutation requires a stable request_id (1-128 bytes); reuse only for the same request")

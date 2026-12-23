@@ -110,6 +110,10 @@ type Caller struct {
 	// tasks of its creator (Control.manages); set only by the control
 	// resolver.
 	Registered string
+	// Answer reads what the person wrote to this live turn since a time: the
+	// first message's identity and their words, never the model's
+	// (task_answer). Set by the router for a live chat turn only.
+	Answer func(since time.Time) (from, text string, err error)
 }
 
 // Target is where a job delivers.

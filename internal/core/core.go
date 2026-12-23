@@ -222,6 +222,10 @@ type Inbound struct {
 	// as the message being replied to or a forward's origin. It is shown
 	// before Text and is never parsed for commands or identity.
 	Context string
+	// ReplyToBot is the ID of the message a private plain-text message (no
+	// file, no forward) replies to, as the platform says: a Telegram reply to
+	// the bot's message, or a Slack thread's root (which may be anyone's).
+	ReplyToBot string
 	// InterfaceReply is a trusted adapter warning, answered durably without a harness.
 	ControlIngress int
 	InterfaceReply string
@@ -439,6 +443,19 @@ type Outbound struct {
 	// row Heimdall addressed there itself (task notices, alerts, private
 	// copies): the interface checks it is still theirs before each send.
 	PrivateTo string
+	// Question is the ID of the durable task question this message asks its
+	// owner (kept by a failover copy): a reply to it there is the answer.
+	Question string
+	// Sent, when set (questions only), is told the platform's ID of each
+	// message this row became, as soon as it is known. Never stored.
+	Sent func(id string)
+}
+
+// SentAs tells Sent the platform's ID of one posted message.
+func (o Outbound) SentAs(id string) {
+	if o.Sent != nil && id != "" {
+		o.Sent(id)
+	}
 }
 
 // SetFailover makes p the owner the reply is for; the zero Principal is nobody.

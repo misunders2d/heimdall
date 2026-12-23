@@ -312,6 +312,7 @@ func (s *Slack) sendTextVia(ctx context.Context, out core.Outbound, asOwner bool
 			return err
 		}
 		if ts != "" {
+			out.SentAs(ts)
 			return nil
 		}
 	}
@@ -334,6 +335,7 @@ func (s *Slack) sendTextVia(ctx context.Context, out core.Outbound, asOwner bool
 				return err
 			}
 			if ts != "" {
+				out.SentAs(ts)
 				continue
 			}
 		}
@@ -362,6 +364,7 @@ func (s *Slack) sendTextVia(ctx context.Context, out core.Outbound, asOwner bool
 		}
 		err := api.call(ctx, "chat.postMessage", args, &response, before...)
 		if err == nil && response.TS != "" {
+			out.SentAs(response.TS)
 			continue
 		}
 		if err == nil {
@@ -376,6 +379,7 @@ func (s *Slack) sendTextVia(ctx context.Context, out core.Outbound, asOwner bool
 				}
 				ts, _ := api.findDelivery(ctx, out.Conv, id, "heimdall_reply", reconciliationOldest(out))
 				if ts != "" {
+					out.SentAs(ts)
 					found = true
 					break
 				}
