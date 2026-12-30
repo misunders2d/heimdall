@@ -53,6 +53,7 @@ type piRPCBridge struct {
 	detached             bool // owned by a passive continuation, with no prompt request
 	awaitSettle          bool // prompt completed while steers were still queued; publish on session_settled
 	published            bool
+	revising             bool // OMP Advisor requested a revision of the current input's draft
 	failure, human       string
 	session              string // the session directory name
 	closed               chan struct{}
@@ -288,6 +289,7 @@ func (b *piRPCBridge) event(raw []byte) {
 		b.activityMessageID = ""
 		b.readyOnce.Do(func() { close(b.ready) })
 	case "agent_end":
+		b.revising = false
 		// OMP treats stdin EOF as disconnect and may exit before emitting settlement.
 		b.ended = true
 		b.active = false
@@ -341,8 +343,15 @@ func (b *piRPCBridge) event(raw []byte) {
 		var native struct {
 			Steering    bool   `json:"steering"`
 			Attribution string `json:"attribution"`
+			CustomType  string `json:"customType"`
 		}
 		_ = json.Unmarshal(e.Message, &native)
+		if role == "user" {
+			b.revising = false
+		}
+		if b.omp && b.warm && !b.detached && b.active && role == "custom" && native.CustomType == "advisor" && native.Attribution == "agent" {
+			b.revising = b.answer != ""
+		}
 		if role == "user" && b.active && (!b.omp || e.MessageID != "" && native.Steering && native.Attribution == "user") {
 			for id, p := range b.pending {
 				if text == p.text {
@@ -383,11 +392,12 @@ func (b *piRPCBridge) event(raw []byte) {
 			if strings.TrimSpace(text) == "" {
 				break
 			}
-			// A second final message for the same input (OMP's advisor
-			// reviews the answer and the model replies again) adds to the
-			// answer, never replaces it (live 2026-11-27: the 09:00 security
-			// report was dropped and only its follow-up "correction" sent).
-			b.answers = keepAnswer(b.answers, b.answer)
+			// Only replace a marked draft once a non-empty revision arrives.
+			// Preserve earlier inputs, ordinary follow-ups and one-shot reports.
+			if !b.revising {
+				b.answers = keepAnswer(b.answers, b.answer)
+			}
+			b.revising = false
 			b.answer = core.RedactMCPCallbacks(text)
 		}
 	case "extension_ui_request":

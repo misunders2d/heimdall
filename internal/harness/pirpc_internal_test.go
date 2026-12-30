@@ -12,6 +12,49 @@ const ompInitialAnswer = `{"type":"agent_start"}
 {"type":"agent_end"}
 `
 
+// OMP with strict Advisor catch-up emits the draft, the native Advisor
+// message and the revision inside a single run before prompt_result.
+func TestOMPAdvisorRevision(t *testing.T) {
+	const draft = `{"type":"agent_start"}
+{"type":"message_end","message":{"role":"assistant","content":"draft","stopReason":"stop"}}
+`
+	const advisor = `{"type":"message_start","message":{"role":"custom","customType":"advisor","attribution":"agent"}}
+`
+	const final = `{"type":"message_end","message":{"role":"assistant","content":"final","stopReason":"stop"}}
+`
+	const steer = `{"type":"message_start","messageId":"u","message":{"role":"user","content":"another question","steering":true,"attribution":"user"}}
+`
+	const settled = `{"type":"agent_end"}
+{"type":"prompt_result","id":"heimdall-initial","status":"completed","sessionSettled":true}
+`
+	for _, tc := range []struct {
+		name, events string
+		want         []string
+	}{
+		{"revision", advisor + final, []string{"final"}},
+		{"no revision", advisor, []string{"draft"}},
+		{"unmarked follow-up", final, []string{"draft", "final"}},
+		{"new user input", advisor + steer + final, []string{"draft", "final"}},
+		{"revision after steer", steer + final + advisor + final, []string{"draft", "final"}},
+		{"unrelated extension", strings.Replace(advisor, "advisor", "other", 1) + final, []string{"draft", "final"}},
+		{"untrusted attribution", strings.Replace(advisor, "agent", "user", 1) + final, []string{"draft", "final"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &piRPCBridge{ctx: t.Context(), warm: true, omp: true, ready: make(chan struct{}), answered: make(chan struct{}),
+				pending: map[string]*pendingSteer{"u": {text: "another question", result: make(chan SteerOutcome, 1)}}, seen: map[string]string{}}
+			_, _ = b.Write([]byte(draft + tc.events))
+			if b.settled() || b.outcome().answer != "" {
+				t.Fatal("published before settlement")
+			}
+			_, _ = b.Write([]byte(settled))
+			got := b.outcome()
+			if got.failure != "" || !slices.Equal(got.answers, tc.want) || got.answer != strings.Join(tc.want, "\n\n") {
+				t.Fatalf("got %+v, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestOMPStdinStaysOpenUntilSettlement(t *testing.T) {
 	for _, tc := range []struct {
 		name, pending, terminal string
