@@ -1934,11 +1934,9 @@ func (c *conv) runTurn(ctx context.Context, t *turn, batch []item, attempt int) 
 		prevPolicy, stale := "", false
 		if err == nil && prev != "" {
 			prevPolicy, err = c.r.store.SessionPolicy(c.key, t.who, h)
-			// Codex keeps a thread's first developer instructions on
-			// thread/resume: a thread launched with another policy (before
-			// one was configured, or after it was removed) starts fresh,
-			// with the pointer.
-			stale = h == "codex" && prevPolicy != policy.Hash
+			// Codex retains initial instructions. OMP can reuse the committed
+			// system prompt on resume despite an updated launch flag.
+			stale = (h == "codex" || h == "omp") && prevPolicy != policy.Hash
 		}
 		liveID := ""
 		var liveWorker *harness.Run

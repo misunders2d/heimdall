@@ -376,6 +376,10 @@ Heimdall waits for them. Local mode exits once turns and deliveries finish,
 then shuts down idle workers. Native session-end hooks fire at worker exit;
 per-turn hooks still fire per turn.
 
+Heimdall starts a fresh OMP or Codex session when the policy is added,
+changed or removed. Both engines can retain old instructions on resume.
+Unchanged policy allows normal session reuse.
+
 In warm owner chats, OMP reviews the final answer when Advisor is enabled.
 A per-process configuration overlay sets `advisor.reviewMode: agent-end` and
 `advisor.syncBacklog: strict` so the review finishes before the prompt settles.

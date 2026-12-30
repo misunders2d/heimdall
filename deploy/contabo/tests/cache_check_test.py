@@ -496,6 +496,20 @@ class Policy(unittest.TestCase):
         fails, _ = cc.policy_check(engine, "t", events, text, rules, since, stale)
         return fails
 
+    def test_omp_committed_system_prompt_and_launch_must_agree(self):
+        def head(*parts):
+            return {"type": "custom", "customType": "committed-head",
+                    "data": {"systemPrompt": list(parts)}}
+        launch = [POLICY + "\n\n" + RULES]
+        good = head("base", *launch)
+        self.assertEqual(self.gate("omp", [good, good], rules=launch), [])
+        for events in ([head("old")], [good, head("old")], [head(POLICY, POLICY)],
+                       [good, {"type": "message", "message": {"role": "user", "content": POLICY}}],
+                       [head(POLICY, cc.HOOK_MARKER)], [dict(good, extra=POLICY)]):
+            self.assertTrue(self.gate("omp", events, rules=launch))
+        self.assertTrue(self.gate("omp", [good], rules=[RULES]))
+        self.assertTrue(self.gate("omp", [good], rules=launch, stale=("base",)))
+
     def test_marker_only_hook_copy_fails_with_synthetic_policy(self):
         hook = cc.HOOK_MARKER + ", always-on user policy:\nthe live owner policy, not the synthetic one"
         self.assertEqual(self.gate("claude", claude_policy_events(["base", POLICY + "\n\n" + RULES])), [])

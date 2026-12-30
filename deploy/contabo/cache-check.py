@@ -42,8 +42,8 @@ fails with a synthetic policy too. Then two relaunches of `heimdall local`
 on the same data: turn 3 (same policy) must resume the same session, carry
 the policy the same way and read from cache at least 90% of turn 2's last
 request; the policy is edited, and turn 4 must carry the new text once and
-the pre-edit text nowhere (Claude and Pi in the same session, Codex in a
-fresh thread, since thread/resume keeps its first instructions).
+the pre-edit text nowhere (Claude and Pi in the same session, Codex and OMP in a
+fresh session, since resume can keep the original instructions).
 
     cache-check.py --policy-record ENGINE RECORD POLICY [AGENTS]
 
@@ -397,7 +397,16 @@ def policy_counts(engine, events, text, rules=None, since=0):
     channel, other, copies = 0, 0, 0
     if engine in ("pi", "omp"):
         system = None
+        heads = []
         for e in events:
+            if engine == "omp" and e.get("type") == "custom" and e.get("customType") == "committed-head":
+                # OMP records the effective system prompt. Check every saved
+                # version independently of the launch flag. Other fields
+                # still count as outside the system channel.
+                n = count_in((e.get("data") or {}).get("systemPrompt"), text)
+                heads.append(n)
+                other += count_in(e, text) - n
+                continue
             m = e.get("message") or {}
             if e.get("type") == "message" and m.get("role") == "system":
                 # The newest system message that carries the addendum (Pi
@@ -413,6 +422,10 @@ def policy_counts(engine, events, text, rules=None, since=0):
             if engine == "omp" or system is None or rule_n != 1:
                 channel = rule_n
             copies = len(rules)
+        if heads and text != HOOK_MARKER and channel == 1:
+            channel = next((n for n in heads if n != 1), 1)
+        if text == HOOK_MARKER:
+            other += sum(heads)
     elif engine == "claude":
         shapes = claude_shapes(events, since)
         ev = events[since:]
@@ -772,7 +785,7 @@ def policy_gate(binary, engine, work, limit, policy, sid, rules):
     edit_policy(policy)
     text = canonical(policy)
     ok, sid4, rules4 = relaunch(binary, engine, work, limit, POLICY_RELAUNCH[1])
-    want_new = engine == "codex"
+    want_new = engine in ("codex", "omp")
     if not ok or not sid4 or (sid4 != sid) != want_new:
         fails.append(f"policy edit: turn 4 {'got no reply' if not ok else ('kept the stale Codex thread' if want_new else 'did not resume the session')}")
     else:
@@ -780,7 +793,7 @@ def policy_gate(binary, engine, work, limit, policy, sid, rules):
         if path4 and path4 != created:
             with open(work + "/created.txt", "a") as fh:
                 fh.write(path4 + "\n")
-        # Turn 4 alone (a fresh Codex thread is a new record), with the
+        # Turn 4 alone (a fresh session is a new record), with the
         # pre-edit text as stale: a resumed old thread or a hook copy of the
         # unedited live file fails.
         f, l = policy_check(name, "after the edit", ev4, text, rules4, since=seen if sid4 == sid else 0, stale=(before,))
