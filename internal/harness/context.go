@@ -123,14 +123,35 @@ func lookupContext(in io.Reader) (string, error) {
 	return "", errors.New("native input context unavailable")
 }
 
+// Reused turns get a fresh Spec, so the bridge checks the actual input.
+func (s Spec) reviewOMPAnswer(warm bool) bool {
+	return s.Harness == "omp" && warm && s.Caller.Role == core.RoleOwner
+}
+
 func prepareContext(s Spec, args []string) (string, []string, error) {
 	// One --append-system-prompt carries the policy and the session rules
 	// together (sessionRules), never two flags.
 	rules := s.sessionRules()
-	if s.Harness == "omp" && rules != "" {
-		// OMP takes the session rules like Pi (--append-system-prompt,
-		// verified on omp 19.4.4); its turn context stays in the prompt.
-		return "", append(args, "--append-system-prompt", rules), nil
+	if s.Harness == "omp" {
+		if rules != "" {
+			args = append(args, "--append-system-prompt", rules)
+		}
+		if !s.reviewOMPAnswer(s.warm) {
+			return "", args, nil
+		}
+		// Otherwise OMP can settle the prompt before Advisor finishes, then
+		// start a separate run for its correction. Wait at the final answer
+		// only. The overlay neither enables Advisor nor changes its model.
+		dir, err := os.MkdirTemp("", "heimdall-omp-")
+		if err != nil {
+			return "", nil, err
+		}
+		path := filepath.Join(dir, "review.yml")
+		if err := os.WriteFile(path, []byte("advisor:\n  reviewMode: agent-end\n  syncBacklog: strict\n"), 0600); err != nil {
+			os.RemoveAll(dir)
+			return "", nil, err
+		}
+		return dir, append(args, "--config", path), nil
 	}
 	if s.Harness != "pi" && s.Harness != "claude" {
 		return "", args, nil

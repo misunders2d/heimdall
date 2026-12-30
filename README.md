@@ -376,6 +376,13 @@ Heimdall waits for them. Local mode exits once turns and deliveries finish,
 then shuts down idle workers. Native session-end hooks fire at worker exit;
 per-turn hooks still fire per turn.
 
+In warm owner chats, OMP reviews the final answer when Advisor is enabled.
+A per-process configuration overlay sets `advisor.reviewMode: agent-end` and
+`advisor.syncBacklog: strict` so the review finishes before the prompt settles.
+This can add review latency. A nonempty revision after a native Advisor note
+replaces the pending draft for that input. Earlier replies to separate inputs
+are preserved. Standalone OMP settings and scheduled reports are unchanged.
+
 A conversation is a chat, or one thread in it: `!use` in a thread changes
 neither the other threads nor the chat itself. Each verified caller has
 their own native session per conversation. A message sent

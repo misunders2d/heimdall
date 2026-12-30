@@ -10,6 +10,42 @@ import (
 	"github.com/misunders2d/heimdall/internal/core"
 )
 
+func TestOMPReviewOverlay(t *testing.T) {
+	for _, tc := range []struct {
+		role core.Role
+		warm bool
+	}{
+		{core.RoleOwner, true},
+		{core.RoleOwner, false},
+		{core.RoleEmployee, true},
+	} {
+		s := Spec{Harness: "omp", Instructions: "rules", Caller: Caller{Role: tc.role}, warm: tc.warm}
+		dir, args, err := prepareContext(s, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dir != "" {
+			defer os.RemoveAll(dir)
+		}
+		if len(args) < 2 || args[0] != "--append-system-prompt" || args[1] != "rules" {
+			t.Fatalf("session rules changed: %v", args)
+		}
+		if tc.role != core.RoleOwner || !tc.warm {
+			if dir != "" || len(args) != 2 {
+				t.Fatalf("unexpected overlay for %+v: %v", tc, args)
+			}
+			continue
+		}
+		if dir == "" || len(args) != 4 || args[2] != "--config" {
+			t.Fatalf("missing overlay: %v", args)
+		}
+		got, err := os.ReadFile(args[3])
+		if err != nil || string(got) != "advisor:\n  reviewMode: agent-end\n  syncBacklog: strict\n" {
+			t.Fatalf("review settings: %q, %v", got, err)
+		}
+	}
+}
+
 func TestContextHookRepeatedHumanText(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HD_CONTEXT_DIR", dir)

@@ -562,7 +562,7 @@ func Start(ctx context.Context, spec Spec) (*Run, error) {
 	}
 	switch d.style {
 	case sessionDir:
-		r.bridge, err = newPiRPCBridge(bridgeCtx, cmd, spec.Prompt, spec.Images, spec.Session.ID, spec.Harness == "omp")
+		r.bridge, err = newPiRPCBridge(bridgeCtx, cmd, spec)
 	case sessionID:
 		r.bridge, err = newClaudeStreamBridge(bridgeCtx, cmd, spec.Prompt, spec.Images, spec.Session.ID)
 	case sessionThread:

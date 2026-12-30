@@ -290,7 +290,7 @@ func (w *worker) next(spec Spec, deadline time.Time, born time.Time) (*Run, erro
 	var err error
 	switch spec.Harness {
 	case "pi", "omp":
-		r.bridge, err = newPiRPCBridge(ctx, cmd, spec.Prompt, spec.Images, spec.Session.ID, spec.Harness == "omp")
+		r.bridge, err = newPiRPCBridge(ctx, cmd, spec)
 	case "claude":
 		r.bridge, err = newClaudeStreamBridge(ctx, cmd, spec.Prompt, spec.Images, spec.Session.ID)
 	case "codex":
