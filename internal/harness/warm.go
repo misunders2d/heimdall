@@ -871,9 +871,8 @@ func (p *Pool) cleanEmployeeOMPRotation(e *warmEntry, s Spec, epoch uint64) bool
 // owner's policy changed since the worker launched: the worker (whose
 // launch carries the old policy) is replaced and the session resumed cold
 // with the new one. Claude reads an updated --append-system-prompt on
-// --resume (Plan A, proven on 2.1.337); Pi and OMP build their system prompt
-// at launch. A Codex thread never gets here with another policy: the router
-// starts it fresh, since thread/resume keeps its first instructions.
+// --resume (Plan A, proven on 2.1.337); Pi builds its system prompt at
+// launch. The router starts OMP and Codex fresh after a policy change.
 func (p *Pool) cleanPolicyRotation(e *warmEntry, s Spec, epoch uint64) bool {
 	if s.LiveWorkerOnly != e.run || !s.Session.Resume || e.run.policy == s.Policy {
 		return false

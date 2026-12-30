@@ -77,7 +77,8 @@ same two turns on the engine's own CLI, without Heimdall, for comparison.
 Through Heimdall it also runs the owner-policy gate (engines but AGY):
 the policy text exactly once in the engine's system-prompt channel and
 nowhere else, a relaunch that resumes the session from cache, and a policy
-edit that reaches turn 4 (Codex in a fresh thread). Run it with
+edit that reaches turn 4 (fresh session for Codex and OMP). The gate checks
+OMP’s saved system prompts as well as its launch flag. Run it with
 `CACHE_CHECK_POLICY=<live APPEND_SYSTEM.md>` so a prompt hook's second copy
 fails the gate. For employee Claude, check a live employee turn's transcript
 with `cache-check.py --policy-record claude RECORD POLICY AGENTS`.

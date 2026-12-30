@@ -48,112 +48,122 @@ func policyBody(v string) string {
 	return routerPolicyStart + "\npolicy version " + v + "\n" + routerPolicyEnd + "\n"
 }
 
-func codexBinding(t *testing.T, e *env) (id, policy string) {
+func policyBinding(t *testing.T, e *env, h string) (id, policy string) {
 	t.Helper()
-	id, _, err := e.st.Session(ownerDM, tgOwner.Key(), "codex")
+	id, _, err := e.st.Session(ownerDM, tgOwner.Key(), h)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if policy, err = e.st.SessionPolicy(ownerDM, tgOwner.Key(), "codex"); err != nil {
+	if policy, err = e.st.SessionPolicy(ownerDM, tgOwner.Key(), h); err != nil {
 		t.Fatal(err)
 	}
 	return id, policy
 }
 
-// Codex keeps a thread's first developer instructions on thread/resume
-// (proven on 0.174.0): an unchanged policy resumes the thread (cache kept),
-// an edited one starts a fresh thread that carries it.
-func TestPolicyCodexThreadFollowsPolicy(t *testing.T) {
-	e, path := policyEnv(t, "codex", policyBody("1"))
-	v1, _ := harness.ReadPolicy(path)
-	e.ask(ownerDM, "hey")
-	first, stored := codexBinding(t, e)
-	if first == "" || stored != v1.Hash {
-		t.Fatalf("session %q policy %q, want %q", first, stored, v1.Hash)
-	}
-	e.ask(ownerDM, "again")
-	if id, stored := codexBinding(t, e); id != first || stored != v1.Hash {
-		t.Fatalf("unchanged policy rotated the thread: %q -> %q (%q)", first, id, stored)
-	}
-	writeRouterPolicy(t, path, policyBody("2"))
-	v2, _ := harness.ReadPolicy(path)
-	e.ask(ownerDM, "after the edit")
-	second, stored := codexBinding(t, e)
-	if second == first || stored != v2.Hash {
-		t.Fatalf("policy edit kept thread %q (%q -> %q)", second, stored, v2.Hash)
-	}
-	e.ask(ownerDM, "and again")
-	if id, stored := codexBinding(t, e); id != second || stored != v2.Hash {
-		t.Fatalf("new thread not resumed: %q -> %q", second, id)
-	}
-	in := fakeharness.Inputs(e.state)
-	last := in[len(in)-1].Instructions
-	if !strings.HasPrefix(last, routerPolicyStart) || strings.Count(last, routerPolicyStart) != 1 || strings.Count(last, routerPolicyEnd) != 1 || !strings.Contains(last, "policy version 2") || !strings.Contains(last, "Heimdall jobs:") {
-		t.Fatalf("codex developer instructions %q", last)
+// Both engines can retain the first policy across a resume.
+func TestPolicyThreadFollowsPolicy(t *testing.T) {
+	for _, h := range []string{"codex", "omp"} {
+		t.Run(h, func(t *testing.T) {
+			e, path := policyEnv(t, h, policyBody("1"))
+			v1, _ := harness.ReadPolicy(path)
+			e.ask(ownerDM, "hey")
+			first, stored := policyBinding(t, e, h)
+			if first == "" || stored != v1.Hash {
+				t.Fatalf("session %q policy %q, want %q", first, stored, v1.Hash)
+			}
+			e.ask(ownerDM, "again")
+			if id, stored := policyBinding(t, e, h); id != first || stored != v1.Hash {
+				t.Fatalf("unchanged policy rotated the thread: %q -> %q (%q)", first, id, stored)
+			}
+			writeRouterPolicy(t, path, policyBody("2"))
+			v2, _ := harness.ReadPolicy(path)
+			e.ask(ownerDM, "after the edit")
+			second, stored := policyBinding(t, e, h)
+			if second == first || stored != v2.Hash {
+				t.Fatalf("policy edit kept thread %q (%q -> %q)", second, stored, v2.Hash)
+			}
+			e.ask(ownerDM, "and again")
+			if id, stored := policyBinding(t, e, h); id != second || stored != v2.Hash {
+				t.Fatalf("new thread not resumed: %q -> %q", second, id)
+			}
+			in := fakeharness.Inputs(e.state)
+			last := in[len(in)-1].Instructions
+			if !strings.HasPrefix(last, routerPolicyStart) || strings.Count(last, routerPolicyStart) != 1 || strings.Count(last, routerPolicyEnd) != 1 || !strings.Contains(last, "policy version 2") || !strings.Contains(last, "Heimdall jobs:") {
+				t.Fatalf("session instructions %q", last)
+			}
+		})
 	}
 }
 
-// A Codex thread from before the policy was configured (no recorded hash)
+// A thread from before the policy was configured (no recorded hash)
 // starts fresh once; then it resumes.
-func TestPolicyCodexPreCutoverThreadRotates(t *testing.T) {
-	e := schedEnv(t, []string{"codex"}, "codex")
-	e.ask(ownerDM, "before")
-	old, stored := codexBinding(t, e)
-	if old == "" || stored != "" {
-		t.Fatalf("pre-cutover binding %q %q", old, stored)
-	}
-	e.stop()
-	path := filepath.Join(t.TempDir(), "APPEND_SYSTEM.md")
-	writeRouterPolicy(t, path, policyBody("1"))
-	p, err := harness.NewPolicy(path, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.opt.Policy = p
-	e.start()
-	e.ask(ownerDM, "after")
-	fresh, stored := codexBinding(t, e)
-	if fresh == old || stored != p.Current().Hash {
-		t.Fatalf("pre-cutover thread resumed: %q -> %q (%q)", old, fresh, stored)
-	}
-	e.ask(ownerDM, "next")
-	if id, _ := codexBinding(t, e); id != fresh {
-		t.Fatalf("post-cutover thread not resumed: %q -> %q", fresh, id)
+func TestPolicyPreCutoverThreadRotates(t *testing.T) {
+	for _, h := range []string{"codex", "omp"} {
+		t.Run(h, func(t *testing.T) {
+			e := schedEnv(t, []string{h}, h)
+			e.ask(ownerDM, "before")
+			old, stored := policyBinding(t, e, h)
+			if old == "" || stored != "" {
+				t.Fatalf("pre-cutover binding %q %q", old, stored)
+			}
+			e.stop()
+			path := filepath.Join(t.TempDir(), "APPEND_SYSTEM.md")
+			writeRouterPolicy(t, path, policyBody("1"))
+			p, err := harness.NewPolicy(path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.opt.Policy = p
+			e.start()
+			e.ask(ownerDM, "after")
+			fresh, stored := policyBinding(t, e, h)
+			if fresh == old || stored != p.Current().Hash {
+				t.Fatalf("pre-cutover thread resumed: %q -> %q (%q)", old, fresh, stored)
+			}
+			e.ask(ownerDM, "next")
+			if id, _ := policyBinding(t, e, h); id != fresh {
+				t.Fatalf("post-cutover thread not resumed: %q -> %q", fresh, id)
+			}
+		})
 	}
 }
 
-// Removing policy_file starts a fresh Codex thread too: a resumed thread
-// would keep the removed policy in its developer instructions.
-func TestPolicyCodexRemovalRotates(t *testing.T) {
-	e, _ := policyEnv(t, "codex", policyBody("1"))
-	e.ask(ownerDM, "with policy")
-	old, stored := codexBinding(t, e)
-	if old == "" || stored == "" {
-		t.Fatalf("binding %q %q", old, stored)
-	}
-	e.stop()
-	e.opt.Policy = nil
-	e.start()
-	e.ask(ownerDM, "policy removed")
-	fresh, stored := codexBinding(t, e)
-	if fresh == old || stored != "" {
-		t.Fatalf("removed policy resumed thread %q -> %q (%q)", old, fresh, stored)
-	}
-	in := fakeharness.Inputs(e.state)
-	if last := in[len(in)-1].Instructions; strings.Contains(last, routerPolicyStart) {
-		t.Fatalf("removed policy still sent: %q", last)
-	}
-	e.ask(ownerDM, "next")
-	if id, _ := codexBinding(t, e); id != fresh {
-		t.Fatalf("policy-free thread not resumed: %q -> %q", fresh, id)
+// Removing policy_file starts a fresh thread too: a resumed thread
+// would keep the removed policy in its instructions.
+func TestPolicyRemovalRotates(t *testing.T) {
+	for _, h := range []string{"codex", "omp"} {
+		t.Run(h, func(t *testing.T) {
+			e, _ := policyEnv(t, h, policyBody("1"))
+			e.ask(ownerDM, "with policy")
+			old, stored := policyBinding(t, e, h)
+			if old == "" || stored == "" {
+				t.Fatalf("binding %q %q", old, stored)
+			}
+			e.stop()
+			e.opt.Policy = nil
+			e.start()
+			e.ask(ownerDM, "policy removed")
+			fresh, stored := policyBinding(t, e, h)
+			if fresh == old || stored != "" {
+				t.Fatalf("removed policy resumed thread %q -> %q (%q)", old, fresh, stored)
+			}
+			in := fakeharness.Inputs(e.state)
+			if last := in[len(in)-1].Instructions; strings.Contains(last, routerPolicyStart) {
+				t.Fatalf("removed policy still sent: %q", last)
+			}
+			e.ask(ownerDM, "next")
+			if id, _ := policyBinding(t, e, h); id != fresh {
+				t.Fatalf("policy-free thread not resumed: %q -> %q", fresh, id)
+			}
+		})
 	}
 }
 
 // Claude sees an updated --append-system-prompt on --resume (Plan A,
-// proven on 2.1.337); Pi and OMP build their system prompt at launch. A
+// proven on 2.1.337); Pi builds its system prompt at launch. A
 // policy edit replaces the warm worker but keeps the clean session.
 func TestPolicyEditKeepsSession(t *testing.T) {
-	for _, h := range []string{"claude", "pi", "omp"} {
+	for _, h := range []string{"claude", "pi"} {
 		t.Run(h, func(t *testing.T) {
 			e, path := policyEnv(t, h, policyBody("1"))
 			e.ask(ownerDM, "hey")
