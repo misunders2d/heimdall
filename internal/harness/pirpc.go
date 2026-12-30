@@ -53,6 +53,7 @@ type piRPCBridge struct {
 	detached             bool // owned by a passive continuation, with no prompt request
 	awaitSettle          bool // prompt completed while steers were still queued; publish on session_settled
 	published            bool
+	reviewAnswer         bool // owner chat running with the strict review overlay
 	revising             bool // OMP Advisor requested a revision of the current input's draft
 	failure, human       string
 	session              string // the session directory name
@@ -70,12 +71,14 @@ type pendingSteer struct {
 	result chan SteerOutcome
 }
 
-func newPiRPCBridge(ctx context.Context, cmd *exec.Cmd, prompt string, images []Image, session string, omp bool) (*piRPCBridge, error) {
+func newPiRPCBridge(ctx context.Context, cmd *exec.Cmd, spec Spec) (*piRPCBridge, error) {
 	input, err := turnInput(cmd)
 	if err != nil {
 		return nil, err
 	}
-	b := &piRPCBridge{warm: isWarmInput(input), ctx: ctx, input: input, ready: make(chan struct{}), answered: make(chan struct{}), pending: map[string]*pendingSteer{}, seen: map[string]string{}, closed: make(chan struct{}), omp: omp, session: session}
+	b := &piRPCBridge{warm: isWarmInput(input), ctx: ctx, input: input, ready: make(chan struct{}), answered: make(chan struct{}), pending: map[string]*pendingSteer{}, seen: map[string]string{}, closed: make(chan struct{}), omp: spec.Harness == "omp", session: spec.Session.ID}
+	b.reviewAnswer = spec.reviewOMPAnswer(b.warm)
+	prompt, images := spec.Prompt, spec.Images
 	b.writes.Add(1)
 	go func() {
 		defer b.writes.Done()
@@ -349,7 +352,7 @@ func (b *piRPCBridge) event(raw []byte) {
 		if role == "user" {
 			b.revising = false
 		}
-		if b.omp && b.warm && !b.detached && b.active && role == "custom" && native.CustomType == "advisor" && native.Attribution == "agent" {
+		if b.reviewAnswer && b.active && role == "custom" && native.CustomType == "advisor" && native.Attribution == "agent" {
 			b.revising = b.answer != ""
 		}
 		if role == "user" && b.active && (!b.omp || e.MessageID != "" && native.Steering && native.Attribution == "user") {

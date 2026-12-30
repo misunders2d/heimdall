@@ -27,6 +27,13 @@ func TestOMPAdvisorRevision(t *testing.T) {
 	const settled = `{"type":"agent_end"}
 {"type":"prompt_result","id":"heimdall-initial","status":"completed","sessionSettled":true}
 `
+	t.Run("without review overlay", func(t *testing.T) {
+		b := &piRPCBridge{ctx: t.Context(), warm: true, omp: true, ready: make(chan struct{}), answered: make(chan struct{})}
+		_, _ = b.Write([]byte(draft + advisor + final + settled))
+		if got := b.outcome(); !slices.Equal(got.answers, []string{"draft", "final"}) {
+			t.Fatalf("unexpected replacement: %+v", got)
+		}
+	})
 	for _, tc := range []struct {
 		name, events string
 		want         []string
@@ -40,7 +47,7 @@ func TestOMPAdvisorRevision(t *testing.T) {
 		{"untrusted attribution", strings.Replace(advisor, "agent", "user", 1) + final, []string{"draft", "final"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := &piRPCBridge{ctx: t.Context(), warm: true, omp: true, ready: make(chan struct{}), answered: make(chan struct{}),
+			b := &piRPCBridge{ctx: t.Context(), warm: true, omp: true, reviewAnswer: true, ready: make(chan struct{}), answered: make(chan struct{}),
 				pending: map[string]*pendingSteer{"u": {text: "another question", result: make(chan SteerOutcome, 1)}}, seen: map[string]string{}}
 			_, _ = b.Write([]byte(draft + tc.events))
 			if b.settled() || b.outcome().answer != "" {

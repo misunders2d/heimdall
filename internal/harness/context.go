@@ -123,6 +123,11 @@ func lookupContext(in io.Reader) (string, error) {
 	return "", errors.New("native input context unavailable")
 }
 
+// Reused turns get a fresh Spec, so the bridge checks the actual input.
+func (s Spec) reviewOMPAnswer(warm bool) bool {
+	return s.Harness == "omp" && warm && s.Caller.Role == core.RoleOwner
+}
+
 func prepareContext(s Spec, args []string) (string, []string, error) {
 	// One --append-system-prompt carries the policy and the session rules
 	// together (sessionRules), never two flags.
@@ -131,7 +136,7 @@ func prepareContext(s Spec, args []string) (string, []string, error) {
 		if rules != "" {
 			args = append(args, "--append-system-prompt", rules)
 		}
-		if !s.warm || s.Caller.Role != core.RoleOwner {
+		if !s.reviewOMPAnswer(s.warm) {
 			return "", args, nil
 		}
 		// Otherwise OMP can settle the prompt before Advisor finishes, then
